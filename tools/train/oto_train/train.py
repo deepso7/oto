@@ -31,6 +31,7 @@ import os
 import shutil
 import signal
 import tarfile
+import tempfile
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -55,7 +56,9 @@ def _clear_dir(root: Path) -> None:
 
 
 def _norm_path(p: str | None) -> str | None:
-    return str(Path(p).resolve()) if p else None
+    if not p:
+        return None
+    return p if "://" in p else str(Path(p).resolve())
 
 
 # ---------------------------------------------------------------------------
@@ -166,6 +169,31 @@ def sync_down(remote: str | None, name: str, dst: Path) -> None:
             shutil.copy2(Path(remote) / name, dst)
     except Exception as e:  # noqa: BLE001
         print(f"no remote checkpoint {name} ({e})", flush=True)
+
+
+def _load_init_ckpt(src: str, device) -> dict:
+    """Load an ``--init-from`` checkpoint from a local path, ``hf://`` or ``r2://``."""
+    if "://" not in src:
+        return torch.load(src, map_location=device, weights_only=True)
+    scheme, bucket_or_repo, sub = _split_remote(src)
+    if scheme == "hf":
+        key = sub.strip("/")
+        if not bucket_or_repo or not key:
+            raise ValueError(f"invalid --init-from remote URL (expected file path): {src!r}")
+        from huggingface_hub import hf_hub_download
+
+        local = hf_hub_download(bucket_or_repo, key, repo_type="dataset")
+        return torch.load(local, map_location=device, weights_only=True)
+    if scheme == "r2":
+        if not bucket_or_repo or not sub:
+            raise ValueError(f"invalid --init-from remote URL (expected object key): {src!r}")
+        from .data.pack_shards import _r2_client
+
+        with tempfile.TemporaryDirectory(prefix="oto-init-") as td:
+            dst = Path(td) / "init.pt"
+            _r2_client().download_file(bucket_or_repo, sub, str(dst))
+            return torch.load(dst, map_location=device, weights_only=True)
+    raise ValueError(f"unsupported --init-from scheme {scheme!r}: {src!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -317,16 +345,18 @@ def main(argv=None) -> dict:
     model_cfg = dict(overrides)
     if latest.exists():
         resumed_ck = torch.load(latest, map_location=device, weights_only=True)
+        ck_init_raw = (resumed_ck.get("args") or {}).get("init_from")
         if args.init_from:
-            ck_init = _norm_path((resumed_ck.get("args") or {}).get("init_from"))
-            if ck_init != _norm_path(args.init_from):
+            if _norm_path(ck_init_raw) != _norm_path(args.init_from):
                 raise ValueError(
                     f"--init-from {args.init_from!r} conflicts with existing {latest} "
-                    f"(initialized from {ck_init!r}); pass a fresh --ckpt-dir for fine-tuning"
+                    f"(initialized from {_norm_path(ck_init_raw)!r}); pass a fresh --ckpt-dir for fine-tuning"
                 )
+        elif ck_init_raw:
+            args.init_from = ck_init_raw
         model_cfg = _ckpt_cfg(resumed_ck, f"checkpoint {latest}")
     elif args.init_from:
-        init_ck = torch.load(args.init_from, map_location=device, weights_only=True)
+        init_ck = _load_init_ckpt(args.init_from, device)
         model_cfg = _ckpt_cfg(init_ck, f"--init-from {args.init_from}")
 
     model = build_model(args.arch, **model_cfg).to(device)

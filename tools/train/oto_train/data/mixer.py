@@ -10,19 +10,19 @@ Inputs per batch (all 48 kHz, ``(B, T)`` unless noted):
 
 Recipe (Clean, plan 0004 Decision 8):
 
-1. Reverberate the user with the full RIR; the **target** is the same speech convolved with the
-   direct path + early reflections (``early_ms`` after the direct peak, half-Hann fade) and
-   time-aligned (both shifted so the direct peak lands on sample 0). Dereverb is learned via
-   the target.
+1. Reverberate the user with the full RIR (``p_user_far`` mixes in far RIRs for laptop-distance
+   mics); the **target** is the same speech convolved with the direct path + early reflections
+   (``early_ms`` after the direct peak, half-Hann fade) and time-aligned (both shifted so the
+   direct peak lands on sample 0). Dereverb is learned via the target.
 2. Add noise at a random SNR; random gain.
 3. Device simulation on the *input only*: random smooth EQ, mic self-noise, soft/hard clipping,
    and HFP/codec bandwidth limiting (8 / 16 / 24 kHz). If the input is band-limited, the loss
    ``f_max`` is lowered too so the model is never asked to hallucinate missing bands.
 
-Phase 3 (Isolate) hooks, all off by default (``p_interferer = 0``):
+Phase 3 (Isolate) hooks (off by default via ``p_interferer = 0`` / ``p_background_* = 0``):
 
 * interferers rendered through the *far* RIR, low-passed and loudspeaker-coloured;
-* user distance decoupled from interferer distance (``p_user_far``: user also through the far RIR);
+* higher ``p_user_far`` to decouple user distance from interferer distance;
 * background-first clips (user starts after ``0.5-3 s`` of interferer only) and background-only
   clips (target is all zeros -> exercises the silent-target loss).
 """
@@ -41,8 +41,8 @@ SR = 48_000
 @dataclass
 class MixConfig:
     snr_db: tuple[float, float] = (-5.0, 30.0)
-    p_noise: float = 0.95
-    gain_db: tuple[float, float] = (-35.0, -5.0)  # target RMS of the mixture in dBFS
+    p_noise: float = 0.90
+    gain_db: tuple[float, float] = (-48.0, -5.0)  # target RMS of the mixture in dBFS
     p_reverb: float = 0.8
     early_ms: float = 50.0
     # device simulation
@@ -53,11 +53,11 @@ class MixConfig:
     bandlimits: tuple[float, ...] = (4_000.0, 8_000.0, 12_000.0)  # f_max after 8/16/24 kHz codecs
     p_self_noise: float = 0.5
     self_noise_dbfs: tuple[float, float] = (-90.0, -65.0)
-    # Phase 3 (Isolate) hooks
+    # Phase 3 (Isolate) hooks (p_user_far also covers laptop-distance mics in Clean)
     p_interferer: float = 0.0
     sir_db: tuple[float, float] = (0.0, 15.0)
     interferer_lowpass: tuple[float, float] = (3_000.0, 12_000.0)
-    p_user_far: float = 0.0
+    p_user_far: float = 0.15
     p_background_first: float = 0.0
     p_background_only: float = 0.0
 
@@ -151,10 +151,10 @@ class Mixer:
 
         # -- user speech: reverb + dereverb target ------------------------------------
         user_rir, user_direct = rir_near, direct_near
-        if rir_far is not None and cfg.p_user_far > 0:
+        if rir_near is not None and rir_far is not None and cfg.p_user_far > 0:
             far_user = self._p(b, cfg.p_user_far)[:, None]
-            user_rir = torch.where(far_user, rir_far, rir_near)
-            user_direct = torch.where(far_user[:, 0], direct_far, direct_near)
+            user_rir = torch.where(far_user, rir_far.to(dev), rir_near.to(dev))
+            user_direct = torch.where(far_user[:, 0], direct_far.to(dev), direct_near.to(dev))
         if user_rir is not None:
             h = shift_left(user_rir.to(dev).float(), user_direct.to(dev).long())
             use = self._p(b, cfg.p_reverb)[:, None]
