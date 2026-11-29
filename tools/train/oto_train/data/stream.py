@@ -185,7 +185,7 @@ class ShardStream(IterableDataset):
         rootp = Path(root) / split
         self.speech = sorted(str(p) for p in rootp.glob("speech-*.tar"))
         self.noise = sorted(str(p) for p in rootp.glob("noise-*.tar")) + sorted(str(p) for p in rootp.glob("music-*.tar"))
-        self.interf = sorted(str(p) for p in rootp.glob("interferer-*.tar")) or self.speech
+        self.interf = sorted(str(p) for p in rootp.glob("interferer-*.tar"))
         if not self.speech:
             raise FileNotFoundError(f"no speech shards under {rootp}")
         if rir_dir:
@@ -224,13 +224,18 @@ class ShardStream(IterableDataset):
             return lst[wid::nw] or lst
 
         sp = iter(ShardPool(part(self.speech), seed, max_len=self.t * 2))
+        sp_itf = iter(ShardPool(part(self.speech), seed + 3, max_len=self.t * 2))
         nz = iter(ShardPool(part(self.noise), seed + 1, max_len=self.t)) if self.noise else None
-        it = iter(ShardPool(part(self.interf), seed + 2, min_len=SR // 2, max_len=self.t))
+        it = iter(ShardPool(part(self.interf), seed + 2, min_len=SR // 2, max_len=self.t)) if self.interf else None
         while True:
             speech, f_max = _fill_speech(sp, self.t, rng)
             sample = {"speech": torch.from_numpy(speech.copy()), "speech_fmax": torch.tensor(f_max)}
             sample["noise"] = torch.from_numpy(_crop_or_loop(next(nz)[0], self.t, rng).copy()) if nz else torch.zeros(self.t)
-            sample["interferer"] = torch.from_numpy(_crop_or_loop(next(it)[0], self.t, rng).copy())
+            if it is None or rng.random() < 0.8:
+                itf_wav, _ = _fill_speech(sp_itf, self.t, rng)
+            else:
+                itf_wav = _crop_or_loop(next(it)[0], self.t, rng)
+            sample["interferer"] = torch.from_numpy(itf_wav.copy())
             r = self.rirs.sample(rng)
             if r is not None:
                 near, dn, far, df = r

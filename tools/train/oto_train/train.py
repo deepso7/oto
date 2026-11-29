@@ -279,7 +279,13 @@ def parse_args(argv=None):
 
 def mix_config(args) -> MixConfig:
     if args.isolate:
-        return MixConfig(p_interferer=0.7, p_user_far=0.2, p_background_first=0.25, p_background_only=0.1)
+        return MixConfig(
+            p_interferer=0.75,
+            p_user_far=0.05,  # lone-speaker clips only (~1.25% overall) so near-vs-far stays sharp
+            p_background_first=0.25,
+            p_mid_pause=0.4,
+            p_background_only=0.1,
+        )
     return MixConfig()
 
 

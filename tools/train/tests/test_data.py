@@ -423,6 +423,110 @@ def test_mixer_dereverb_target_is_early_only():
     assert e[0, 4_800] == 0 and e[0, 0] == 1.0
 
 
+def test_mixer_isolate_far_user_exclusion_and_mid_pause():
+    # Distinguishable early reflections: near RIR has +0.5 at 20 ms, far RIR has -0.5 at 20 ms.
+    t = 4 * 48_000
+    speech = torch.zeros(2, t)
+    speech[:, ::200] = 0.5
+    itf = torch.ones(2, t) * 0.1
+    rir_near = torch.zeros(2, 48_000)
+    rir_near[:, 0] = 1.0
+    rir_near[:, 960] = 0.5
+    rir_far = torch.zeros(2, 48_000)
+    rir_far[:, 0] = 1.0
+    rir_far[:, 960] = -0.5
+    d0 = torch.zeros(2, dtype=torch.long)
+    fmax = torch.full((2,), 24_000.0)
+
+    # With interferer active (p_interferer=1), far_user must never trigger even at p_user_far=1.
+    cfg_itf = MixConfig(
+        p_interferer=1.0, p_user_far=1.0, p_reverb=1.0, p_noise=0.0,
+        p_eq=0.0, p_clip=0.0, p_bandlimit=0.0, p_self_noise=0.0,
+    )
+    out_itf = Mixer(cfg_itf, seed=0)(speech, fmax, rir_near=rir_near, direct_near=d0, rir_far=rir_far, direct_far=d0, interferer=itf)
+    # Near RIR target has positive echo at sample 960; far RIR target would have negative echo.
+    assert (out_itf["target"][:, 960] > 0).all()
+
+    # With no interferer (p_interferer=0), p_user_far=1 uses far RIR (echo at 960 is negative).
+    cfg_lone = MixConfig(
+        p_interferer=0.0, p_user_far=1.0, p_reverb=1.0, p_noise=0.0,
+        p_eq=0.0, p_clip=0.0, p_bandlimit=0.0, p_self_noise=0.0,
+    )
+    out_lone = Mixer(cfg_lone, seed=0)(speech, fmax, rir_near=rir_near, direct_near=d0, rir_far=rir_far, direct_far=d0, interferer=itf)
+    assert (out_lone["target"][:, 960] < 0).all()
+
+    # Mid-clip pause mutes a contiguous interior span of target only when interferer is active.
+    tone = 0.2 * torch.sin(2 * torch.pi * 440 * torch.arange(t) / 48_000)[None].repeat(2, 1)
+    cfg_pause_lone = MixConfig(
+        p_interferer=0.0, p_mid_pause=1.0, p_reverb=0.0, p_noise=0.0,
+        p_eq=0.0, p_clip=0.0, p_bandlimit=0.0, p_self_noise=0.0,
+    )
+    out_lone_pause = Mixer(cfg_pause_lone, seed=1)(tone, fmax, interferer=itf)
+    assert (out_lone_pause["target"].abs() < 1e-7).float().mean() < 0.01
+
+    cfg_pause = MixConfig(
+        p_interferer=1.0, p_mid_pause=1.0, p_reverb=0.0, p_noise=0.0,
+        p_eq=0.0, p_clip=0.0, p_bandlimit=0.0, p_self_noise=0.0,
+    )
+    out_pause = Mixer(cfg_pause, seed=1)(tone, fmax, interferer=itf)
+    tgt = out_pause["target"]
+    mix = out_pause["mix"]
+    assert (tgt[:, :4800].abs().amax(dim=-1) > 0).all()
+    assert (tgt[:, -4800:].abs().amax(dim=-1) > 0).all()
+    # At least 20% of the clip is muted to ~0 in target while mix still carries interferer energy.
+    zero_frac = (tgt.abs() < 1e-7).float().mean(dim=-1)
+    assert (zero_frac >= 0.20).all()
+    assert (mix[tgt.abs() < 1e-7].abs().mean() > 1e-5)
+
+    # With reverb active, applying pause before convolution lets the room tail decay naturally into the pause.
+    rir_tail = torch.zeros(2, 48_000)
+    rir_tail[:, 0] = 1.0
+    rir_tail[:, 4800] = 0.4  # 100 ms late reflection (outside 50 ms early target)
+    cfg_reverb_pause = MixConfig(
+        p_interferer=1.0, p_mid_pause=1.0, p_reverb=1.0, p_noise=0.0, sir_db=(60.0, 60.0),
+        p_eq=0.0, p_clip=0.0, p_bandlimit=0.0, p_self_noise=0.0,
+    )
+    out_rv = Mixer(cfg_reverb_pause, seed=1)(tone, fmax, rir_near=rir_tail, direct_near=d0, interferer=itf)
+    # Target (early only) decays faster into the pause than the reverberant mixture (100 ms late tail).
+    tgt_zero_mask = out_rv["target"].abs() < 1e-6
+    assert tgt_zero_mask.float().mean() > 0.15
+    assert out_rv["mix"][tgt_zero_mask].abs().max() > 1e-3
+
+
+def test_shard_stream_mixes_speech_and_interferer_pools(tmp_path):
+    from dataclasses import asdict
+    import soundfile as sf
+    from oto_train.data.stream import SR, ShardStream
+
+    n = SR * 2
+    t = np.arange(n, dtype=np.float32) / SR
+    sp_wav = tmp_path / "sp.wav"
+    it_wav = tmp_path / "it.wav"
+    sf.write(sp_wav, (0.2 * np.sin(2 * np.pi * 300 * t)).astype(np.float32), SR)
+    sf.write(it_wav, (0.2 * np.sin(2 * np.pi * 4000 * t)).astype(np.float32), SR)
+
+    sp_k, sp_f, sp_m = P.encode_sample(asdict(P.Item(key="vctk_1", source="vctk", path=str(sp_wav), kind="speech", speaker="s1", session="s1", licence="CC-BY-4.0")))
+    it_k, it_f, it_m = P.encode_sample(asdict(P.Item(key="fsd50k_1", source="fsd50k", path=str(it_wav), kind="interferer", speaker="u1", session="u1", licence="CC0-1.0")))
+    root = tmp_path / "shards"
+    for prefix, row in (("speech", (sp_k, sp_f, sp_m)), ("interferer", (it_k, it_f, it_m))):
+        w = P.ShardWriter(str(root / "train" / f"{prefix}-train-%06d.tar"), max_count=10)
+        w.write(row[0], {"flac": row[1], "json": row[2]})
+        w.close()
+
+    ds = iter(ShardStream(str(root), "train", seconds=1.0, seed=0))
+    freqs = np.fft.rfftfreq(int(1.0 * SR) // 512 * 512, 1.0 / SR)
+    saw_speech = saw_fsd = False
+    for _ in range(30):
+        x = next(ds)["interferer"].numpy()
+        mag = np.abs(np.fft.rfft(x))
+        peak_hz = float(freqs[int(np.argmax(mag))])
+        if 200 < peak_hz < 500:
+            saw_speech = True
+        elif 3500 < peak_hz < 4500:
+            saw_fsd = True
+    assert saw_speech and saw_fsd
+
+
 def test_rir_gen_ism():
     pytest.importorskip("pyroomacoustics")
     from oto_train.data.rir_gen import simulate_room
