@@ -217,6 +217,41 @@ def test_init_from_remote_hf_and_resume(tmp_path, monkeypatch):
         main(["--smoke", "--arch", "b", "--steps", "5", "--ckpt-dir", str(ft), "--init-from", "hf://user/repo/runs/other/best.pt"])
 
     # Malformed remote URLs and unsupported schemes must fail cleanly.
-    for bad in ("hf://user/repo", "hf://user/repo/", "s3://bucket/best.pt"):
+    for bad in ("hf://user/repo", "hf://user/repo/", "r2://bucket", "r2://bucket/", "s3://bucket/best.pt"):
         with pytest.raises(ValueError):
             main(["--smoke", "--arch", "b", "--steps", "1", "--ckpt-dir", str(tmp_path / "bad"), "--init-from", bad])
+
+
+def test_init_from_remote_r2(tmp_path, monkeypatch):
+    import shutil
+    from pathlib import Path
+    from oto_train.data import pack_shards as P
+
+    base = tmp_path / "base"
+    main(["--smoke", "--arch", "b", "--steps", "1", "--ckpt-dir", str(base)])
+    best_pt = base / "best.pt"
+
+    seen = []
+    temp_paths = []
+
+    class FakeR2:
+        def download_file(self, bucket, key, dst):
+            seen.append((bucket, key))
+            temp_paths.append(Path(dst))
+            if key == "corrupt/best.pt":
+                Path(dst).write_bytes(b"not a checkpoint")
+                return
+            shutil.copy2(best_pt, dst)
+
+    monkeypatch.setattr(P, "_r2_client", lambda: FakeR2())
+
+    ft = tmp_path / "ft_r2"
+    url = "r2://oto-bucket//runs/clean-b-001/best.pt"
+    r1 = main(["--smoke", "--arch", "b", "--steps", "2", "--ckpt-dir", str(ft), "--init-from", url])
+    assert r1["step"] == 2
+    assert seen == [("oto-bucket", "/runs/clean-b-001/best.pt")]
+    assert not temp_paths[0].parent.exists()
+
+    with pytest.raises(Exception):
+        main(["--smoke", "--arch", "b", "--steps", "1", "--ckpt-dir", str(tmp_path / "ft_bad"), "--init-from", "r2://oto-bucket/corrupt/best.pt"])
+    assert not temp_paths[1].parent.exists()
