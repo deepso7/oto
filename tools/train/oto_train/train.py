@@ -280,13 +280,18 @@ def parse_args(argv=None):
 def mix_config(args) -> MixConfig:
     if args.isolate:
         return MixConfig(
+            p_bandlimit=0.35,  # cover HFP Bluetooth / AirPods so lowpass is never an interferer shortcut
             p_interferer=0.75,
-            p_user_far=0.05,  # lone-speaker clips only (~1.25% overall) so near-vs-far stays sharp
+            p_user_far=0.20,  # lone-speaker clips only (~5% overall, balanced with p_background_only=0.05)
             p_background_first=0.25,
-            p_mid_pause=0.4,
-            p_background_only=0.1,
+            p_mid_pause=0.50,
+            p_background_only=0.05,
         )
     return MixConfig()
+
+
+def loss_weights(args) -> LossWeights:
+    return LossWeights(silent=0.25 if args.isolate else 0.1)
 
 
 def make_loader(args, split: str, data_root: str | None, rir_root: str | None, seed: int) -> DataLoader:
@@ -400,7 +405,7 @@ def main(argv=None) -> dict:
         print(f"initialised from {args.init_from}", flush=True)
 
     fwd_model = torch.compile(model) if args.compile else model
-    loss_fn = OtoLoss(LossWeights())
+    loss_fn = OtoLoss(loss_weights(args))
     mixer = Mixer(mix_config(args), seed=args.seed + step, device=device)
 
     def state() -> dict:

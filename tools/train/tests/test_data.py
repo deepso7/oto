@@ -492,6 +492,19 @@ def test_mixer_isolate_far_user_exclusion_and_mid_pause():
     assert tgt_zero_mask.float().mean() > 0.15
     assert out_rv["mix"][tgt_zero_mask].abs().max() > 1e-3
 
+    # On a 60 s clip at the upper default pause fraction (0.75), verify a >=44 s silent span with speech on both sides.
+    t60 = 60 * 48_000
+    tone60 = 0.2 * torch.sin(2 * torch.pi * 440 * torch.arange(t60) / 48_000)[None]
+    itf60 = torch.full((1, t60), 0.1)
+    cfg60 = MixConfig(
+        p_interferer=1.0, p_mid_pause=1.0, mid_pause_frac=(0.75, 0.75), p_reverb=0.0, p_noise=0.0,
+        p_eq=0.0, p_clip=0.0, p_bandlimit=0.0, p_self_noise=0.0,
+    )
+    out60 = Mixer(cfg60, seed=0)(tone60, torch.tensor([24_000.0]), interferer=itf60)
+    tgt60 = out60["target"][0]
+    assert tgt60[:4800].abs().max() > 0 and tgt60[-4800:].abs().max() > 0
+    assert (tgt60.abs() < 1e-7).sum().item() >= 44 * 48_000
+
 
 def test_shard_stream_mixes_speech_and_interferer_pools(tmp_path):
     from dataclasses import asdict
