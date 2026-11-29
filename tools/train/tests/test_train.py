@@ -5,7 +5,7 @@ from oto_train.data.mixer import MixConfig, Mixer
 from oto_train.export_otow import read_otow
 from oto_train.losses import LossWeights, OtoLoss
 from oto_train.models import stft as S
-from oto_train.train import cli, main, run_batch, stage
+from oto_train.train import cli, loss_weights, main, mix_config, parse_args, run_batch, stage
 
 
 @pytest.mark.parametrize("arch", ["a", "b"])
@@ -255,3 +255,13 @@ def test_init_from_remote_r2(tmp_path, monkeypatch):
     with pytest.raises(Exception):
         main(["--smoke", "--arch", "b", "--steps", "1", "--ckpt-dir", str(tmp_path / "ft_bad"), "--init-from", "r2://oto-bucket/corrupt/best.pt"])
     assert not temp_paths[1].parent.exists()
+
+
+def test_isolate_and_60s_long_seq_presets():
+    clean = parse_args(["--arch", "b"])
+    assert mix_config(clean).p_interferer == 0.0 and loss_weights(clean).silent == 0.1
+    iso = parse_args(["--arch", "b", "--isolate", "--long-seq", "--seconds", "60", "--batch-size", "4", "--lr", "2e-4"])
+    assert iso.seconds == 60.0 and iso.batch_size == 4 and iso.lr == 2e-4
+    mc = mix_config(iso)
+    assert mc.p_interferer == 0.75 and mc.p_bandlimit == 0.35 and mc.p_mid_pause == 0.50 and mc.p_background_only == 0.05
+    assert loss_weights(iso).silent == 0.25

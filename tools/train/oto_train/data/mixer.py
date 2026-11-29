@@ -21,12 +21,12 @@ Recipe (Clean, plan 0004 Decision 8):
 
 Phase 3 (Isolate) hooks (all off by default via ``p_interferer = 0`` / ``p_user_far = 0`` / ``p_background_* = 0`` / ``p_mid_pause = 0``):
 
-* interferers rendered through the *far* RIR (50% natural live talker, 50% low-passed /
+* interferers rendered through the *far* RIR (80% natural live talker, 20% low-passed /
   loudspeaker-coloured TV speech);
 * ``p_user_far`` restricted to lone-speaker clips (never placing both user and interferer on the
   same far RIR);
 * background-first clips (user starts after ``0.5-3 s`` of interferer only), mid-clip target
-  pauses (``25%-50%`` silent span applied before RIR convolution so room decay is natural while
+  pauses (``25%-75%`` silent span applied before RIR convolution so room decay is natural while
   the interferer continues), and background-only clips (target is all zeros -> exercises the
   silent-target loss).
 """
@@ -54,17 +54,18 @@ class MixConfig:
     eq_db: float = 8.0
     p_clip: float = 0.1
     p_bandlimit: float = 0.15
-    bandlimits: tuple[float, ...] = (4_000.0, 8_000.0, 12_000.0)  # f_max after 8/16/24 kHz codecs
+    bandlimits: tuple[float, ...] = (3_500.0, 4_000.0, 7_500.0, 8_000.0, 12_000.0)  # HFP/BT & 8/16/24 kHz codecs
     p_self_noise: float = 0.5
     self_noise_dbfs: tuple[float, float] = (-90.0, -65.0)
     # Phase 3 (Isolate) hooks
     p_interferer: float = 0.0
     sir_db: tuple[float, float] = (-5.0, 15.0)
-    p_interferer_loudspeaker: float = 0.5
-    interferer_lowpass: tuple[float, float] = (3_000.0, 12_000.0)
+    p_interferer_loudspeaker: float = 0.20
+    interferer_lowpass: tuple[float, float] = (5_500.0, 12_000.0)
     p_user_far: float = 0.0
     p_background_first: float = 0.0
     p_mid_pause: float = 0.0
+    mid_pause_frac: tuple[float, float] = (0.25, 0.75)
     p_background_only: float = 0.0
 
 
@@ -167,9 +168,10 @@ class Mixer:
         # Apply mid-clip target pause to dry speech *before* RIR convolution so the user's room
         # tail decays naturally into the pause instead of cutting off abruptly.
         fade = int(0.02 * SR)
-        if cfg.p_mid_pause > 0 and t >= 8 * fade:
+        if cfg.p_mid_pause > 0 and t >= 32 * fade:
             mp = self._p(b, cfg.p_mid_pause) & has_interferer
-            dur = (self._u(b, 0.25, 0.50) * t).long().clamp_min(2 * fade + 1)
+            lo, hi = cfg.mid_pause_frac
+            dur = (self._u(b, lo, hi) * t).long().clamp(min=2 * fade + 1, max=int(0.8 * t))
             max_start = (t - dur).clamp_min(1)
             p0 = (self._u(b, 0.15, 0.85) * max_start.float()).long().clamp(max=t - 1)
             p1 = (p0 + dur).clamp(max=t)
