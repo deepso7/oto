@@ -10,21 +10,25 @@ Inputs per batch (all 48 kHz, ``(B, T)`` unless noted):
 
 Recipe (Clean, plan 0004 Decision 8):
 
-1. Reverberate the user with the full RIR (``p_user_far`` mixes in far RIRs for laptop-distance
-   mics); the **target** is the same speech convolved with the direct path + early reflections
-   (``early_ms`` after the direct peak, half-Hann fade) and time-aligned (both shifted so the
-   direct peak lands on sample 0). Dereverb is learned via the target.
+1. Reverberate the user with the full RIR; the **target** is the same speech convolved with the
+   direct path + early reflections (``early_ms`` after the direct peak, half-Hann fade) and
+   time-aligned (both shifted so the direct peak lands on sample 0). Dereverb is learned via
+   the target.
 2. Add noise at a random SNR; random gain.
 3. Device simulation on the *input only*: random smooth EQ, mic self-noise, soft/hard clipping,
    and HFP/codec bandwidth limiting (8 / 16 / 24 kHz). If the input is band-limited, the loss
    ``f_max`` is lowered too so the model is never asked to hallucinate missing bands.
 
-Phase 3 (Isolate) hooks (off by default via ``p_interferer = 0`` / ``p_background_* = 0``):
+Phase 3 (Isolate) hooks (all off by default via ``p_interferer = 0`` / ``p_user_far = 0`` / ``p_background_* = 0`` / ``p_mid_pause = 0``):
 
-* interferers rendered through the *far* RIR, low-passed and loudspeaker-coloured;
-* higher ``p_user_far`` to decouple user distance from interferer distance;
-* background-first clips (user starts after ``0.5-3 s`` of interferer only) and background-only
-  clips (target is all zeros -> exercises the silent-target loss).
+* interferers rendered through the *far* RIR (50% natural live talker, 50% low-passed /
+  loudspeaker-coloured TV speech);
+* ``p_user_far`` restricted to lone-speaker clips (never placing both user and interferer on the
+  same far RIR);
+* background-first clips (user starts after ``0.5-3 s`` of interferer only), mid-clip target
+  pauses (``25%-50%`` silent span applied before RIR convolution so room decay is natural while
+  the interferer continues), and background-only clips (target is all zeros -> exercises the
+  silent-target loss).
 """
 
 from __future__ import annotations
@@ -42,7 +46,7 @@ SR = 48_000
 class MixConfig:
     snr_db: tuple[float, float] = (-5.0, 30.0)
     p_noise: float = 0.90
-    gain_db: tuple[float, float] = (-48.0, -5.0)  # target RMS of the mixture in dBFS
+    gain_db: tuple[float, float] = (-40.0, -5.0)  # target RMS of the mixture in dBFS
     p_reverb: float = 0.8
     early_ms: float = 50.0
     # device simulation
@@ -53,12 +57,14 @@ class MixConfig:
     bandlimits: tuple[float, ...] = (4_000.0, 8_000.0, 12_000.0)  # f_max after 8/16/24 kHz codecs
     p_self_noise: float = 0.5
     self_noise_dbfs: tuple[float, float] = (-90.0, -65.0)
-    # Phase 3 (Isolate) hooks (p_user_far also covers laptop-distance mics in Clean)
+    # Phase 3 (Isolate) hooks
     p_interferer: float = 0.0
-    sir_db: tuple[float, float] = (0.0, 15.0)
+    sir_db: tuple[float, float] = (-5.0, 15.0)
+    p_interferer_loudspeaker: float = 0.5
     interferer_lowpass: tuple[float, float] = (3_000.0, 12_000.0)
-    p_user_far: float = 0.15
+    p_user_far: float = 0.0
     p_background_first: float = 0.0
+    p_mid_pause: float = 0.0
     p_background_only: float = 0.0
 
 
@@ -149,10 +155,36 @@ class Mixer:
         b, t = speech.shape
         f_max = speech_fmax.to(dev).float().clone()
 
+        # Draw interferer presence first so far-user selection only applies to lone-speaker clips
+        # (never rendering both user and interferer through the exact same far RIR), and mid-clip
+        # pauses only apply when an interferer is present to suppress.
+        has_interferer = (
+            self._p(b, cfg.p_interferer)
+            if (interferer is not None and cfg.p_interferer > 0)
+            else torch.zeros(b, dtype=torch.bool, device=dev)
+        )
+
+        # Apply mid-clip target pause to dry speech *before* RIR convolution so the user's room
+        # tail decays naturally into the pause instead of cutting off abruptly.
+        fade = int(0.02 * SR)
+        if cfg.p_mid_pause > 0 and t >= 8 * fade:
+            mp = self._p(b, cfg.p_mid_pause) & has_interferer
+            dur = (self._u(b, 0.25, 0.50) * t).long().clamp_min(2 * fade + 1)
+            max_start = (t - dur).clamp_min(1)
+            p0 = (self._u(b, 0.15, 0.85) * max_start.float()).long().clamp(max=t - 1)
+            p1 = (p0 + dur).clamp(max=t)
+            idx = torch.arange(t, device=dev)[None, :]
+            in_pause = mp[:, None] & (idx >= p0[:, None]) & (idx < p1[:, None])
+            d_left = (idx - p0[:, None]).clamp(0, fade).float() / fade
+            d_right = (p1[:, None] - idx).clamp(0, fade).float() / fade
+            ramp = torch.minimum(d_left, d_right)
+            gate = torch.where(in_pause, 0.5 * (1.0 + torch.cos(math.pi * ramp)), torch.ones_like(ramp))
+            speech = speech * gate
+
         # -- user speech: reverb + dereverb target ------------------------------------
         user_rir, user_direct = rir_near, direct_near
         if rir_near is not None and rir_far is not None and cfg.p_user_far > 0:
-            far_user = self._p(b, cfg.p_user_far)[:, None]
+            far_user = (self._p(b, cfg.p_user_far) & ~has_interferer)[:, None]
             user_rir = torch.where(far_user, rir_far.to(dev), rir_near.to(dev))
             user_direct = torch.where(far_user[:, 0], direct_far.to(dev), direct_near.to(dev))
         if user_rir is not None:
@@ -182,21 +214,24 @@ class Mixer:
         mix = reverberant.clone()
         ref = rms(reverberant).clamp_min(1e-5)
 
-        # -- interferers (Phase 3): far RIR + low-pass + loudspeaker colour -------------------
+        # -- interferers (Phase 3): far RIR + optional loudspeaker/TV colour ------------------
         if interferer is not None and cfg.p_interferer > 0:
             itf = interferer.to(dev).float()
             if rir_far is not None:
                 itf = fft_conv(itf, shift_left(rir_far.to(dev).float(), direct_far.to(dev).long()))
-            itf = lowpass_fft(itf, self._u(b, *cfg.interferer_lowpass))
-            itf = random_eq(itf, 6.0, self.gen)
-            r = rms(itf)[:, None].clamp_min(1e-6)
-            k = self._u(b, 0.2, 1.0)[:, None]  # loudspeaker / TV dynamic-range compression
-            itf = torch.tanh(k * itf / r) / k * r
+            if cfg.p_interferer_loudspeaker > 0:
+                ls = self._p(b, cfg.p_interferer_loudspeaker)[:, None]
+                itf_ls = lowpass_fft(itf, self._u(b, *cfg.interferer_lowpass))
+                itf_ls = random_eq(itf_ls, 6.0, self.gen)
+                r = rms(itf_ls)[:, None].clamp_min(1e-6)
+                k = self._u(b, 0.2, 1.0)[:, None]  # loudspeaker / TV dynamic-range compression
+                itf_ls = torch.tanh(k * itf_ls / r) / k * r
+                itf = torch.where(ls, itf_ls, itf)
             sir = self._u(b, *cfg.sir_db)
             gain = ref / rms(itf).clamp_min(1e-6) * 10 ** (-sir / 20)
             # Background-only clips have no user: set interferer level against a nominal -30 dBFS.
             gain = torch.where(rms(reverberant) < 1e-5, 0.0316 / rms(itf).clamp_min(1e-6), gain)
-            mix = mix + itf * (gain * self._p(b, cfg.p_interferer))[:, None]
+            mix = mix + itf * (gain * has_interferer)[:, None]
 
         # -- noise -----------------------------------------------------------------
         if noise is not None:
