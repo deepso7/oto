@@ -179,3 +179,44 @@ def test_resume_and_init_from_use_checkpoint_model_cfg(tmp_path):
     r4 = main(["--smoke", "--arch", "b", "--steps", "2", "--ckpt-dir", str(ft_leg), "--init-from", str(legacy)])
     assert r4["step"] == 2
     assert read_otow(ft_leg / "best.otow").config["channels"] == 32
+
+
+def test_init_from_remote_hf_and_resume(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    base = tmp_path / "base"
+    main(["--smoke", "--arch", "b", "--steps", "1", "--ckpt-dir", str(base)])
+    best_pt = base / "best.pt"
+
+    calls = []
+    fake_hf = types.ModuleType("huggingface_hub")
+
+    def fake_dl(repo, filename, repo_type=None):
+        calls.append((repo, filename, repo_type))
+        return str(best_pt)
+
+    fake_hf.hf_hub_download = fake_dl
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+
+    ft = tmp_path / "ft_hf"
+    url = "hf://user/repo/runs/clean-b-001/best.pt"
+    r1 = main(["--smoke", "--arch", "b", "--steps", "2", "--ckpt-dir", str(ft), "--init-from", url])
+    assert r1["step"] == 2
+    assert calls == [("user/repo", "runs/clean-b-001/best.pt", "dataset")]
+
+    # Resuming without --init-from preserves the recorded source so a later resume with --init-from succeeds.
+    r2 = main(["--smoke", "--arch", "b", "--steps", "3", "--ckpt-dir", str(ft)])
+    assert r2["step"] == 3
+    r3 = main(["--smoke", "--arch", "b", "--steps", "4", "--ckpt-dir", str(ft), "--init-from", url])
+    assert r3["step"] == 4
+    assert len(calls) == 1
+
+    # Conflicting remote --init-from in the same ckpt_dir must fail.
+    with pytest.raises(ValueError, match="conflicts with existing"):
+        main(["--smoke", "--arch", "b", "--steps", "5", "--ckpt-dir", str(ft), "--init-from", "hf://user/repo/runs/other/best.pt"])
+
+    # Malformed remote URLs and unsupported schemes must fail cleanly.
+    for bad in ("hf://user/repo", "hf://user/repo/", "s3://bucket/best.pt"):
+        with pytest.raises(ValueError):
+            main(["--smoke", "--arch", "b", "--steps", "1", "--ckpt-dir", str(tmp_path / "bad"), "--init-from", bad])
