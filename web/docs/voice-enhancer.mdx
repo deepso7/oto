@@ -1,0 +1,37 @@
+---
+title: Voice Enhancer
+description: Add presence-gated EQ, auto-gain, and compression with Natural, Warm, and Broadcast presets—at zero extra latency.
+sidebar:
+  label: Voice Enhancer
+  order: 4
+---
+
+Denoising removes the room, but laptop and headset microphones can still sound thin, quiet, or uneven. Oto's **Voice Enhancer** shapes your voice right after the denoiser so you sound clear and consistent without opening a DAW.
+
+## Zero added latency
+
+Voice Enhancer runs inside the same audio hop as the denoiser, followed by a **−1 dBFS peak limiter**. Turning it on adds **0 ms** of delay.
+
+Switching presets during a live call is click-free: Oto applies a **20 ms crossfade** when toggling between `Off` and a preset, and a **50 ms glide** when moving between presets.
+
+## Presence-gated loudness tracking
+
+Ordinary auto-gain and compression turn up background noise the moment you stop speaking. Oto avoids this by coupling the Voice Enhancer's loudness tracker to the denoiser's target-speech presence estimate:
+
+- When **you are speaking**, the tracker levels your voice toward a comfortable target loudness and applies gentle compression.
+- When **you pause**, gain freezes instead of chasing room tone or distant chatter.
+
+## Presets
+
+Pick a preset in the popover or pass `--enhance <preset>` to the CLI:
+
+| Preset | Character | Best for |
+| --- | --- | --- |
+| **Off** *(default)* | Disables EQ, auto-gain, and compression. The desktop chain still runs its −1 dBFS limiter (the browser WASM demo skips the limiter too for bit-for-bit raw model output). | Studio mics with your own external EQ/compressor chain. |
+| **Natural** | Subtle clarity and level consistency without sounding processed. | Everyday Zoom, Meet, and Slack calls. |
+| **Warm** | Adds low-end body and tames harshness on thin mics. | Built-in laptop microphones and bright headsets. |
+| **Broadcast** | Tighter compression, stronger presence, and steady loudness. | Podcasts, livestreams, Discord, and recorded demos. |
+
+:::tip[Try presets live before a call]
+You can preview all four Voice Enhancer presets live in the <a href="/demo">browser WASM demo</a> or run them offline on any recording with `oto process input.wav output.wav --enhance broadcast`.
+:::
