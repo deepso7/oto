@@ -281,11 +281,11 @@ def mix_config(args) -> MixConfig:
     if args.isolate:
         return MixConfig(
             p_bandlimit=0.35,  # cover narrowband car/HFP Bluetooth so lowpass is never an interferer shortcut
-            p_interferer=0.65,
-            p_user_far=0.35,  # lone-speaker clips only (~12.25% overall, well above p_background_only=0.015)
+            p_interferer=0.75,
+            p_user_far=0.15,  # lone-speaker clips only; higher values (0.35 in v3) doubled far-field coworker leak
             p_background_first=0.25,
             p_mid_pause=0.50,
-            p_background_only=0.015,
+            p_background_only=0.05,
         )
     return MixConfig()
 
