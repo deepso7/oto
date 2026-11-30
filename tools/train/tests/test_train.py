@@ -260,8 +260,9 @@ def test_init_from_remote_r2(tmp_path, monkeypatch):
 def test_isolate_and_60s_long_seq_presets():
     clean = parse_args(["--arch", "b"])
     assert mix_config(clean).p_interferer == 0.0 and loss_weights(clean).silent == 0.1
-    iso = parse_args(["--arch", "b", "--isolate", "--long-seq", "--seconds", "60", "--batch-size", "4", "--lr", "2e-4"])
-    assert iso.seconds == 60.0 and iso.batch_size == 4 and iso.lr == 2e-4
+    iso = parse_args(["--arch", "b", "--isolate", "--long-seq", "--seconds", "60", "--batch-size", "4", "--lr", "1e-4"])
+    assert iso.seconds == 60.0 and iso.batch_size == 4 and iso.lr == 1e-4
     mc = mix_config(iso)
-    assert mc.p_interferer == 0.75 and mc.p_bandlimit == 0.35 and mc.p_mid_pause == 0.50 and mc.p_background_only == 0.05
+    assert mc.p_interferer == 0.65 and mc.p_user_far == 0.35 and mc.p_bandlimit == 0.35 and mc.p_mid_pause == 0.50 and mc.p_background_only == 0.015
+    assert 2_800.0 in mc.bandlimits
     assert loss_weights(iso).silent == 0.25
