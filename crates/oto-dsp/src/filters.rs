@@ -1,6 +1,7 @@
-//! Hand-written filters for the chain: a Butterworth high-pass and a peak limiter.
+//! Hand-written filters for the chain: a Butterworth high-pass, RBJ cookbook EQ sections (for
+//! the voice enhancer) and a peak limiter.
 //!
-//! Both are zero-latency, allocation-free and run sample by sample.
+//! All are zero-latency, allocation-free and run sample by sample.
 
 use std::f64::consts::PI;
 
@@ -43,6 +44,94 @@ impl Biquad {
             s1: 0.0,
             s2: 0.0,
         }
+    }
+
+    /// RBJ cookbook low shelf: `gain_db` below `freq` Hz, unity far above. `slope` is the
+    /// cookbook's shelf slope `S` (1.0 = steepest without overshoot).
+    pub fn low_shelf(sample_rate: f64, freq: f64, gain_db: f64, slope: f64) -> Self {
+        let (a, cos, beta) = Self::shelf_terms(sample_rate, freq, gain_db, slope);
+        let a0 = (a + 1.0) + (a - 1.0) * cos + beta;
+        Self::normalized(
+            a * ((a + 1.0) - (a - 1.0) * cos + beta),
+            2.0 * a * ((a - 1.0) - (a + 1.0) * cos),
+            a * ((a + 1.0) - (a - 1.0) * cos - beta),
+            a0,
+            -2.0 * ((a - 1.0) + (a + 1.0) * cos),
+            (a + 1.0) + (a - 1.0) * cos - beta,
+        )
+    }
+
+    /// RBJ cookbook high shelf: `gain_db` above `freq` Hz, unity far below. `slope` as in
+    /// [`low_shelf`](Self::low_shelf).
+    pub fn high_shelf(sample_rate: f64, freq: f64, gain_db: f64, slope: f64) -> Self {
+        let (a, cos, beta) = Self::shelf_terms(sample_rate, freq, gain_db, slope);
+        let a0 = (a + 1.0) - (a - 1.0) * cos + beta;
+        Self::normalized(
+            a * ((a + 1.0) + (a - 1.0) * cos + beta),
+            -2.0 * a * ((a - 1.0) + (a + 1.0) * cos),
+            a * ((a + 1.0) + (a - 1.0) * cos - beta),
+            a0,
+            2.0 * ((a - 1.0) - (a + 1.0) * cos),
+            (a + 1.0) - (a - 1.0) * cos - beta,
+        )
+    }
+
+    /// RBJ cookbook peaking EQ: `gain_db` at `freq` Hz with quality factor `q`, unity far away.
+    /// At 0 dB the coefficients are exactly an identity filter.
+    pub fn peaking_eq(sample_rate: f64, freq: f64, gain_db: f64, q: f64) -> Self {
+        let a = 10f64.powf(gain_db / 40.0);
+        let w0 = 2.0 * PI * freq / sample_rate;
+        let (sin, cos) = w0.sin_cos();
+        let alpha = sin / (2.0 * q);
+        Self::normalized(
+            1.0 + alpha * a,
+            -2.0 * cos,
+            1.0 - alpha * a,
+            1.0 + alpha / a,
+            -2.0 * cos,
+            1.0 - alpha / a,
+        )
+    }
+
+    /// `A`, `cos(w0)` and `2·sqrt(A)·alpha` of the cookbook shelves.
+    fn shelf_terms(sample_rate: f64, freq: f64, gain_db: f64, slope: f64) -> (f64, f64, f64) {
+        let a = 10f64.powf(gain_db / 40.0);
+        let w0 = 2.0 * PI * freq / sample_rate;
+        let (sin, cos) = w0.sin_cos();
+        let alpha = sin / 2.0 * ((a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0).sqrt();
+        (a, cos, 2.0 * a.sqrt() * alpha)
+    }
+
+    fn normalized(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> Self {
+        Self {
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b2 / a0,
+            a1: a1 / a0,
+            a2: a2 / a0,
+            s1: 0.0,
+            s2: 0.0,
+        }
+    }
+
+    /// Take `other`'s coefficients and keep this filter's state, for gliding between settings
+    /// without a restart transient. Allocation-free.
+    pub fn retune(&mut self, other: &Biquad) {
+        self.b0 = other.b0;
+        self.b1 = other.b1;
+        self.b2 = other.b2;
+        self.a1 = other.a1;
+        self.a2 = other.a2;
+    }
+
+    /// Whether `tick` would return its input unchanged: identity coefficients (an EQ band at
+    /// 0 dB) and no state left over from earlier settings. Such a section can be skipped.
+    pub fn is_transparent(&self) -> bool {
+        self.b0 == 1.0
+            && self.b1 == self.a1
+            && self.b2 == self.a2
+            && self.s1 == 0.0
+            && self.s2 == 0.0
     }
 
     #[inline]

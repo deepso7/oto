@@ -1,7 +1,7 @@
-//! Proves `Chain::process` and its realtime-safe setters never touch the heap with RNNoise, and
-//! measures how far DeepFilterNet3 is from that (`dfn3` feature). The engine's own
-//! `crates/oto-engine/tests/no_alloc.rs` checks the real capture path, counting from the
-//! second callback as decision 3 of plan 0001 states the contract.
+//! Proves `Chain::process` and its realtime-safe setters never touch the heap with RNNoise and
+//! Oto-1 (with the Voice Enhancer on), and measures how far DeepFilterNet3 is from that (`dfn3`
+//! feature). The engine's own `crates/oto-engine/tests/no_alloc.rs` checks the real capture
+//! path, counting from the second callback as decision 3 of plan 0001 states the contract.
 //!
 //! A counting global allocator that only counts on threads that opted in, so the test harness's
 //! own allocations on other threads do not interfere.
@@ -228,6 +228,73 @@ fn oto1_process_frame_never_allocates() {
             assert!(buf.iter().any(|&v| v != 0.0));
         }
     }
+}
+
+/// The shipped Oto-1 Clean and Isolate chains with the Voice Enhancer on: `Chain::process`, the
+/// realtime setters and preset switches (including to and from `Off`) never touch the heap.
+#[cfg(all(feature = "oto1", not(target_arch = "wasm32")))]
+#[test]
+fn oto1_chains_with_voice_enhancer_never_allocate() {
+    use oto_dsp::VoicePreset;
+    let sr = oto_dsp::SAMPLE_RATE as usize;
+    let mut audio = signal::noisy_speech(sr * 3, 1);
+    audio.extend(std::iter::repeat_n(0.0, sr)); // digital silence: the skip path
+    audio.extend(signal::noisy_speech(sr, 2));
+    let blocks = [1usize, 64, 128, 333, 480, 512, 1024, 2048];
+    for model in [Model::Oto1Clean, Model::Oto1Isolate] {
+        let mut chain = Chain::with_model(model).unwrap();
+        chain.set_voice_preset(VoicePreset::Broadcast);
+        chain.prime();
+        let mut buf = audio.clone();
+        let (heap, ()) = count(|| {
+            let mut at = 0;
+            for (i, &n) in blocks.iter().cycle().enumerate() {
+                if at >= buf.len() {
+                    break;
+                }
+                let end = (at + n).min(buf.len());
+                match i % 60 {
+                    10 => chain.set_enabled(false),
+                    20 => chain.set_enabled(true),
+                    25 => chain.set_max_attenuation_db(12.0),
+                    30 => chain.set_voice_preset(VoicePreset::Warm),
+                    35 => chain.set_voice_preset(VoicePreset::Off),
+                    40 => chain.set_voice_preset(VoicePreset::Natural),
+                    45 => chain.set_max_attenuation_db(f32::INFINITY),
+                    50 => chain.set_voice_preset(VoicePreset::Broadcast),
+                    _ => {}
+                }
+                chain.process(&mut buf[at..end]);
+                std::hint::black_box(chain.target_presence());
+                at = end;
+            }
+        });
+        assert_eq!(
+            heap.calls(),
+            0,
+            "{model:?} + Broadcast: Chain::process touched the heap: {heap:?}"
+        );
+        assert!(chain.inference_frames() > 0);
+        assert!(buf.iter().all(|s| s.is_finite()));
+    }
+}
+
+/// The standalone enhancer (as `oto-wasm` uses it) never allocates either.
+#[test]
+fn voice_enhancer_never_allocates() {
+    use oto_dsp::{VoiceEnhancer, VoicePreset};
+    let mut e = VoiceEnhancer::new(oto_dsp::SAMPLE_RATE as f32);
+    let mut audio = signal::noisy_speech(oto_dsp::SAMPLE_RATE as usize * 2, 4);
+    let (heap, ()) = count(|| {
+        for (i, b) in audio.chunks_mut(128).enumerate() {
+            if i % 50 == 0 {
+                e.set_preset(VoicePreset::from_u8((i / 50 % 4) as u8));
+            }
+            e.process(b, Some(0.9));
+        }
+        e.reset();
+    });
+    assert_eq!(heap.calls(), 0, "VoiceEnhancer touched the heap: {heap:?}");
 }
 
 #[test]

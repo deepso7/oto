@@ -8,6 +8,31 @@ next to this file.
 A machine-readable list of the models, with pinned versions, SHA-256 hashes and whether each
 may ship in a release, is in `MODELS.toml` at the root of the source repository.
 
+## Oto-1 (Clean & Isolate model weights)
+
+- Source: first-party. Oto-1 Clean (`crates/oto-dsp/models/oto1_clean.otow`, SHA-256
+  `6fc273b85e00e44d291dcf5a7ad8e4c6b10413e2583edc8e7f8f6a1666cbb48c`) and Oto-1 Isolate
+  (`crates/oto-dsp/models/oto1_isolate.otow`, SHA-256
+  `171d1cd2f66a5d267a13979ee3996ceb6ac971c6d74b7f2d0c68aac1dd924023`) were trained by the Oto
+  project and run on Oto's own pure-Rust kernel (`crates/oto-dsp/src/oto1`).
+- Used: both weight files, compiled into native builds with the `oto1` feature, which is on by
+  default (the browser build loads its weights at runtime instead).
+- License: MIT OR Apache-2.0, like the rest of Oto (code and weights).
+- Training data: only permissively licensed corpora (`docs/training-data-audit.md`). The weights
+  contain no audio, but in the spirit of the CC-BY terms the sources are credited here:
+  - **CSTR VCTK Corpus 0.92** (University of Edinburgh, Centre for Speech Technology Research),
+    CC-BY-4.0: 44,283 clips of 48 kHz studio speech.
+  - **NVIDIA HiFiTTS-2**, CC-BY-4.0 metadata over public-domain LibriVox recordings: 144,597
+    clips of fullband read speech.
+  - **FSD50K** (Freesound Datasets, Music Technology Group, Universitat Pompeu Fabra), filtered
+    per clip to CC0 and CC-BY-4.0 only: 43,379 clips of noise and interferers. Per-clip
+    attribution for the CC-BY clips (uploader, Freesound ID and licence) is in the dataset's
+    `*_clips_info_FSD50K.json` metadata.
+  - **FMA: A Dataset for Music Analysis** (Defferrard et al.), filtered per track to CC0 and
+    CC-BY only: 7,974 music clips. Per-track attribution is in the dataset's `tracks.csv`.
+  - Synthetic 48 kHz room impulse responses generated with **pyroomacoustics** (MIT), not
+    distributed.
+
 ## DeepFilterNet (libDF code and DeepFilterNet3 model weights)
 
 - Source: https://github.com/Rikorose/DeepFilterNet, commit
