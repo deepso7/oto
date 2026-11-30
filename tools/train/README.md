@@ -40,7 +40,7 @@ Convolutions only look along frequency, so the only temporal state is the GRU hi
 
 The contract is [`crates/oto-dsp/src/oto1/SPEC.md`](../../crates/oto-dsp/src/oto1/SPEC.md): file layout, flat config JSON (`{"arch":"oto1-b","channels":24,"gru_hidden":128}`, plus `meta_*` keys the kernel ignores), tensor names and shapes, features and equations. The models here follow it exactly, so `export_tensors()` is the file's tensor list, and `load_otow_into_model()` loads any v1 file, including the kernel's own random models.
 
-`tests/test_rust_parity.py` checks both directions at <= -90 dB (needs `cargo`; the wasm part also needs `node` and `web/demo/wasm/`): the kernel's `target/oto1/random-{a,b}.otow` run in PyTorch (streaming and batch) against `ref-{a,b}-out.f32`, and PyTorch exports (f32, f16, folded random BatchNorm, a `--smoke` checkpoint) run through every native backend with `oto1_bench --eval <model.otow> <in.f32> <out-prefix>` and through both wasm builds.
+`tests/test_rust_parity.py` checks both directions at <= -90 dB (needs `cargo`; the wasm part also needs `node` and `web/public/demo/wasm/`): the kernel's `target/oto1/random-{a,b}.otow` run in PyTorch (streaming and batch) against `ref-{a,b}-out.f32`, and PyTorch exports (f32, f16, folded random BatchNorm, a `--smoke` checkpoint) run through every native backend with `oto1_bench --eval <model.otow> <in.f32> <out-prefix>` and through both wasm builds.
 
 ```sh
 # random-weight files for Rust parity tests and browser benchmarks, plus a streaming fixture

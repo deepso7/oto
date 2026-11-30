@@ -232,7 +232,7 @@ p_head.weight [1,128]  p_head.bias [1]
 |---|---|
 | Kernels vs naive reference (`kernels.rs` tests) | Scalar, SSE2 and wasm `simd128` are bit-identical (same summation order: bias, then `i` ascending, no FMA). NEON and AVX2 use FMA and stay within −90 dB (measured about −130 dB end to end). Activations are bit-identical on every backend |
 | SIMD vs scalar, whole model (`tests.rs`) | ≤ −90 dB relative RMS over 300 hops |
-| wasm vs native (`web/demo/bench-node.mjs` against `ref-*.f32`) | ≤ −90 dB. The residual comes from `powf`/`log10` differing between libms |
+| wasm vs native (`web/scripts/bench-node.mjs` against `ref-*.f32`) | ≤ −90 dB. The residual comes from `powf`/`log10` differing between libms |
 | Rust scalar vs PyTorch (exporter side) | ≤ −90 dB on the reference vectors, max abs ≈ 1e-6 |
 
 - **Silence:** all-zero input gives an all-zero output, because every path multiplies `X`.

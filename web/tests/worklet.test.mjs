@@ -1,4 +1,5 @@
-// Unit tests for web/demo/worklet.js (zero dependencies; run with `node --test web/demo/worklet.test.mjs`).
+// Unit tests for web/public/demo/worklet.js (zero dependencies; run with `npm test` in web/,
+// or `node --test web/tests/worklet.test.mjs`).
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -7,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const WORKLET_SRC = readFileSync(join(here, "worklet.js"), "utf8");
+const WORKLET_SRC = readFileSync(join(here, "..", "public", "demo", "worklet.js"), "utf8");
 const HOP = 512;
 const DELAY = 2 * HOP;
 

@@ -1,0 +1,18 @@
+{
+  "name": "oto-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "predev": "node scripts/sync-demo-models.mjs",
+    "dev": "blume dev",
+    "prebuild": "node scripts/sync-demo-models.mjs",
+    "build": "blume build",
+    "doctor": "blume doctor",
+    "sync-models": "node scripts/sync-demo-models.mjs",
+    "test": "node --test tests/worklet.test.mjs",
+    "bench": "node scripts/bench-node.mjs"
+  },
+  "dependencies": {
+    "blume": "^2.2.7"
+  }
+}

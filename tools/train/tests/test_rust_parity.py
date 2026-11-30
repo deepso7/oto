@@ -6,7 +6,7 @@
   training checkpoint) run through the kernel on every native backend (``oto1_bench --eval``) and
   through the wasm builds in Node, matching PyTorch run on the exact stored weights.
 
-Needs ``cargo`` (skipped otherwise); the wasm check also needs ``node`` and ``web/demo/wasm/*.wasm``.
+Needs ``cargo`` (skipped otherwise); the wasm check also needs ``node`` and ``web/public/demo/wasm/*.wasm``.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from oto_train.models import stft as S
 
 ROOT = Path(__file__).resolve().parents[3]
 REF = ROOT / "target" / "oto1"
-WASM = ROOT / "web" / "demo" / "wasm"
+WASM = ROOT / "web" / "public" / "demo" / "wasm"
 GATE = -90.0
 HOPS = 200
 
@@ -84,7 +84,7 @@ def _wasm_eval(otow: Path, x: torch.Tensor, tmp: Path) -> dict[str, torch.Tensor
     outs = {}
     for build in ("simd", "scalar"):
         out = tmp / f"wasm-{build}.f32"
-        subprocess.run(["node", "--input-type=module", "-e", _NODE_EVAL, str(ROOT / "web/demo/bench-core.js"),
+        subprocess.run(["node", "--input-type=module", "-e", _NODE_EVAL, str(ROOT / "web/public/demo/bench-core.js"),
                         str(WASM / f"oto-{build}.wasm"), str(otow), str(inp), str(out)],
                        check=True, capture_output=True)  # fmt: skip
         outs[f"wasm-{build}"] = _f32(out)
@@ -157,7 +157,7 @@ def test_pytorch_export_in_rust(arch, dtype, tmp_path):
 
 
 @pytest.mark.skipif(shutil.which("node") is None or not (WASM / "oto-simd.wasm").exists(),
-                    reason="needs node and web/demo/wasm builds")  # fmt: skip
+                    reason="needs node and web/public/demo/wasm builds")  # fmt: skip
 @pytest.mark.parametrize("arch", ["a", "b"])
 def test_pytorch_export_in_wasm(arch, tmp_path):
     _check_pytorch_to_rust(_random_export(arch, DTYPE_F16, tmp_path), tmp_path, f"{arch.upper()} f16", wasm=True)

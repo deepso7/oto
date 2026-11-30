@@ -18,7 +18,7 @@
 //! The model itself delays by 512 samples; buffering 128-sample quanta into 512-sample hops adds
 //! another 512 (1024 total, 21.33 ms), the same as `FrameAdapter` natively.
 //!
-//! Build: `crates/oto-wasm/build-wasm.sh` (SIMD and scalar binaries into `web/demo/wasm/`).
+//! Build: `crates/oto-wasm/build-wasm.sh` (SIMD and scalar binaries into `web/public/demo/wasm/`).
 
 use oto_dsp::filters::Limiter;
 use oto_dsp::oto1::{Arch, HOP, Oto1, random_otow};
