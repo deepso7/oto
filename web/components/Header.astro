@@ -1,0 +1,12 @@
+---
+// Wraps Blume's built-in header so header actions that point at custom pages
+// outside `basePath` (like `/demo`) aren't rewritten to `/docs/demo`. See
+// lib/navigation.ts.
+import BlumeHeader from "blume/components/layout/Header.astro";
+import data from "blume:data";
+import { withCustomPageActions } from "../lib/navigation.ts";
+
+const props = Astro.props;
+---
+
+<BlumeHeader {...props} navigation={withCustomPageActions(data, props.navigation)} />

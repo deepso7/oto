@@ -1,10 +1,50 @@
 ---
 title: Introduction
-description: Oto is a realtime noise-cancelling virtual microphone for macOS and Linux, written in Rust.
+description: Oto is a realtime, local, open-source noise-cancelling virtual microphone for macOS, written in Rust. Pick "Oto Microphone" in any app and get a clean voice.
+sidebar:
+  label: Introduction
+  order: 1
 ---
 
-Oto sits between your real microphone and every app that records it. Pick **Oto Microphone** as the input in any app and it gets a clean voice.
+**Oto** sits between your physical microphone and every app on your machine. It exposes a system-wide virtual input device called **Oto Microphone**—pick it in Zoom, Google Meet, Discord, Slack, OBS, Audacity, Firefox, or any DAW, and every app gets clean, studio-shaped speech in realtime.
 
-:::note
-Oto works on macOS from a source checkout today. Signed builds and Linux support are next.
-:::
+Everything runs locally on your CPU in Rust. No account, no cloud processing, no telemetry, and **0% CPU when no app is recording**.
+
+## What Oto does
+
+- **Works in every app.** Unlike per-app noise suppression, Oto operates at the OS audio layer. Configure your mic, mode, and strength once and every app inherits it—including browsers, Electron apps, and audio tools that don't support Apple Voice Isolation.
+- **Two modes built on Oto-1.** **Noise Cancellation** removes fans, traffic, keyboards, and room hum with **21.33 ms** of chain latency. **Voice Isolation** removes nearby people talking too—and fails closed to silence if anything goes wrong, so it never leaks your raw mic.
+- **Zero-delay Voice Enhancer.** Presence-gated EQ, auto-gain, compression, and a −1 dBFS limiter (`Natural`, `Warm`, `Broadcast`) run inside the same audio hop with no extra latency.
+- **Native menu-bar app and headless CLI.** Control everything from a lightweight macOS menu-bar popover, or drive the exact same engine from the terminal with `oto`.
+- **Same Rust kernel in the browser.** Try Oto-1 live on your microphone with zero installation in the <a href="/demo">browser WASM demo</a>.
+
+## Platform support
+
+| Platform | Status | Notes |
+| --- | --- | --- |
+| **macOS 12.0+** | Available today | Signed and notarized `.dmg` / `.zip` releases (Apple Silicon & Intel). Installs a Core Audio HAL virtual mic driver. |
+| **Linux (PipeWire)** | Planned next | In-process PipeWire virtual source with zero root permissions required. |
+| **Browser (WASM)** | Available today | Pure-Rust Oto-1 kernel running in an `AudioWorklet` at <a href="/demo">/demo</a>. |
+
+## Explore the docs
+
+<CardGroup cols={2}>
+  <Card title="Installation & Setup" href="/installation">
+    Download the signed macOS app, install the Core Audio driver, and run the 5-second mic test.
+  </Card>
+  <Card title="Modes & Models" href="/modes-and-models">
+    Compare Oto-1 Clean, Oto-1 Isolate, DeepFilterNet3, DPDFNet-2, and RNNoise.
+  </Card>
+  <Card title="Voice Enhancer" href="/voice-enhancer">
+    Shape your voice with Natural, Warm, and Broadcast presets at zero extra latency.
+  </Card>
+  <Card title="CLI Reference" href="/cli">
+    Run headless, denoise WAV files offline, measure live latency, and verify fail-closed isolation.
+  </Card>
+  <Card title="How It Works" href="/how-it-works">
+    Inside the signal chain, Core Audio HAL loopback, realtime threading, and signed updates.
+  </Card>
+  <Card title="Browser Demo (WASM)" href="/browser-demo">
+    How the live WebAssembly AudioWorklet demo runs Oto-1 right in your browser.
+  </Card>
+</CardGroup>

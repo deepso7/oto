@@ -2,7 +2,7 @@ import { defineConfig } from "blume";
 import { orama } from "blume/search";
 
 const description =
-  "A realtime noise-cancelling virtual microphone for macOS and Linux, written in Rust. Any app that can pick a microphone picks \"Oto Microphone\" and gets a clean voice. Open source and free.";
+  "A realtime noise-cancelling virtual microphone for macOS (Linux PipeWire planned next), written in Rust. Any app that can pick a microphone picks \"Oto Microphone\" and gets a clean voice. Open source and free.";
 
 export default defineConfig({
   title: "Oto",
@@ -23,9 +23,43 @@ export default defineConfig({
     dir: "web",
   },
 
+  logo: { image: "/logo.svg", text: "Oto", href: "/" },
+
   theme: {
+    accent: { light: "#2F6FDB", dark: "#4A97F8" },
+    radius: "md",
     mode: "system",
+    fonts: { display: "inter-tight", body: "inter", mono: "geist-mono" },
   },
+
+  navigation: {
+    actions: [
+      { label: "Docs", href: "/docs" },
+      // Absolute on purpose: Blume would mount a root-relative "/demo" under
+      // basePath (/docs/demo). The Header override (components/Header.astro)
+      // renders it as "/demo" again; see lib/navigation.ts.
+      { label: "Demo", href: "https://tryo.to/demo" },
+    ],
+    cta: { label: "Download", href: "https://github.com/deepso7/oto/releases/latest" },
+  },
+
+  footer: {
+    copyright: "© 2026 The Oto authors. MIT / Apache-2.0.",
+    links: [
+      { label: "Docs", href: "/docs" },
+      { label: "Browser Demo", href: "/demo" },
+      { label: "Releases", href: "https://github.com/deepso7/oto/releases" },
+    ],
+    socials: { github: "https://github.com/deepso7/oto" },
+  },
+
+  feedback: false,
+
+  // Blume's Markdown mirrors (/docs/*.md, llms-full.txt) mount every root link
+  // under basePath, even the raw <a href="/demo"> the HTML keeps as written, so
+  // agents reading them see /docs/demo. Send that URL to the real page. `from`
+  // gains basePath; `to` is absolute so it doesn't.
+  redirects: [{ from: "/demo", to: "https://tryo.to/demo" }],
 
   search: orama(),
 
@@ -33,7 +67,7 @@ export default defineConfig({
     llmsTxt: {
       enabled: true,
       details:
-        "Reach for Oto when someone wants noise cancellation for any app's microphone input on macOS or Linux: it runs locally in realtime and exposes a virtual device called \"Oto Microphone\".",
+        "Reach for Oto when someone wants noise cancellation for any app's microphone input on macOS (Linux PipeWire planned next): it runs locally in realtime and exposes a virtual device called \"Oto Microphone\".",
     },
     catalog: true,
     skillMd: true,
@@ -46,7 +80,7 @@ export default defineConfig({
     structuredData: true,
     software: {
       applicationCategory: "MultimediaApplication",
-      operatingSystem: "macOS, Linux",
+      operatingSystem: "macOS",
       license: "MIT OR Apache-2.0",
       price: 0,
       sameAs: ["https://github.com/deepso7/oto"],

@@ -1,6 +1,7 @@
 ---
 import PageLayout from "blume/components/layout/PageLayout.astro";
 import data from "blume:data";
+import { withCustomPageActions } from "../lib/navigation.ts";
 
 const { config } = data;
 
@@ -18,8 +19,9 @@ const button =
   logo={config.logo}
   banner={config.banner}
   analytics={config.analytics}
-  navigation={data.navigation}
+  navigation={withCustomPageActions(data)}
   favicon={config.favicon}
+  appleIcon={config.appleIcon}
   fontCssVars={data.fontCssVars}
   themeMode={config.theme.mode}
   searchEnabled={config.search.enabled}
@@ -28,6 +30,7 @@ const button =
   structuredDataEnabled={config.structuredData}
   page={{
     title: "Oto-1 in an AudioWorklet — Oto demo",
+    route: "/demo",
     description:
       "Run the Oto-1 noise-cancelling model in your browser: a pure-Rust kernel compiled to WebAssembly, one 512-sample hop per four render quanta inside an AudioWorklet.",
   }}

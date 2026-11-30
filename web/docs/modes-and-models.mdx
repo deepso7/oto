@@ -1,0 +1,64 @@
+---
+title: Modes & Models
+description: Understand Noise Cancellation vs fail-closed Voice Isolation, strength levels, and every denoising model shipped in Oto.
+sidebar:
+  label: Modes & Models
+  order: 3
+---
+
+Oto's popover gives you two top-level modes—**Noise Cancellation** for everyday environments and **Voice Isolation** when other people are talking nearby—plus a strength control and a model picker in Settings.
+
+## Two modes
+
+### Noise Cancellation
+
+Removes steady and transient background noise (fans, air conditioning, mechanical keyboards, street traffic, room hum) while preserving natural voice timbre. Runs **Oto-1 Clean** by default.
+
+### Voice Isolation
+
+Removes both background noise **and** background speech—coworkers in an open office, a TV in the next room, or café chatter. Runs **Oto-1 Isolate**.
+
+:::important[Fail-closed by design]
+Voice Isolation never falls back to your raw microphone. If the engine hits a sample-rate mismatch, an inference error, or a realtime deadline overload, **Oto-1 Isolate outputs silence** until processing recovers (unless you explicitly turn Oto off). You can verify every fault path yourself with `oto fault-check`.
+:::
+
+## Strength
+
+In **Noise Cancellation** mode, Strength (`Light`, `Balanced`, `Strong`) adjusts the attenuation limit applied by the active denoiser rather than swapping models:
+
+- **Light** — gentle cleanup that leaves more natural room ambience intact.
+- **Balanced** *(default)* — clean speech with minimal vocal artifacts for daily calls.
+- **Strong** — aggressive suppression for loud environments like cafés, fans, or construction.
+
+In **Voice Isolation** mode, Oto-1 Isolate runs without dry-signal mixing to preserve its fail-closed guarantee, so Strength leaves its output unchanged.
+
+## Shipped models
+
+All models run at **48 kHz** on a single CPU thread—no GPU wakeups, no battery drain. Switching models mid-call fades out for 10 ms and preloads the new model before stopping audio streams so transitions stay clean.
+
+| Model | Role | Chain delay | Placement | Runtime | Licence |
+| --- | --- | --- | --- | --- | --- |
+| **Oto-1 Clean** | Default (Noise Cancellation) | **21.33 ms** | Inline audio callback | Pure Rust (`oto-dsp`), zero deps | MIT / Apache-2.0 |
+| **Oto-1 Isolate** | Voice Isolation (fail-closed) | **21.33 ms** | Inline audio callback | Pure Rust (`oto-dsp`), zero deps | MIT / Apache-2.0 |
+| **DeepFilterNet3** | Classic fullband standard | 40 ms | Realtime worker thread | `libDF` + `tract` | MIT / Apache-2.0 |
+| **DPDFNet-2** | Max tier (stronger suppression) | 60 ms | Realtime worker thread | ONNX Runtime (`ort`, Apple Silicon) | Apache-2.0 |
+| **RNNoise** | Low CPU mode | **20 ms** | Inline audio callback | `nnnoiseless` (pure Rust) | BSD-3-Clause |
+
+*Chain delay is one framing hop plus the model's algorithmic lookahead (`frame_samples + latency_samples` at 48 kHz). End-to-end latency also includes macOS Core Audio I/O buffering and the virtual mic loopback.*
+
+### Why Oto-1 is the default
+
+Before Oto-1, getting strong fullband denoising meant accepting DeepFilterNet3's 40 ms chain delay and per-frame heap allocations inside `tract`, which required an extra worker thread and ring reserve (~61–63 ms end-to-end).
+
+**Oto-1** is Oto's own first-party 48 kHz neural architecture (conv U-Net + bottleneck GRU with a complex ratio mask, 512-sample hop, ~733 KiB weights):
+
+- **Allocation-free inline inference.** Runs directly inside the realtime audio callback—no worker thread hop, no extra buffering reserve.
+- **Half the chain delay.** 21.33 ms (1024 samples at 48 kHz) compared to 40 ms for DeepFilterNet3 and 60 ms for DPDFNet-2.
+- **Clean, permissive provenance.** Trained on permissively licensed datasets (VCTK, HiFiTTS-2, FSD50K CC0/CC-BY, FMA CC0/CC-BY, and synthetic room impulse responses) with both code and weights dual-licensed **MIT / Apache-2.0**.
+- **Runs everywhere.** The exact same pure-Rust kernel ships in the macOS app, the `oto` CLI, and the <a href="/demo">WebAssembly browser demo</a>.
+
+### When to pick another model
+
+- **DPDFNet-2 (`--tier max`)**: Available on Apple Silicon Macs when you want maximum steady-noise suppression and don't mind higher latency (60 ms chain delay).
+- **DeepFilterNet3 (`--model dfn3`)**: A proven fullband fallback if you prefer its tonal character on your microphone.
+- **RNNoise (`--tier light`)**: Ultra-lightweight fallback (~0.6% of a core live) for older hardware or battery-constrained sessions.

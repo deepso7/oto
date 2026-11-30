@@ -1,0 +1,80 @@
+---
+title: Installation & Setup
+description: Download the signed macOS app or build Oto from source, install the virtual microphone driver, and test your audio in five seconds.
+sidebar:
+  label: Installation & Setup
+  order: 2
+---
+
+Oto runs on **macOS 12.0 (Monterey) or newer** on both Apple Silicon and Intel Macs. Linux (PipeWire) support is planned next.
+
+## Install on macOS
+
+<Steps>
+  <Step title="Download the latest release">
+    Grab the signed and notarized `.dmg` from [GitHub Releases](https://github.com/deepso7/oto/releases/latest), open it, and drag **Oto.app** into **Applications**.
+  </Step>
+  <Step title="Launch Oto from Applications">
+    Oto lives in your menu bar with no Dock icon. On first launch, a short onboarding flow walks through three steps:
+
+    1. **Install the audio driver.** Oto installs its signed Core Audio HAL plug-in into `/Library/Audio/Plug-Ins/HAL`. macOS prompts for your administrator password; system audio pauses briefly if `coreaudiod` restarts immediately, or the driver finishes loading on your next restart if other audio is active.
+    2. **Allow microphone access.** Grant Oto permission to read your physical microphone.
+    3. **Use Oto Microphone (optional).** Optionally make **Oto Microphone** your default system input—or pick it individually in Zoom, Meet, Discord, Slack, or OBS.
+  </Step>
+  <Step title="Run Hear the Difference">
+    Click **Hear the Difference** in the popover to record a 5-second clip and flip between your raw microphone and the cleaned signal before joining a call.
+  </Step>
+</Steps>
+
+:::note[Why audio may pause during driver setup]
+macOS only allows virtual input devices through a Core Audio HAL plug-in. Loading or updating that plug-in requires restarting `coreaudiod`. Oto blocks driver installation while an app is actively recording from **Oto Microphone**. If other audio is playing or recording when you install, Oto writes the driver to disk without interrupting it and asks you to restart your Mac so macOS loads it cleanly.
+:::
+
+## Build from source
+
+If you want to hack on Oto or use the headless `oto` CLI (which isn't bundled on `PATH` by the `.dmg`), you need a Rust toolchain and Xcode command-line tools.
+
+```bash
+git clone https://github.com/deepso7/oto.git
+cd oto
+
+# 1. Build and install the Core Audio HAL driver (asks for sudo; briefly pauses audio)
+scripts/macos/install-driver.sh
+
+# 2. Build and launch the menu-bar app bundle
+scripts/macos/bundle.sh && open target/bundle/Oto.app
+```
+
+To run the headless `oto` CLI without the menu-bar UI:
+
+```bash
+# Apple Silicon
+cargo run --release -p oto-cli -- run
+
+# Intel Mac (ONNX Runtime has no prebuilt x86_64 macOS binary)
+cargo run --release -p oto-cli --no-default-features --features oto1,dfn3 -- run
+```
+
+## Updates and recovery
+
+Oto checks for signed releases automatically every 24 hours (or on demand in **Settings → Updates**). Updates are verified with an offline Ed25519 signature (`oto-sign`), extracted through a bounded Rust ZIP verifier, and swapped into place atomically—never interrupting an active call.
+
+If a power loss or crash ever interrupts an update mid-swap, run the recovery command from a source checkout (see [Build from source](#build-from-source)):
+
+```bash
+# Apple Silicon
+cargo run --release -p oto-cli -- recover-update
+
+# Intel Mac
+cargo run --release -p oto-cli --no-default-features --features oto1,dfn3 -- recover-update
+```
+
+It safely finishes or rolls back the interrupted update and does nothing if everything is already clean.
+
+## Uninstall
+
+To remove Oto completely:
+
+1. If **Oto Microphone** is currently your default input in macOS **System Settings → Sound**, switch back to your physical microphone first (Oto only restores your previous default automatically when Oto itself set it and you uninstall from inside the app).
+2. Open Oto's **Settings** and click **Uninstall Driver** (or run `scripts/macos/uninstall-driver.sh` from a source checkout).
+3. Quit Oto and move **Oto.app** to the Trash.
