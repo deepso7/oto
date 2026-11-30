@@ -1,5 +1,5 @@
 use super::fft::Stft;
-use super::format::{DTYPE_F32, Otow, OtowWriter, Rng};
+use super::format::{DTYPE_F16, DTYPE_F32, DTYPE_Q8, Otow, OtowWriter, Rng};
 use super::*;
 use crate::{Denoiser, FrameAdapter};
 
@@ -337,4 +337,91 @@ fn candidate_b_v1_omitted_channels_falls_back_to_32() {
     let m = Oto1::from_otow(&w.finish()).unwrap();
     assert_eq!(m.arch(), Arch::B);
     assert_eq!(m.params(), 460_233);
+}
+
+/// A Candidate B `.otow` with seeded random weights at width `(c, h)`, stored as `dtype`.
+fn candidate_b_otow(c: usize, h: usize, dtype: u32, seed: u64) -> Vec<u8> {
+    use super::arch_b::{ArchB, ConfigB};
+    use super::layers::Source;
+    let cfg = ConfigB {
+        channels: c,
+        gru_hidden: h,
+    };
+    let mut tensors = Vec::new();
+    ArchB::build(
+        &mut Source::Random(Rng::new(seed), &mut tensors),
+        cfg,
+        Backend::Scalar,
+    )
+    .unwrap();
+    let mut w = OtowWriter::new(2, dtype, FLAG_ISOLATE, &cfg.json());
+    for (name, shape, data) in tensors {
+        w.add(&name, &shape, data);
+    }
+    w.finish()
+}
+
+/// The q8 size target: Candidate B at C=40, H=224 (about 1.10M parameters) must fit the 1.5 MB
+/// wire budget, and its q8 weights must stay close to the f16 ones end to end. Random weights
+/// are uniform, the worst case for per-row int8 (trained rows are peakier, which costs a little
+/// more step size but compresses far better).
+#[test]
+fn candidate_b_c40_h224_q8_is_small_and_close_to_f16() {
+    const BUDGET: usize = 1_500_000;
+    let f16 = candidate_b_otow(40, 224, DTYPE_F16, 9);
+    let q8 = candidate_b_otow(40, 224, DTYPE_Q8, 9);
+    let f32_ = candidate_b_otow(40, 224, DTYPE_F32, 9);
+    let o = Otow::parse(&q8).unwrap();
+    assert_eq!(o.dtype, DTYPE_Q8);
+    for t in &o.tensors {
+        let want = if t.shape.len() >= 2 {
+            DTYPE_Q8
+        } else {
+            DTYPE_F16
+        };
+        assert_eq!(t.dtype, want, "{}", t.name);
+    }
+    let q8_elems: usize = o
+        .tensors
+        .iter()
+        .filter(|t| t.dtype == DTYPE_Q8)
+        .map(|t| t.data.len())
+        .sum();
+
+    let mut m16 = Oto1::from_otow_with(&f16, Backend::Scalar).unwrap();
+    let mut m8 = Oto1::from_otow_with(&q8, Backend::Scalar).unwrap();
+    let mut m32 = Oto1::from_otow_with(&f32_, Backend::Scalar).unwrap();
+    assert!(m8.is_isolating());
+    let params = m8.params();
+    let x = input(300, 21);
+    let (y16, y8, y32) = (run(&mut m16, &x), run(&mut m8, &x), run(&mut m32, &x));
+    let ps: Vec<f32> = [&m16, &m8].iter().map(|m| m.p_target()).collect();
+    let db = err_db(&y8, &y16);
+    let db16 = err_db(&y16, &y32);
+    let db8 = err_db(&y8, &y32);
+    let max_diff = y8
+        .iter()
+        .zip(&y16)
+        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    let peak = y16.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    println!(
+        "Candidate B C=40 H=224: {params} params ({q8_elems} as q8); .otow f32 {} / f16 {} / \
+         q8 {} bytes (budget {BUDGET}); q8 vs f16 {db:.1} dB (SNR {:.1} dB), max |diff| \
+         {max_diff:.2e} (peak {peak:.3}); vs f32: f16 {db16:.1} dB, q8 {db8:.1} dB; p_target \
+         f16 {:.4} q8 {:.4}",
+        f32_.len(),
+        f16.len(),
+        q8.len(),
+        -db,
+        ps[0],
+        ps[1],
+    );
+    assert!((1_090_000..1_110_000).contains(&params), "{params}");
+    assert!(q8.len() < BUDGET, "q8 {} bytes", q8.len());
+    assert!(f16.len() > BUDGET, "f16 {} bytes should not fit", f16.len());
+    // Raw q8 size: one byte per q8 weight, 4 per row scale, 2 per f16 vector entry, padding.
+    assert!(q8.len() < q8_elems + 2 * (params - q8_elems) + 64 * 1024);
+    assert!(db <= -40.0, "q8 vs f16 {db:.1} dB"); // measured -48 dB
+    assert!(max_diff <= 0.02 * peak, "max |diff| {max_diff}"); // measured 0.6%
+    assert!((ps[0] - ps[1]).abs() < 0.01, "{ps:?}");
 }

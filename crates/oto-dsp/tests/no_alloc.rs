@@ -230,6 +230,62 @@ fn oto1_process_frame_never_allocates() {
     }
 }
 
+/// A q8 `.otow` dequantizes once at load, so the larger Candidate B it makes room for (C=40,
+/// H=224, ~1.10M parameters) runs on the same allocation-free kernels as an f16 one.
+#[cfg(feature = "oto1")]
+#[test]
+fn oto1_q8_c40_h224_never_allocates() {
+    use oto_dsp::Denoiser;
+    use oto_dsp::oto1::arch_b::{ArchB, ConfigB};
+    use oto_dsp::oto1::format::{DTYPE_Q8, Otow, OtowWriter, Rng};
+    use oto_dsp::oto1::layers::Source;
+    use oto_dsp::oto1::{Backend, HOP, Oto1};
+    let cfg = ConfigB {
+        channels: 40,
+        gru_hidden: 224,
+    };
+    let mut tensors = Vec::new();
+    ArchB::build(
+        &mut Source::Random(Rng::new(2), &mut tensors),
+        cfg,
+        Backend::Scalar,
+    )
+    .unwrap();
+    let mut w = OtowWriter::new(2, DTYPE_Q8, 0, &cfg.json());
+    for (name, shape, data) in tensors {
+        w.add(&name, &shape, data);
+    }
+    let bytes = w.finish();
+    assert!(
+        Otow::parse(&bytes)
+            .unwrap()
+            .tensors
+            .iter()
+            .any(|t| t.dtype == DTYPE_Q8)
+    );
+    let sr = oto_dsp::SAMPLE_RATE as usize;
+    let mut audio = signal::noisy_speech(sr, 5);
+    audio.extend(std::iter::repeat_n(0.0, sr / 4));
+    for be in Backend::all() {
+        let mut model = Oto1::from_otow_with(&bytes, be).unwrap();
+        assert!(model.params() > 1_090_000);
+        let mut out = vec![0.0f32; HOP];
+        let mut energy = 0.0f32;
+        let (heap, ()) = count(|| {
+            for frame in audio.as_chunks::<HOP>().0 {
+                model.process_frame(frame, &mut out);
+                energy += out.iter().map(|v| v * v).sum::<f32>();
+            }
+        });
+        assert_eq!(
+            heap.calls(),
+            0,
+            "q8 C=40 H=224 {be:?}: process_frame touched the heap: {heap:?}"
+        );
+        assert!(energy > 0.0, "{be:?}: silent output");
+    }
+}
+
 /// The shipped Oto-1 Clean and Isolate chains with the Voice Enhancer on: `Chain::process`, the
 /// realtime setters and preset switches (including to and from `Off`) never touch the heap.
 #[cfg(all(feature = "oto1", not(target_arch = "wasm32")))]
