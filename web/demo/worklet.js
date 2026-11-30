@@ -56,6 +56,7 @@ class OtoProcessor extends AudioWorkletProcessor {
     const o = options.processorOptions || {};
     this.bypass = true;
     this.forcedBypass = !!o.forcedBypass;
+    this.isolating = !!o.isolating || OtoProcessor._otowIsIsolating(o.weights);
     this.error = null;
     this.errorCode = null;
     this.pos = 0;
@@ -120,6 +121,8 @@ class OtoProcessor extends AudioWorkletProcessor {
       const warmMs = now() - t0;
       w.oto_reset();
       this.inView.fill(0);
+      const isolating = typeof w.oto_is_isolating === "function" ? w.oto_is_isolating() : 0;
+      if (isolating) this.isolating = true;
       this.port.postMessage({
         type: "ready",
         simd: w.oto_simd(),
@@ -129,7 +132,7 @@ class OtoProcessor extends AudioWorkletProcessor {
         warmupMs: warmMs,
         latencySamples: DELAY,
         voicePreset: this.voicePreset,
-        isolating: typeof w.oto_is_isolating === "function" ? w.oto_is_isolating() : 0,
+        isolating: this.isolating ? 1 : 0,
       });
       this.bypass = false;
     } catch (e) {
@@ -170,6 +173,19 @@ class OtoProcessor extends AudioWorkletProcessor {
     if (typeof w.oto_set_voice_preset !== "function") return 0;
     w.oto_set_voice_preset(code);
     return typeof w.oto_voice_preset === "function" ? w.oto_voice_preset() : code;
+  }
+
+  // Peeks the .otow v1 header flags word (bytes 16..20, little-endian; bit 0 = FLAG_ISOLATE)
+  // before init so fail-closed isolation holds even on sample-rate mismatch or init failure.
+  // Uses ArrayBuffer.isView / Uint8Array rather than `instanceof ArrayBuffer` so buffers
+  // transferred from another JS realm (main thread -> AudioWorkletGlobalScope) work reliably.
+  static _otowIsIsolating(weights) {
+    if (!weights || typeof weights.byteLength !== "number" || weights.byteLength < 20) return false;
+    const b = ArrayBuffer.isView(weights)
+      ? new Uint8Array(weights.buffer, weights.byteOffset, weights.byteLength)
+      : new Uint8Array(weights);
+    if (b[0] !== 0x4f || b[1] !== 0x54 || b[2] !== 0x4f || b[3] !== 0x57) return false;
+    return (b[16] & 1) !== 0;
   }
 
   // Module first; if it is missing or will not instantiate here, compile the bytes instead.
@@ -262,6 +278,9 @@ class OtoProcessor extends AudioWorkletProcessor {
     let i = 0;
     while (i < n) {
       const live = !this.bypass && !this.forcedBypass && !this.overloaded && this.refillHops === 0;
+      // Fail closed for isolating models on automatic failures (init error, wrong sampleRate,
+      // overload, refill); explicit user bypass (forcedBypass) still passes dry audio.
+      const failSilence = this.isolating && !this.forcedBypass;
       // Run up to the end of the quantum or of the hop, whichever comes first, so pos stays in
       // 0..HOP-1 and the hop fires exactly when 512 samples are in (same timing as 4 x 128).
       const end = i + Math.min(n - i, HOP - pos);
@@ -272,7 +291,7 @@ class OtoProcessor extends AudioWorkletProcessor {
         dry[dryPos] = x;
         dryPos = dryPos + 1 === DELAY ? 0 : dryPos + 1;
         if (inView) inView[pos] = x;
-        out[i] = live ? outView[pos] : d;
+        out[i] = live ? outView[pos] : failSilence ? 0 : d;
       }
       if (pos === HOP) {
         pos = 0;

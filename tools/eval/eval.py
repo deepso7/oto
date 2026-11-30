@@ -42,7 +42,7 @@ import metrics as mx  # noqa: E402
 from wavio import Audio, read_wav, write_wav  # noqa: E402
 
 REPO = HERE.parent.parent
-DEFAULT_MODELS = ["rnnoise", "dfn3", "dpdfnet2_48khz_hr"]
+DEFAULT_MODELS = ["rnnoise", "oto1_clean", "dpdfnet2_48khz_hr"]
 STRENGTHS = ["light", "balanced", "strong"]
 # Engine attenuation caps per strength (oto-engine `Strength`); Strong is unlimited, 60 dB here.
 # Used only by the oracle processor.
@@ -74,6 +74,7 @@ class ModelSpec:
     path: str | None = None
     sha256: str | None = None
     extra_delay_tolerance: int = 0
+    fail_closed: bool = False
     raw: dict = field(default_factory=dict)
 
     @property
@@ -84,7 +85,7 @@ class ModelSpec:
     def from_toml(cls, key: str, t: dict) -> "ModelSpec":
         rs = t.get("resampler_latency_ms")
         tol = int(math.ceil(max(rs) * ENGINE_RATE / 1000)) if rs else 0
-        return cls(key=key, cli_model=t.get("cli_model", key), cli_tier=t.get("cli_tier"), frame_samples=int(t["frame_samples"]), latency_samples=int(t["latency_samples"]), sample_rate=int(t.get("sample_rate", ENGINE_RATE)), ship_in_release=bool(t.get("ship_in_release", False)), status=t.get("status", ""), engine_name=t.get("engine_name"), path=t.get("path"), sha256=t.get("sha256"), extra_delay_tolerance=tol, raw=t)
+        return cls(key=key, cli_model=t.get("cli_model", key), cli_tier=t.get("cli_tier"), frame_samples=int(t["frame_samples"]), latency_samples=int(t["latency_samples"]), sample_rate=int(t.get("sample_rate", ENGINE_RATE)), ship_in_release=bool(t.get("ship_in_release", False)), status=t.get("status", ""), engine_name=t.get("engine_name"), path=t.get("path"), sha256=t.get("sha256"), extra_delay_tolerance=tol, fail_closed=bool(t.get("fail_closed", False)), raw=t)
 
 
 def load_toml(path: Path) -> dict:
@@ -132,13 +133,20 @@ def verify_hashes(models: dict[str, ModelSpec], repo: Path = REPO) -> list[dict]
     return rows
 
 
-def ci_gates(gates: dict, model: str, strength: str) -> dict:
+def ci_gates(gates: dict, model: str, strength: str, *, fail_closed: bool = False) -> dict:
     """Shared [ci] bars, then [ci.<strength>], then the model's [models.<m>.ci] and
-    [models.<m>.ci.<strength>]. Later tables override earlier ones."""
+    [models.<m>.ci.<strength>]. Later tables override earlier ones. Models marked
+    `fail_closed = true` in MODELS.toml omit the dry-mix strength floor, so shared
+    `max_noise_only_model_attenuation_db` caps do not apply unless set per-model."""
     out: dict = {}
-    for table in (gates.get("ci", {}), gates.get("models", {}).get(model, {}).get("ci", {})):
-        out.update({k: v for k, v in table.items() if not isinstance(v, dict)})
-        out.update(table.get(strength, {}))
+    shared = gates.get("ci", {})
+    out.update({k: v for k, v in shared.items() if not isinstance(v, dict)})
+    out.update(shared.get(strength, {}))
+    if fail_closed:
+        out.pop("max_noise_only_model_attenuation_db", None)
+    per_model = gates.get("models", {}).get(model, {}).get("ci", {})
+    out.update({k: v for k, v in per_model.items() if not isinstance(v, dict)})
+    out.update(per_model.get(strength, {}))
     return out
 
 
@@ -438,7 +446,7 @@ def run_ci(models: list[ModelSpec], strengths: list[str], proc: Processor, gates
                 except (ProcessError, ValueError, OSError) as e:
                     row["errors"].append(f"{f['name']}: {e}")
             row["metrics"] = aggregate_ci(row["fixtures"], calib)
-            row["checks"] = evaluate_gates(row["metrics"], ci_gates(gates, model.key, strength))
+            row["checks"] = evaluate_gates(row["metrics"], ci_gates(gates, model.key, strength, fail_closed=model.fail_closed))
             if row["errors"]:
                 row["checks"].append({"gate": "process", "metric": "errors", "op": "max", "threshold": 0, "value": len(row["errors"]), "status": "fail"})
             log(f"  {model.key:22} {strength:9} {_verdict(row['checks'])}")

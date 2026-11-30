@@ -1057,3 +1057,83 @@ fn biquad_eq_sections_flush_denormals_and_recover_from_non_finite_input() {
         assert!(!sub(f.tick(0.0)));
     }
 }
+
+#[test]
+fn fail_closed_broadcast_emits_no_eq_tail_after_reenable_or_inference_error() {
+    struct SilentOrFail {
+        fail_left: u32,
+        failed: bool,
+    }
+    impl Denoiser for SilentOrFail {
+        fn frame_size(&self) -> usize {
+            512
+        }
+        fn latency(&self) -> usize {
+            512
+        }
+        fn process_frame(&mut self, input: &[f32], output: &mut [f32]) {
+            if self.fail_left > 0 {
+                self.fail_left -= 1;
+                self.failed = true;
+                output.fill(0.0);
+            } else {
+                self.failed = false;
+                output.copy_from_slice(input);
+            }
+        }
+        fn inject_fault(&mut self, frames: u32) -> bool {
+            self.fail_left = frames;
+            true
+        }
+        fn last_frame_failed(&self) -> bool {
+            self.failed
+        }
+    }
+
+    // 1. Re-enabling fail-closed isolation after bypass with Broadcast must emit exact silence
+    //    during warmup (no EQ biquad ringing from the bypassed dry signal).
+    let mut chain = Chain::with_denoiser(
+        Model::Oto1Isolate,
+        Box::new(SilentOrFail {
+            fail_left: 0,
+            failed: false,
+        }),
+    );
+    chain.set_voice_preset(VoicePreset::Broadcast);
+    chain.set_enabled(false);
+    let mut loud: Vec<f32> = (0..2048).map(|i| (i as f32 * 0.09).sin() * 0.6).collect();
+    chain.process(&mut loud);
+    // Leave bypass mid-frame and feed more loud input while model is warming up.
+    chain.set_enabled(true);
+    let mut check = vec![0.5f32; 512];
+    chain.process(&mut check);
+    let peak = check.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+    assert_eq!(
+        peak, 0.0,
+        "EQ tail leaked after leaving bypass: peak {peak}"
+    );
+
+    // 2. An inference error during active Broadcast must also output exact silence (no EQ tail
+    //    from the preceding healthy frame).
+    let mut chain = Chain::with_denoiser(
+        Model::Oto1Isolate,
+        Box::new(SilentOrFail {
+            fail_left: 0,
+            failed: false,
+        }),
+    );
+    chain.set_voice_preset(VoicePreset::Broadcast);
+    let mut warm: Vec<f32> = (0..2048).map(|i| (i as f32 * 0.09).sin() * 0.6).collect();
+    chain.process(&mut warm);
+    assert!(chain.inject_inference_error(2));
+    // Trigger the failed frame boundary, then read the failed frame's output.
+    let mut trigger = vec![0.4f32; 512];
+    chain.process(&mut trigger);
+    let mut failed_out = vec![0.4f32; 512];
+    chain.process(&mut failed_out);
+    let fail_peak = failed_out.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+    assert_eq!(
+        fail_peak, 0.0,
+        "EQ tail leaked during failed frame: peak {fail_peak}"
+    );
+}

@@ -613,9 +613,12 @@ impl Chain {
     /// When `false`, denoising is bypassed (high-pass and limiter still run) and no inference runs.
     pub fn set_enabled(&mut self, enabled: bool) {
         if enabled && !self.enabled && self.is_fail_closed() {
-            // Up to one frame of bypassed (dry) output is still buffered: drop it, so the raw
-            // input stops the moment isolation is switched on.
+            // Up to one frame of bypassed (dry) output is still buffered: drop it and clear
+            // post-denoise filter/limiter history so dry audio cannot ring out of EQ biquads
+            // once isolation is switched back on.
             self.denoise.drop_pending_output();
+            self.enhancer.reset();
+            self.limiter.reset();
         }
         self.enabled = enabled;
         self.denoise.denoiser_mut().set_enabled(enabled);
@@ -694,8 +697,19 @@ impl Chain {
                 let len = (n - self.denoise.pos).min(rest.len());
                 let (seg, tail) = rest.split_at_mut(len);
                 let presence = self.denoise.denoiser().presence;
+                let failed_silenced = self.is_fail_closed()
+                    && self.enabled
+                    && self.denoise.denoiser().model.last_frame_failed();
                 self.denoise.process_in_place(seg);
-                self.enhancer.process(seg, presence);
+                if failed_silenced {
+                    // Fail closed through the enhancer too: clear EQ/compressor state so prior
+                    // audio cannot ring out during a failed inference frame.
+                    self.enhancer.reset();
+                    self.limiter.reset();
+                    seg.fill(0.0);
+                } else {
+                    self.enhancer.process(seg, presence);
+                }
                 rest = tail;
             }
         } else {

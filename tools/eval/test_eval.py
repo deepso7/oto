@@ -314,6 +314,16 @@ class GateTests(unittest.TestCase):
         self.assertEqual(harness.ci_gates(self.gates, "dfn3", "strong")["min_noise_only_attenuation_db"], 40.0)
         self.assertEqual(harness.ci_gates(self.gates, "dfn3", "light")["max_noise_only_model_attenuation_db"], 12.5)
         self.assertNotIn("max_noise_only_model_attenuation_db", harness.ci_gates(self.gates, "dfn3", "strong"))
+        # Fail-closed Voice Isolation models omit the dry-mix strength floor, so shared upper caps are skipped.
+        self.assertNotIn("max_noise_only_model_attenuation_db", harness.ci_gates(self.gates, "oto1_isolate", "light", fail_closed=True))
+        self.assertNotIn("max_noise_only_model_attenuation_db", harness.ci_gates(self.gates, "oto1_isolate", "balanced", fail_closed=True))
+        self.assertEqual(harness.ci_gates(self.gates, "oto1_clean", "balanced", fail_closed=False)["max_noise_only_model_attenuation_db"], 24.5)
+        models = harness.load_models(REPO / "MODELS.toml")
+        self.assertTrue(models["oto1_isolate"].fail_closed)
+        self.assertTrue(models["nearfield_v2_3_fast"].fail_closed)
+        self.assertFalse(models["oto1_clean"].fail_closed)
+        self.assertIn("oto1_clean", harness.DEFAULT_MODELS)
+        self.assertNotIn("dfn3", harness.DEFAULT_MODELS)
 
     def test_gates_file_shape(self):
         g = self.gates

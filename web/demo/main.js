@@ -95,7 +95,12 @@ function voicePreset() {
 
 function opts() {
   const model = $("model").value;
-  return { arch: model === "random-2" ? 2 : 1, seed: 1, voicePreset: voicePreset() };
+  return {
+    arch: model === "random-2" ? 2 : 1,
+    seed: 1,
+    voicePreset: voicePreset(),
+    isolating: model === "oto1_isolate",
+  };
 }
 
 function fmt(name, s) {
@@ -214,13 +219,13 @@ async function startLive() {
     if (gen !== liveGen) return;
     session.ctx = new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
     const rateBypass = session.ctx.sampleRate !== 48000;
-    if (rateBypass) log(`!! context runs at ${session.ctx.sampleRate} Hz, not 48000: Oto-1 stays bypassed (matched-delay dry signal only; resampling is not implemented in the demo)`);
+    if (rateBypass) log(`!! context runs at ${session.ctx.sampleRate} Hz, not 48000: Oto-1 cannot run (resampling is not implemented in the demo; Isolate outputs silence unless Bypass is checked)`);
     await session.ctx.audioWorklet.addModule("worklet.js");
     if (gen !== liveGen) return;
     const w = await weights();
     if (gen !== liveGen) return;
     const preset0 = voicePreset();
-    const node = makeNode(session.ctx, wasm, w, { forcedBypass: rateBypass || $("bypass").checked, voicePreset: preset0 });
+    const node = makeNode(session.ctx, wasm, w, { forcedBypass: $("bypass").checked, voicePreset: preset0 });
     session.node = node;
     let initReady = false;
     let initError = false;
@@ -229,7 +234,7 @@ async function startLive() {
       const d = e.data;
       if (d.type === "ready") {
         initReady = true;
-        log(`live: ${name} build ready, ${modelLabel()}${d.isolating ? " (Isolate: bypass/overload pass dry audio, background voices included)" : ""}, simd=${d.simd}, ${d.params} params, Voice Enhancer ${PRESET_NAMES[d.voicePreset]}, warm-up ${d.warmup} hops in ${f(d.warmupMs)} ms, chain delay ${d.latencySamples} samples (21.33 ms) + context/device latency`);
+        log(`live: ${name} build ready, ${modelLabel()}${d.isolating ? " (Isolate: fails closed to silence on overload/error; explicit bypass passes dry audio)" : ""}, simd=${d.simd}, ${d.params} params, Voice Enhancer ${PRESET_NAMES[d.voicePreset]}, warm-up ${d.warmup} hops in ${f(d.warmupMs)} ms, chain delay ${d.latencySamples} samples (21.33 ms) + context/device latency`);
       }
       if (d.type === "error") {
         initError = true;

@@ -413,3 +413,59 @@ test("voicePreset without the exports (old wasm) or without a model stays safe",
   for (let i = DELAY; i < input.length; i++) assert.equal(out[i], input[i - DELAY]);
   assert.equal(badEnv.stats().calls.length, 0);
 });
+
+test("isolating model fails closed to silence on wrong sampleRate, init error, overload, and refill, while explicit bypass stays dry", () => {
+  // Minimal .otow header with FLAG_ISOLATE (bit 0 at byte offset 16).
+  const isoHeader = new ArrayBuffer(20);
+  const dv = new DataView(isoHeader);
+  dv.setUint8(0, 0x4f);
+  dv.setUint8(1, 0x54);
+  dv.setUint8(2, 0x4f);
+  dv.setUint8(3, 0x57);
+  dv.setUint32(16, 1, true);
+
+  const input = new Float32Array(2048).map((_, i) => (i + 1) * 0.001);
+
+  // 1. Unsupported sample rate (44.1 kHz) with Isolate .otow header -> silence, never dry.
+  const rateEnv = loadWorklet({ sampleRate: 44100 });
+  const rateProc = new rateEnv.Processor({ processorOptions: { bytes: new ArrayBuffer(8), weights: isoHeader, warmup: 0 } });
+  assert.equal(rateProc.bypass, true);
+  assert.equal(rateProc.isolating, true);
+  const rateOut = runStream(rateProc, input, [128]);
+  assert.ok(rateOut.every((v) => v === 0), "expected silence at 44.1 kHz for Isolate");
+
+  // Explicit user bypass still passes dry audio.
+  rateProc.port.onmessage({ data: { type: "bypass", value: true } });
+  const dryOut = runStream(rateProc, input, [128]);
+  assert.ok(dryOut.some((v) => v !== 0), "explicit bypass should pass dry audio");
+
+  // 2. Init failure with isolating: true flag (even without a valid .otow header) -> silence.
+  const errEnv = loadWorklet({ wasmOverrides: { exports: { oto_init_random: () => 1 } } });
+  const errProc = new errEnv.Processor({ processorOptions: { bytes: new ArrayBuffer(8), isolating: true, warmup: 0 } });
+  assert.equal(errProc.bypass, true);
+  const errOut = runStream(errProc, input, [128]);
+  assert.ok(errOut.every((v) => v === 0), "expected silence on init failure for Isolate");
+
+  // 3. Overload and unoverload recovery refill -> silence, never dry.
+  const ovEnv = loadWorklet({ hopCostMs: 3.0, wasmOverrides: { exports: { oto_is_isolating: () => 1 } } });
+  const ovProc = new ovEnv.Processor({ processorOptions: { bytes: new ArrayBuffer(8), weights: isoHeader, warmup: 0 } });
+  const block = new Float32Array(128).fill(0.5);
+  const out = new Float32Array(128);
+  // Trip overload after 1 second of slow hops.
+  for (let q = 0; q < 8; q++) {
+    if (q === 7) ovEnv.advanceTime(1.1);
+    ovProc.process([[block]], [[out]]);
+  }
+  assert.equal(ovProc.overloaded, true);
+  for (let q = 0; q < 8; q++) {
+    ovProc.process([[block]], [[out]]);
+    assert.ok(out.every((v) => v === 0), `expected silence while overloaded (q=${q})`);
+  }
+  // Recovery refill (2 hops = 8 quanta) must also stay silent, not dry.
+  ovProc.port.onmessage({ data: { type: "unoverload" } });
+  assert.equal(ovProc.refillHops, 2);
+  for (let q = 0; q < 8; q++) {
+    ovProc.process([[block]], [[out]]);
+    assert.ok(out.every((v) => v === 0), `expected silence during refill (q=${q})`);
+  }
+});
