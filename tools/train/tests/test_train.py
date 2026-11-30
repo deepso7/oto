@@ -1,3 +1,5 @@
+import math
+
 import pytest
 import torch
 
@@ -263,6 +265,44 @@ def test_isolate_and_60s_long_seq_presets():
     iso = parse_args(["--arch", "b", "--isolate", "--long-seq", "--seconds", "60", "--batch-size", "4", "--lr", "1e-4"])
     assert iso.seconds == 60.0 and iso.batch_size == 4 and iso.lr == 1e-4
     mc = mix_config(iso)
-    assert mc.p_interferer == 0.75 and mc.p_user_far == 0.15 and mc.p_bandlimit == 0.35 and mc.p_mid_pause == 0.50 and mc.p_background_only == 0.05
+    assert mc.p_interferer == 0.75 and mc.p_user_far == 0.20 and mc.p_bandlimit == 0.35 and mc.p_mid_pause == 0.50 and mc.p_background_only == 0.05
     assert mc.bandlimits == (2_800.0, 3_400.0, 3_500.0, 4_000.0, 7_500.0, 8_000.0, 12_000.0)
     assert loss_weights(iso).silent == 0.25
+
+
+def test_path_a_plus_presets_and_val_batches():
+    clean = parse_args(["--arch", "b"])
+    assert clean.val_batches == 64 and clean.export_dtype == "f16" and clean.save_every == 0
+    assert parse_args(["--smoke"]).val_batches == 1
+    mc_clean = mix_config(clean)
+    assert mc_clean.p_hpf == 0.30 and mc_clean.p_interferer == 0.0 and mc_clean.p_second_interferer == 0.0
+    mc = mix_config(parse_args(["--arch", "b", "--isolate"]))
+    assert mc.p_user_far == 0.20 and mc.p_interferer == 0.75 and mc.p_background_only == 0.05
+    assert mc.sir_db == (-8.0, 15.0) and mc.p_hpf == 0.30 and mc.hpf_hz == (100.0, 350.0)
+    assert mc.p_second_interferer == 0.20 and mc.p_interferer_pause == 0.30
+    assert 2_800.0 in mc.bandlimits and 3_400.0 in mc.bandlimits
+    assert parse_args(["--export-dtype", "q8"]).export_dtype == "q8"
+    with pytest.raises(SystemExit):
+        parse_args(["--export-dtype", "int4"])
+
+
+def test_smoke_path_a_plus_c40_h224_isolate(tmp_path):
+    res = main(["--smoke", "--arch", "b", "--set", "channels=40", "--set", "gru_hidden=224", "--isolate",
+                "--steps", "2", "--save-every", "1", "--ckpt-dir", str(tmp_path)])  # fmt: skip
+    assert res["step"] == 2 and math.isfinite(res["loss"]) and math.isfinite(res["val"])
+    o = read_otow(tmp_path / "best.otow")
+    assert o.config["channels"] == 40 and o.config["gru_hidden"] == 224 and o.config["meta_step"] == 2
+    latest = torch.load(tmp_path / "latest.pt", map_location="cpu", weights_only=True)
+    assert latest["step"] == 2 and latest["model_cfg"]["channels"] == 40 and latest["ema"]
+    assert all(torch.isfinite(v).all() for v in latest["ema"].values() if v.dtype.is_floating_point)
+    assert [p.name for p in sorted(tmp_path.glob("step-*.pt"))] == ["step-000001.pt", "step-000002.pt"]
+
+
+def test_export_dtype_q8_fails_fast_without_q8_support(tmp_path):
+    from oto_train import export_otow as E
+
+    if hasattr(E, "DTYPE_Q8"):
+        pytest.skip(".otow Q8 packing available")
+    with pytest.raises(ValueError, match="Q8"):
+        main(["--smoke", "--arch", "b", "--steps", "1", "--export-dtype", "q8", "--ckpt-dir", str(tmp_path)])
+    assert not (tmp_path / "latest.pt").exists()

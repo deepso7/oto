@@ -29,6 +29,19 @@ Phase 3 (Isolate) hooks (all off by default via ``p_interferer = 0`` / ``p_user_
   pauses (``25%-75%`` silent span applied before RIR convolution so room decay is natural while
   the interferer continues), and background-only clips (target is all zeros -> exercises the
   silent-target loss).
+
+Path A+ hooks (also off by default via ``p_hpf = 0`` / ``p_second_interferer = 0`` /
+``p_interferer_pause = 0``):
+
+* telephone / Bluetooth / laptop-mic low-cut (``hpf_hz``, smooth FFT high-pass) applied to the
+  input *and* the target, so the model is never asked to hallucinate sub-bass the device never
+  captured (the loss only masks above ``f_max``);
+* a second overlapping background talker (another batch item's interferer, or a circular time
+  shift of the same one when ``B == 1``) at ``second_interferer_db`` relative to the first, before
+  the pair is scaled to the target SIR;
+* bursty background talkers: a 20 ms cosine-faded silent span (``interferer_pause_frac`` of the
+  clip, anywhere including the edges) applied to the dry interferer before RIR convolution, with
+  the SIR gain compensated so the talker keeps its nominal level while active.
 """
 
 from __future__ import annotations
@@ -67,6 +80,13 @@ class MixConfig:
     p_mid_pause: float = 0.0
     mid_pause_frac: tuple[float, float] = (0.25, 0.75)
     p_background_only: float = 0.0
+    # Path A+ hooks
+    p_hpf: float = 0.0
+    hpf_hz: tuple[float, float] = (100.0, 350.0)  # telephone / Bluetooth / laptop-mic low-cut
+    p_second_interferer: float = 0.0
+    second_interferer_db: tuple[float, float] = (-9.0, 3.0)  # relative to the first interferer
+    p_interferer_pause: float = 0.0
+    interferer_pause_frac: tuple[float, float] = (0.20, 0.55)
 
 
 def fft_conv(x: Tensor, h: Tensor) -> Tensor:
@@ -112,6 +132,17 @@ def lowpass_fft(x: Tensor, cutoff: Tensor) -> Tensor:
     return torch.fft.irfft(X * g, n=n, dim=-1)
 
 
+def highpass_fft(x: Tensor, cutoff: Tensor, rolloff: float = 100.0) -> Tensor:
+    """Smooth high-pass (cosine roll-off over ``rolloff`` Hz centred on ``cutoff``) per batch item."""
+    n = x.shape[-1]
+    X = torch.fft.rfft(x.float(), dim=-1)
+    f = torch.fft.rfftfreq(n, 1.0 / SR).to(x.device)[None, :]
+    c = cutoff.to(x.device).float()[:, None]
+    g = torch.clamp((f - c + rolloff / 2) / rolloff, 0, 1)
+    g = 0.5 - 0.5 * torch.cos(math.pi * g)
+    return torch.fft.irfft(X * g, n=n, dim=-1)
+
+
 def random_eq(x: Tensor, max_db: float, gen: torch.Generator | None = None) -> Tensor:
     """Smooth random EQ: 8 log-spaced control points, +-max_db, interpolated on a log-f grid."""
     b, n = x.shape
@@ -137,6 +168,27 @@ class Mixer:
 
     def _p(self, b: int, p: float) -> Tensor:
         return torch.rand(b, generator=self.gen, device=self.device) < p
+
+    def _pause_gate(
+        self, b: int, t: int, p: float, active: Tensor, frac: tuple[float, float], start: tuple[float, float],
+        fade: int,
+    ) -> Tensor:
+        """``(B, T)`` gate with one cosine-faded silent span on ``p``-drawn ``active`` items.
+
+        The span lasts ``frac`` of ``t`` and starts at ``start`` (fractions of the free room
+        ``t - dur``), fading out/in over ``fade`` samples; other items get an all-ones gate.
+        """
+        on = self._p(b, p) & active
+        dur = (self._u(b, *frac) * t).long().clamp(min=2 * fade + 1, max=int(0.8 * t))
+        max_start = (t - dur).clamp_min(1)
+        p0 = (self._u(b, *start) * max_start.float()).long().clamp(max=t - 1)
+        p1 = (p0 + dur).clamp(max=t)
+        idx = torch.arange(t, device=self.device)[None, :]
+        in_pause = on[:, None] & (idx >= p0[:, None]) & (idx < p1[:, None])
+        d_left = (idx - p0[:, None]).clamp(0, fade).float() / fade
+        d_right = (p1[:, None] - idx).clamp(0, fade).float() / fade
+        ramp = torch.minimum(d_left, d_right)
+        return torch.where(in_pause, 0.5 * (1.0 + torch.cos(math.pi * ramp)), torch.ones_like(ramp))
 
     @torch.no_grad()
     def __call__(
@@ -169,19 +221,7 @@ class Mixer:
         # tail decays naturally into the pause instead of cutting off abruptly.
         fade = int(0.02 * SR)
         if cfg.p_mid_pause > 0 and t >= 32 * fade:
-            mp = self._p(b, cfg.p_mid_pause) & has_interferer
-            lo, hi = cfg.mid_pause_frac
-            dur = (self._u(b, lo, hi) * t).long().clamp(min=2 * fade + 1, max=int(0.8 * t))
-            max_start = (t - dur).clamp_min(1)
-            p0 = (self._u(b, 0.15, 0.85) * max_start.float()).long().clamp(max=t - 1)
-            p1 = (p0 + dur).clamp(max=t)
-            idx = torch.arange(t, device=dev)[None, :]
-            in_pause = mp[:, None] & (idx >= p0[:, None]) & (idx < p1[:, None])
-            d_left = (idx - p0[:, None]).clamp(0, fade).float() / fade
-            d_right = (p1[:, None] - idx).clamp(0, fade).float() / fade
-            ramp = torch.minimum(d_left, d_right)
-            gate = torch.where(in_pause, 0.5 * (1.0 + torch.cos(math.pi * ramp)), torch.ones_like(ramp))
-            speech = speech * gate
+            speech = speech * self._pause_gate(b, t, cfg.p_mid_pause, has_interferer, cfg.mid_pause_frac, (0.15, 0.85), fade)
 
         # -- user speech: reverb + dereverb target ------------------------------------
         user_rir, user_direct = rir_near, direct_near
@@ -219,6 +259,27 @@ class Mixer:
         # -- interferers (Phase 3): far RIR + optional loudspeaker/TV colour ------------------
         if interferer is not None and cfg.p_interferer > 0:
             itf = interferer.to(dev).float()
+            if cfg.p_second_interferer > 0:
+                # Second overlapping background talker: another item's interferer (or, with B == 1,
+                # the same one circularly shifted by 10-50% of T) at -9..+3 dB vs the first.
+                if b > 1:
+                    itf2 = itf.roll(1, dims=0)
+                else:
+                    itf2 = itf.roll(int(self._u(1, 0.10, 0.50).item() * t), dims=-1)
+                rel = self._u(b, *cfg.second_interferer_db)
+                g2 = rms(itf) / rms(itf2).clamp_min(1e-6) * 10 ** (rel / 20)
+                two = self._p(b, cfg.p_second_interferer).float()
+                itf = itf + itf2 * (g2 * two)[:, None]
+            pause_comp = torch.ones(b, device=dev)
+            if cfg.p_interferer_pause > 0 and t >= 32 * fade:
+                # Bursty background talker: silence a span of the dry signal so the room tail decays
+                # naturally, and scale the SIR gain so the active part keeps its nominal level.
+                gate = self._pause_gate(
+                    b, t, cfg.p_interferer_pause, has_interferer, cfg.interferer_pause_frac, (0.0, 1.0), fade
+                )
+                paused = itf * gate
+                pause_comp = (rms(paused) / rms(itf).clamp_min(1e-6)).clamp(0.1, 1.0)
+                itf = paused
             if rir_far is not None:
                 itf = fft_conv(itf, shift_left(rir_far.to(dev).float(), direct_far.to(dev).long()))
             if cfg.p_interferer_loudspeaker > 0:
@@ -232,7 +293,7 @@ class Mixer:
             sir = self._u(b, *cfg.sir_db)
             gain = ref / rms(itf).clamp_min(1e-6) * 10 ** (-sir / 20)
             # Background-only clips have no user: set interferer level against a nominal -30 dBFS.
-            gain = torch.where(rms(reverberant) < 1e-5, 0.0316 / rms(itf).clamp_min(1e-6), gain)
+            gain = torch.where(rms(reverberant) < 1e-5, 0.0316 / rms(itf).clamp_min(1e-6), gain) * pause_comp
             mix = mix + itf * (gain * has_interferer)[:, None]
 
         # -- noise -----------------------------------------------------------------
@@ -247,6 +308,13 @@ class Mixer:
         if cfg.p_eq > 0:
             eq = self._p(b, cfg.p_eq)[:, None]
             mix = torch.where(eq, random_eq(mix, cfg.eq_db, self.gen), mix)
+        if cfg.p_hpf > 0:
+            # Device low-cut on input *and* target so the model keeps the captured band instead of
+            # hallucinating sub-bass the mic never recorded.
+            hp = self._p(b, cfg.p_hpf)[:, None]
+            cut = self._u(b, *cfg.hpf_hz)
+            mix = torch.where(hp, highpass_fft(mix, cut), mix)
+            target = torch.where(hp, highpass_fft(target, cut), target)
         if cfg.p_bandlimit > 0:
             bl = self._p(b, cfg.p_bandlimit)
             choices = torch.tensor(cfg.bandlimits, device=dev)

@@ -148,6 +148,34 @@ Rather than inventing an unproven custom stack on run 1, train two proven stream
 4. Wire fail-closed enforcement, device-class selection (blind on headsets, enrollment prompt on built-in mics), and enrollment UI in `oto-app` and `web/demo/`.
 5. Only if Krisp gates are still missed: teacher distillation (auditing teacher provenance first), and GAN polish last.
 
+#### Isolate status & next training runs
+
+Scores below are on the Krisp VI benchmark (WER / leaked words per minute), which stays **eval-only**: no Krisp audio is ever trained on, tuned on, or used for checkpoint selection. Every mixer change is general acoustics on our permissive corpora (`hf://deepso7/oto-train-v1`).
+
+- **Shipped baseline (`oto1-b`, `C=24, H=128`, 374K params):** Clean `clean-b-001` 12.08% WER; Isolate `isolate-b-002` **5.79% / 1.59** vs Krisp VI Default **5.32% / 1.61**. That was `p_interferer=0.75`, `p_user_far=0.20`, `p_background_only=0.05`.
+- **What didn't work:** `isolate-b-003` widened `p_user_far` to 0.35, which doubled leak. `isolate-b-004` lowered it to 0.15, but `best.pt` froze at step 8k of 20k (LR `6.94e-5`) because 16 validation batches were too noisy to pick a checkpoint.
+- **Path A+ (next run):**
+  - **Model:** `oto1-b` scaled to `C=40, H=224` (1.10M params).
+  - **Weights:** `.otow` per-row Q8 weight packing (~1.0 MB brotli), with no DSP kernel changes.
+  - **Mixer (`tools/train/oto_train/data/mixer.py`):**
+    - 100–350 Hz device high-pass at `p_hpf=0.30`, applied to both input and target.
+    - SIR range extended down to `-8 dB` (was `-5`).
+    - A second overlapping background talker at `p_second_interferer=0.20`.
+    - Bursty background talkers at `p_interferer_pause=0.30`: 20–55% of the clip is silenced, with cosine fades.
+    - `p_user_far` back at 0.20; the 2.8/3.4 kHz HFP cut-offs are kept.
+  - **Validation:** `--val-batches 64`, 4× lower variance.
+  - **Curriculum, run in [colab_train.ipynb](../../tools/train/colab_train.ipynb):**
+    1. `clean-b40-001`: 4 s × 128, LR `2e-3`, 150k steps.
+    2. `isolate-b40-mid`: 16 s × 16, LR `3e-4`, 40k steps.
+    3. `isolate-b40-001`: 60 s × 4 `--long-seq`, LR `1e-4`, 40k steps.
+
+    Each stage starts from the previous stage's `best.pt`. Both `best.otow` and `latest.otow` (end-of-cosine EMA) are exported and compared.
+- **Path B (follow-up after Path A+):**
+  - **Model:** causal temporal convolutions (`k_t = 2–3`) in the encoder/decoder, with `C=40–48, H=224–256`.
+  - **Weights:** Q8 (~1.1–1.3 MB brotli).
+  - **Target:** ~4.6–5.0% WER and under 0.9 leak.
+  - **Cost:** needs new `oto-dsp` streaming state for the temporal kernels, plus layered parity tests.
+
 ## Done when
 
 - **Phase 0:** `tools/eval` reproduces Krisp’s published benchmark rows within `0.2` WER points, baseline models are scored, and `gates.toml` is frozen.

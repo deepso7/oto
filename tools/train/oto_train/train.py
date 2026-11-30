@@ -17,7 +17,9 @@ Examples::
     python -m oto_train.train --arch a --init-from clean_best.pt --isolate ...
 
 Checkpoints: ``{ckpt_dir}/latest.pt`` (every ``--ckpt-minutes``, on SIGTERM/SIGINT, and at the
-end) and ``{ckpt_dir}/best.pt`` + ``best.otow`` + ``best.safetensors`` on validation improvement.
+end -- its ``ema`` holds the end-of-cosine EMA weights), ``{ckpt_dir}/best.pt`` + ``best.otow`` +
+``best.safetensors`` on validation improvement, and optional ``step-{step:06d}.pt`` milestones
+every ``--save-every`` steps.
 A restarted job with the same ``--ckpt-dir`` / ``--sync`` resumes automatically.
 """
 
@@ -252,11 +254,12 @@ def parse_args(argv=None):
     ap.add_argument("--grad-clip", type=float, default=1.0)
     ap.add_argument("--ema", type=float, default=0.999)
     ap.add_argument("--val-every", type=int, default=2000)
-    ap.add_argument("--val-batches", type=int, default=16)
+    ap.add_argument("--val-batches", type=int, default=64, help="dev batches per validation (low variance for best.pt)")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--compile", action="store_true", help="torch.compile the model")
     ap.add_argument("--no-bf16", action="store_true")
-    ap.add_argument("--export-dtype", choices=["f16", "f32"], default="f16")
+    ap.add_argument("--export-dtype", choices=["f16", "f32", "q8"], default="f16", help="best.otow weight dtype")
+    ap.add_argument("--save-every", type=int, default=0, help="also keep step-NNNNNN.pt every N steps (0 = off)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--log-every", type=int, default=50)
     args = ap.parse_args(argv)
@@ -281,13 +284,17 @@ def mix_config(args) -> MixConfig:
     if args.isolate:
         return MixConfig(
             p_bandlimit=0.35,  # cover narrowband car/HFP Bluetooth so lowpass is never an interferer shortcut
+            p_hpf=0.30,  # telephone / Bluetooth / laptop-mic low-cut
             p_interferer=0.75,
-            p_user_far=0.15,  # lone-speaker clips only; higher values (0.35 in v3) doubled far-field coworker leak
+            sir_db=(-8.0, 15.0),  # louder nearby coworkers during user pauses
+            p_second_interferer=0.20,  # two overlapping background talkers
+            p_interferer_pause=0.30,  # bursty background talkers that start and stop mid-call
+            p_user_far=0.20,  # isolate-b-002 knee: lone-speaker only; 0.35 (v3) doubled leak, 0.15 (v4) inconclusive
             p_background_first=0.25,
             p_mid_pause=0.50,
             p_background_only=0.05,
         )
-    return MixConfig()
+    return MixConfig(p_hpf=0.30)
 
 
 def loss_weights(args) -> LossWeights:
@@ -322,6 +329,7 @@ def run_batch(model, mixer: Mixer, loss_fn: OtoLoss, batch: dict, device, bf16: 
 
 def main(argv=None) -> dict:
     args = parse_args(argv)
+    _export_dtype(args.export_dtype)  # fail before training, not at the first best.otow export
     torch.manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     bf16 = device.type == "cuda" and not args.no_bf16 and torch.cuda.is_bf16_supported()
@@ -480,6 +488,11 @@ def main(argv=None) -> dict:
                     sync_up(ckpt_dir / name, args.sync)
             model.train()
 
+        if args.save_every and step % args.save_every == 0:
+            milestone = ckpt_dir / f"step-{step:06d}.pt"
+            save_ckpt(milestone, state())
+            sync_up(milestone, args.sync)
+
         if time.time() - last_ckpt > args.ckpt_minutes * 60:
             save_ckpt(latest, state())
             sync_up(latest, args.sync)
@@ -491,13 +504,21 @@ def main(argv=None) -> dict:
     return result
 
 
+def _export_dtype(name: str) -> int:
+    from . import export_otow as E
+
+    code = {"f16": "DTYPE_F16", "f32": "DTYPE_F32", "q8": "DTYPE_Q8"}[name]
+    if not hasattr(E, code):
+        raise ValueError(f"--export-dtype {name} needs .otow Q8 support in oto_train.export_otow")
+    return getattr(E, code)
+
+
 def _export_best(ema_model, ckpt_dir: Path, args, step: int, val: float) -> None:
-    from .export_otow import DTYPE_F16, DTYPE_F32, export, otow_flags
+    from .export_otow import export, otow_flags
 
     m = copy.deepcopy(ema_model).cpu().float().eval()
-    export(m, ckpt_dir / "best.otow", DTYPE_F16 if args.export_dtype == "f16" else DTYPE_F32,
-           otow_flags(isolate=args.isolate), ckpt_dir / "best.safetensors",
-           {"step": step, "val_loss": val})  # fmt: skip
+    export(m, ckpt_dir / "best.otow", _export_dtype(args.export_dtype), otow_flags(isolate=args.isolate),
+           ckpt_dir / "best.safetensors", {"step": step, "val_loss": val})  # fmt: skip
 
 
 def cli(argv=None) -> None:
