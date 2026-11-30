@@ -184,18 +184,59 @@ def test_c40_h224_fits_the_wire_budget(tmp_path):
 
 
 @pytest.mark.skipif(shutil.which("cargo") is None, reason="needs cargo")
-@pytest.mark.parametrize("cfg", [{}, {"channels": 40, "gru_hidden": 224}], ids=["b-default", "b-c40-h224"])
-def test_q8_export_in_rust(cfg, tmp_path):
+@pytest.mark.parametrize(
+    "arch,cfg",
+    [("a", {}), ("b", {}), ("b", {"channels": 40, "gru_hidden": 224})],
+    ids=["a-default", "b-default", "b-c40-h224"],
+)
+def test_q8_export_in_rust(arch, cfg, tmp_path):
     from test_rust_parity import _check_pytorch_to_rust
 
     torch.manual_seed(3)
-    m = build_model("b", **cfg)
+    m = build_model(arch, **cfg)
     _randomise_bn(m, 3)
     m.eval()
-    path = tmp_path / "b-q8.otow"
+    path = tmp_path / f"{arch}-q8.otow"
     export(m, path, DTYPE_Q8)
     # PyTorch runs on the dequantized weights; the kernel must reproduce it to -90 dB.
-    _check_pytorch_to_rust(path, tmp_path, f"B q8 {cfg or 'default'}")
+    _check_pytorch_to_rust(path, tmp_path, f"{arch.upper()} q8 {cfg or 'default'}")
+
+
+@pytest.mark.skipif(shutil.which("cargo") is None or shutil.which("node") is None, reason="needs cargo and node")
+@pytest.mark.parametrize("arch", ["a", "b"])
+def test_q8_export_in_wasm(arch, tmp_path):
+    from test_rust_parity import WASM, _check_pytorch_to_rust
+
+    if not (WASM / "oto-simd.wasm").exists():
+        pytest.skip("needs web/demo/wasm builds")
+    torch.manual_seed(3)
+    m = build_model(arch)
+    _randomise_bn(m, 3)
+    m.eval()
+    path = tmp_path / f"{arch}-q8-wasm.otow"
+    export(m, path, DTYPE_Q8)
+    _check_pytorch_to_rust(path, tmp_path, f"{arch.upper()} q8", wasm=True)
+
+
+def test_export_ckpt_uses_checkpoint_own_val_loss(tmp_path):
+    from dataclasses import asdict
+
+    from oto_train.export_otow import main as export_main, read_otow
+
+    m = build_model("b")
+    base_ck = {"arch": "b", "model_cfg": asdict(m.cfg), "model": m.state_dict(), "step": 20, "best_val": 0.15}
+    # Distinct val_loss on latest.pt must not be overwritten with best_val.
+    p_latest = tmp_path / "latest.pt"
+    torch.save({**base_ck, "val_loss": 0.22}, p_latest)
+    out_latest = tmp_path / "latest.otow"
+    export_main(["--ckpt", str(p_latest), "--out", str(out_latest), "--dtype", "q8"])
+    assert read_otow(out_latest).config["meta_val_loss"] == pytest.approx(0.22)
+    # Unvalidated checkpoint (val_loss=None) omits meta_val_loss rather than advertising best_val.
+    p_mid = tmp_path / "mid.pt"
+    torch.save({**base_ck, "val_loss": None}, p_mid)
+    out_mid = tmp_path / "mid.otow"
+    export_main(["--ckpt", str(p_mid), "--out", str(out_mid), "--dtype", "q8"])
+    assert "meta_val_loss" not in read_otow(out_mid).config
 
 
 def test_read_otow_rejects_overlapping_payloads(tmp_path):

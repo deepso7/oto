@@ -398,13 +398,14 @@ def main(argv=None) -> dict:
         return args.lr * (0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * min(1.0, p))))
 
     ema = EMA(model, args.ema)
-    step, best_val = 0, float("inf")
+    step, best_val, last_val = 0, float("inf"), None
 
     if resumed_ck is not None:
         model.load_state_dict(resumed_ck["model"])
         opt.load_state_dict(resumed_ck["opt"])
         ema.shadow = {k: v.to(device) for k, v in resumed_ck["ema"].items()}
         step, best_val = resumed_ck["step"], resumed_ck.get("best_val", float("inf"))
+        last_val = resumed_ck.get("val_loss")
         torch.set_rng_state(resumed_ck["rng_cpu"].to(device="cpu", dtype=torch.uint8))
         print(f"resumed from {latest} at step {step} (best val {best_val:.4f})", flush=True)
     elif init_ck is not None:
@@ -418,7 +419,7 @@ def main(argv=None) -> dict:
 
     def state() -> dict:
         return {"arch": args.arch, "model_cfg": asdict(model.cfg), "model": model.state_dict(), "opt": opt.state_dict(),
-                "ema": ema.shadow, "step": step, "best_val": best_val, "args": vars(args),
+                "ema": ema.shadow, "step": step, "best_val": best_val, "val_loss": last_val, "args": vars(args),
                 "rng_cpu": torch.get_rng_state()}  # fmt: skip
 
     stop = {"flag": False}
@@ -470,6 +471,7 @@ def main(argv=None) -> dict:
         opt.step()
         ema.update(model)
         step += 1
+        last_val = None
         seen += batch["speech"].shape[0] * batch["speech"].shape[1]
         result = {"step": step, "loss": float(loss.detach()), **{k: float(v) for k, v in parts.items()}, "grad_norm": float(gn)}
         if step % args.log_every == 0:
@@ -478,6 +480,7 @@ def main(argv=None) -> dict:
 
         if step % args.val_every == 0 or step == args.steps:
             val, ema_model = validate()
+            last_val = val
             result["val"] = val
             print(json.dumps({"step": step, "val": val, "best": min(best_val, val)}), flush=True)
             if val < best_val:

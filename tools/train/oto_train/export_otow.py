@@ -375,7 +375,8 @@ def main(argv: list[str] | None = None) -> None:
         ck = torch.load(args.ckpt, map_location="cpu", weights_only=True)
         model = build_model(ck["arch"], **ck["model_cfg"])
         model.load_state_dict(ck["ema"] if ck.get("ema") else ck["model"])
-        meta = {"step": ck.get("step"), "val_loss": ck.get("best_val")}
+        val_loss = ck["val_loss"] if "val_loss" in ck else ck.get("best_val")
+        meta = {"step": ck.get("step"), "val_loss": val_loss}
     elif args.random:
         if not args.arch:
             ap.error("--random needs --arch")
