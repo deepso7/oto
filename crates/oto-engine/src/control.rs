@@ -2098,7 +2098,11 @@ mod tests {
             let mut step = 0.0f32;
             let mut step_at = Duration::ZERO;
             let mut prev: Option<f32> = None;
-            for &(t, x) in samples.iter().filter(|(t, _)| *t >= at - play / 2) {
+            // Use `skip_while` rather than `filter`: when the simulation thread catches up on
+            // two back-to-back blocks, wall-clock backdated sample timestamps can dip slightly
+            // backwards across the block boundary; `filter` would splice out the start of the
+            // next block and create a synthetic click right at `at - play / 2`.
+            for &(t, x) in samples.iter().skip_while(|(t, _)| *t < at - play / 2) {
                 if let Some(p) = prev
                     && (x - p).abs() > step
                 {
@@ -2108,7 +2112,7 @@ mod tests {
                 prev = Some(x);
                 if x.abs() > AUDIBLE {
                     if let Some(l) = last {
-                        gap = gap.max(t - l);
+                        gap = gap.max(t.saturating_duration_since(l));
                     }
                     last = Some(t);
                 }
