@@ -54,7 +54,7 @@ class MixConfig:
     eq_db: float = 8.0
     p_clip: float = 0.1
     p_bandlimit: float = 0.15
-    bandlimits: tuple[float, ...] = (2_800.0, 3_400.0, 4_000.0, 7_500.0, 12_000.0)  # narrowband HFP/car & 8/16/24 kHz codecs
+    bandlimits: tuple[float, ...] = (2_800.0, 3_400.0, 3_500.0, 4_000.0, 7_500.0, 8_000.0, 12_000.0)  # narrowband car/HFP & 8/16/24 kHz codecs
     p_self_noise: float = 0.5
     self_noise_dbfs: tuple[float, float] = (-90.0, -65.0)
     # Phase 3 (Isolate) hooks
