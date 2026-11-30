@@ -4,6 +4,11 @@
 // Smallest module using a v128 instruction (wasm-feature-detect's SIMD probe).
 const SIMD_PROBE = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11]);
 const HOP_MS = (512 / 48000) * 1000;
+const PRESET_NAMES = ["Off", "Natural", "Warm", "Broadcast"];
+// Trained weights, tried in order: a web/demo/models symlink (serving web/demo alone), then the
+// repo copy (serving the repo root and opening /web/demo/). Neither is duplicated into web/demo.
+const TRAINED = { oto1_clean: "Oto-1 Clean", oto1_isolate: "Oto-1 Isolate" };
+const trainedUrls = (id) => [`models/${id}.otow`, `../../crates/oto-dsp/models/${id}.otow`];
 
 const $ = (id) => document.getElementById(id);
 const out = $("log");
@@ -32,13 +37,65 @@ async function loadWasm(name) {
   return cache[name];
 }
 
+const trainedCache = {};
+async function fetchTrained(id) {
+  if (trainedCache[id]) return trainedCache[id];
+  const tried = [];
+  for (const url of trainedUrls(id)) {
+    let r;
+    try {
+      r = await fetch(url);
+    } catch (e) {
+      tried.push(`${url} (${e.message || e})`);
+      continue;
+    }
+    if (!r.ok) {
+      tried.push(`${url} (HTTP ${r.status})`);
+      continue;
+    }
+    const buf = await r.arrayBuffer();
+    // A server that answers unknown paths with an HTML page would otherwise surface as a parse error.
+    const m = new Uint8Array(buf, 0, Math.min(4, buf.byteLength));
+    if (String.fromCharCode(...m) !== "OTOW") {
+      tried.push(`${url} (not a .otow file)`);
+      continue;
+    }
+    log(`   ${TRAINED[id]} weights: ${url} (${(buf.byteLength / 1024).toFixed(0)} KiB)`);
+    return (trainedCache[id] = buf);
+  }
+  throw new Error(
+    `${TRAINED[id]} weights not found (tried ${tried.join(", ")}). Serve the repo root ` +
+      `(python3 -m http.server 8000, then open http://localhost:8000/web/demo/), symlink ` +
+      `web/demo/models -> ../../crates/oto-dsp/models, or pick crates/oto-dsp/models/${id}.otow with the file picker.`,
+  );
+}
+
+// The weights for the selected model: an ArrayBuffer, or null for random weights (opts().arch).
 async function weights() {
-  const file = $("weights").files[0];
-  return file ? await file.arrayBuffer() : null;
+  const model = $("model").value;
+  if (model in TRAINED) return fetchTrained(model);
+  if (model === "file") {
+    const file = $("weights").files[0];
+    if (!file) throw new Error("Model is set to .otow file but no file is picked");
+    return file.arrayBuffer();
+  }
+  return null;
+}
+
+function modelLabel() {
+  const model = $("model").value;
+  if (model in TRAINED) return TRAINED[model];
+  if (model === "file") return `.otow file ${$("weights").files[0] ? $("weights").files[0].name : "(none)"}`;
+  return `random Candidate ${model === "random-2" ? "B" : "A"}`;
+}
+
+function voicePreset() {
+  return Number($("voice").value);
 }
 
 function opts() {
-  return { arch: Number($("arch").value), seed: 1 };
+  const model = $("model").value;
+  return { arch: model === "random-2" ? 2 : 1, seed: 1, voicePreset: voicePreset() };
 }
 
 function fmt(name, s) {
@@ -50,7 +107,7 @@ async function benchWorker() {
   const { bytes } = await loadWasm(name);
   const w = await weights();
   const pacedSeconds = Number($("paced").value);
-  log(`\n== Worker kernel benchmark (not AudioWorklet): ${name} build, arch ${$("arch").value}${w ? " (.otow file)" : " (random weights)"}, ${pacedSeconds} s paced`);
+  log(`\n== Worker kernel benchmark (not AudioWorklet): ${name} build, ${modelLabel()}, Voice Enhancer ${PRESET_NAMES[voicePreset()]}, ${pacedSeconds} s paced`);
   log(`   hop = 512 samples = ${f(HOP_MS)} ms; quantum ceiling 2.667 ms; Worker kernel reference: racing mean <= 0.5 ms, paced p99 <= 2.0 ms`);
   log(`   performance.now() resolution here is coarsened unless cross-origin isolated (Chrome ~0.1 ms, Firefox 1 ms); racing mean uses total wall time`);
   const worker = new Worker("bench-worker.js");
@@ -93,7 +150,7 @@ async function benchOffline() {
   const r = await ready;
   if (r.type === "error") return log("worklet error: " + r.message);
   const hops = (48000 * seconds) / 512;
-  log(`\n== OfflineAudioContext throughput (unpaced) through worklet.js: ${name} build, arch ${$("arch").value}`);
+  log(`\n== OfflineAudioContext throughput (unpaced) through worklet.js: ${name} build, ${modelLabel()}, Voice Enhancer ${PRESET_NAMES[r.voicePreset]}`);
   log(`   ${seconds} s of audio in ${f(ms)} ms (incl. ${r.warmup} warm-up hops = ${f(r.warmupMs)} ms): ${f((ms - r.warmupMs) / hops)} ms per hop all-in, ${f((48000 * seconds) / 48 / (ms - r.warmupMs))}x realtime`);
   let e = 0;
   for (const v of rendered.getChannelData(0)) e += v * v;
@@ -162,7 +219,8 @@ async function startLive() {
     if (gen !== liveGen) return;
     const w = await weights();
     if (gen !== liveGen) return;
-    const node = makeNode(session.ctx, wasm, w, { forcedBypass: rateBypass || $("bypass").checked });
+    const preset0 = voicePreset();
+    const node = makeNode(session.ctx, wasm, w, { forcedBypass: rateBypass || $("bypass").checked, voicePreset: preset0 });
     session.node = node;
     let initReady = false;
     let initError = false;
@@ -171,16 +229,17 @@ async function startLive() {
       const d = e.data;
       if (d.type === "ready") {
         initReady = true;
-        log(`live: ${name} build ready, simd=${d.simd}, ${d.params} params, warm-up ${d.warmup} hops in ${f(d.warmupMs)} ms, chain delay ${d.latencySamples} samples (21.33 ms) + context/device latency`);
+        log(`live: ${name} build ready, ${modelLabel()}${d.isolating ? " (Isolate: bypass/overload pass dry audio, background voices included)" : ""}, simd=${d.simd}, ${d.params} params, Voice Enhancer ${PRESET_NAMES[d.voicePreset]}, warm-up ${d.warmup} hops in ${f(d.warmupMs)} ms, chain delay ${d.latencySamples} samples (21.33 ms) + context/device latency`);
       }
       if (d.type === "error") {
         initError = true;
         log(d.code === "sampleRate" ? "live: Oto-1 bypassed: " + d.message : "live: worklet error, bypassing: " + d.message);
       }
+      if (d.type === "voicePreset") log(`live: Voice Enhancer ${PRESET_NAMES[d.preset]}`);
       if (d.type === "overload") log(`live: OVERLOAD (${d.slow}/${d.hops} hops > ${d.slowMs} ms${d.coarseTimer ? " on the 1 ms Date.now() clock" : ""} in the last second) -> bypass`);
       if (d.type === "stats") {
         const gate = rateBypass ? "N/A (rate)" : initError || d.overloaded || (d.hops > 0 && d.p99Ms > 2.0) ? "FAIL" : (!initReady || d.hops === 0 ? "N/A" : "PASS");
-        $("stats").textContent = `AudioWorklet paced: hops ${d.hops}, slow ${d.slow}, mean ${f(d.meanMs)} ms, p50 ${f(d.p50Ms)}, p95 ${f(d.p95Ms)}, p99 ${f(d.p99Ms)}, max(1 s) ${f(d.maxMs)} ms [${d.timer}] | gate(p99<=2.0 ms): ${gate} | p_target ${d.pTarget.toFixed(2)}, ${d.bypass ? "BYPASS" : "model on"}`;
+        $("stats").textContent = `AudioWorklet paced: hops ${d.hops}, slow ${d.slow}, mean ${f(d.meanMs)} ms, p50 ${f(d.p50Ms)}, p95 ${f(d.p95Ms)}, p99 ${f(d.p99Ms)}, max(1 s) ${f(d.maxMs)} ms [${d.timer}] | gate(p99<=2.0 ms): ${gate} | p_target ${d.pTarget.toFixed(2)}, ${d.bypass ? "BYPASS" : "model on"}, voice ${PRESET_NAMES[d.voicePreset]}`;
       }
     };
     const src = session.ctx.createMediaStreamSource(session.stream);
@@ -201,8 +260,9 @@ async function startLive() {
       session.cancel = null;
     }
     if (gen !== liveGen) return;
-    // Re-sync bypass in case the checkbox was toggled while resume() was pending.
+    // Re-sync bypass and preset in case either control changed while resume() was pending.
     node.port.postMessage({ type: "bypass", value: rateBypass || $("bypass").checked });
+    if (voicePreset() !== preset0) node.port.postMessage({ type: "voicePreset", preset: voicePreset() });
     log(`live: baseLatency ${f(session.ctx.baseLatency * 1000)} ms, outputLatency ${f((session.ctx.outputLatency || 0) * 1000)} ms, state ${session.ctx.state}`);
     live = { ctx: session.ctx, stream: session.stream, node, rateBypass };
     session.stream = null;
@@ -241,4 +301,9 @@ $("offline").onclick = guard(benchOffline);
 $("live").onclick = guard(startLive);
 $("stop").onclick = guard(stopLive);
 $("bypass").onchange = (e) => live && live.node.port.postMessage({ type: "bypass", value: live.rateBypass || e.target.checked });
+$("voice").onchange = () => live && live.node.port.postMessage({ type: "voicePreset", preset: voicePreset() });
+// Picking a file means using it.
+$("weights").onchange = () => {
+  if ($("weights").files[0]) $("model").value = "file";
+};
 log(`WebAssembly SIMD: ${simdSupported() ? "yes" : "no"}; auto build = ${simdSupported() ? "simd" : "scalar"}; UA ${navigator.userAgent}`);

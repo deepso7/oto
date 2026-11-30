@@ -1,10 +1,10 @@
 //! The realtime contract of plan 0001, decision 3, checked on the engine's real capture path:
 //! once a stream is running, the audio callbacks never touch the heap.
 //!
-//! - RNNoise runs inline: `CaptureStage::process` (resampling, chain, bypass and strength
-//!   changes through `Shared`) and `OutputStage::render` allocate nothing from the second
-//!   callback on. The first callback is the one documented exception: it primes the model on
-//!   the audio thread.
+//! - RNNoise and Oto-1 run inline: `CaptureStage::process` (resampling, chain, bypass,
+//!   strength and voice preset changes through `Shared`) and `OutputStage::render` allocate
+//!   nothing from the second callback on. The first callback is the one documented exception:
+//!   it primes the model on the audio thread.
 //! - DeepFilterNet3 runs on the DSP worker: the callback side (rings, dry path, crossfades)
 //!   allocates nothing from the second callback on, while the worker thread may.
 //!
@@ -24,7 +24,7 @@ use oto_engine::pipeline::{
     CaptureStage, OutputStage, Placement, RING_CAPACITY, STOP_FADE_REQUESTED, Shared,
     placement_for, target_fill,
 };
-use oto_engine::{Levels, Probe, Stimulus};
+use oto_engine::{Levels, Probe, Stimulus, VoicePreset};
 use rtrb::RingBuffer;
 
 struct Counting;
@@ -152,7 +152,12 @@ impl Path {
     fn callback(&mut self, i: usize) {
         let s = &self.shared;
         // The setters the control thread uses, at arbitrary callbacks.
+        let preset = |p: VoicePreset| s.voice_preset.store(p.to_u8(), Relaxed);
         match i % 50 {
+            5 => preset(VoicePreset::Broadcast),
+            15 => preset(VoicePreset::Natural),
+            38 => preset(VoicePreset::Warm),
+            48 => preset(VoicePreset::Off),
             10 => s.denoise.store(false, Relaxed),
             20 => s.denoise.store(true, Relaxed),
             25 => s.max_atten_bits.store(12f32.to_bits(), Relaxed),
@@ -181,10 +186,33 @@ impl Path {
 
 #[test]
 fn inline_capture_path_never_allocates_after_the_first_callback() {
+    inline_path_never_allocates(Model::RNNoise);
+}
+
+/// Oto-1 Clean runs inline in the capture callback: zero heap calls per frame.
+#[cfg(feature = "oto1")]
+#[test]
+fn oto1_clean_runs_inline_and_never_allocates() {
+    inline_path_never_allocates(Model::Oto1Clean);
+}
+
+/// Oto-1 Isolate (Voice Isolation, fail-closed) runs inline too: zero heap calls per frame.
+#[cfg(feature = "oto1")]
+#[test]
+fn oto1_isolate_runs_inline_and_never_allocates() {
+    assert!(
+        Chain::with_model(Model::Oto1Isolate)
+            .unwrap()
+            .is_fail_closed()
+    );
+    inline_path_never_allocates(Model::Oto1Isolate);
+}
+
+fn inline_path_never_allocates(model: Model) {
     let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    assert_eq!(placement_for(Model::RNNoise), Placement::Inline);
+    assert_eq!(placement_for(model), Placement::Inline);
     for (rate, block) in [(48_000.0, 256), (44_100.0, 441), (16_000.0, 85)] {
-        let chain = Chain::with_model(Model::RNNoise).unwrap();
+        let chain = Chain::with_model(model).unwrap();
         let mut p = Path::new(rate, block, chain, Placement::Inline);
         // The first callback primes RNNoise on this thread: the documented exception.
         p.callback(0);
@@ -199,8 +227,10 @@ fn inline_capture_path_never_allocates_after_the_first_callback() {
             }
         });
         assert_eq!(
-            calls, 0,
-            "{rate} Hz: the capture path made {calls} heap calls ({bytes} bytes)"
+            calls,
+            0,
+            "{} at {rate} Hz: the capture path made {calls} heap calls ({bytes} bytes)",
+            model.name()
         );
         assert_eq!(p.shared.overflows.load(Relaxed), 0, "{rate} Hz");
         assert_eq!(p.shared.starvations.load(Relaxed), 0, "{rate} Hz");

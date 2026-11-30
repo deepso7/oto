@@ -4,7 +4,9 @@
 const HOP = 512;
 const HOP_MS = (HOP / 48000) * 1000;
 
-function otoInstance(module, { arch = 1, seed = 1, weights = null } = {}) {
+// voicePreset (0 = Off … 3 = Broadcast) times the Voice Enhancer + limiter along with the model;
+// Off, the default, leaves the raw model output (and the parity check) untouched.
+function otoInstance(module, { arch = 1, seed = 1, weights = null, voicePreset = 0 } = {}) {
   const w = new WebAssembly.Instance(module, {}).exports;
   let rc;
   if (weights) {
@@ -19,6 +21,10 @@ function otoInstance(module, { arch = 1, seed = 1, weights = null } = {}) {
   if (rc !== 0) {
     const m = new Uint8Array(w.memory.buffer, w.oto_error_ptr(), w.oto_error_len());
     throw new Error("oto_init failed: " + new TextDecoder().decode(m));
+  }
+  if (voicePreset) {
+    if (typeof w.oto_set_voice_preset !== "function") throw new Error("this wasm build has no oto_set_voice_preset (rebuild it)");
+    w.oto_set_voice_preset(voicePreset);
   }
   return {
     w,

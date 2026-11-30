@@ -6,9 +6,9 @@
 //!
 //! # Where the chain runs
 //!
-//! RNNoise runs inside the capture callback ([`Placement::Inline`]). DeepFilterNet3 allocates on
-//! every frame, so it runs on a realtime DSP worker thread ([`Placement::Worker`]): the
-//! callback pushes 48 kHz audio into one ring, wakes the worker and pulls processed audio from
+//! RNNoise and Oto-1 run inside the capture callback ([`Placement::Inline`]). DeepFilterNet3
+//! allocates on every frame, so it runs on a realtime DSP worker thread ([`Placement::Worker`]):
+//! the callback pushes 48 kHz audio into one ring, wakes the worker and pulls processed audio from
 //! a second ring, a fixed [`worker_reserve`] (one capture block + 2 ms) behind. When the worker
 //! has not delivered in time the callback crossfades to the dry signal at the same delay and
 //! counts a starvation; when it catches up, wet audio older than the current position is
@@ -52,7 +52,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64};
 use std::time::{Duration, Instant};
 
 use oto_dsp::filters::Delay;
-use oto_dsp::{Chain, Model, SAMPLE_RATE};
+use oto_dsp::{Chain, Model, SAMPLE_RATE, VoicePreset};
 use rtrb::{Consumer, Producer, RingBuffer};
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Adjustable, Async, FixedAsync, PolynomialDegree, Resampler};
@@ -282,6 +282,9 @@ pub struct Shared {
     /// Denoise on (true) or bypassed (false). The chain still runs HPF and limiter when bypassed.
     pub denoise: AtomicBool,
     pub max_atten_bits: AtomicU32,
+    /// The voice enhancer preset ([`VoicePreset::to_u8`]), applied by the chain's runner at
+    /// the next block without restarting streams.
+    pub voice_preset: AtomicU8,
     pub levels: Arc<Levels>,
     pub running: AtomicBool,
     /// Number of times streams were started on this engine (> 1 means a restart happened).
@@ -343,6 +346,7 @@ impl Shared {
         Self {
             denoise: AtomicBool::new(true),
             max_atten_bits: AtomicU32::new(24f32.to_bits()),
+            voice_preset: AtomicU8::new(VoicePreset::Off.to_u8()),
             levels,
             running: AtomicBool::new(false),
             stream_starts: AtomicU64::new(0),
@@ -387,6 +391,8 @@ pub fn encode_model(m: Option<Model>) -> u8 {
         Some(Model::DpdfNet) => 3,
         Some(Model::FastEnhancer) => 4,
         Some(Model::Nearfield) => 5,
+        Some(Model::Oto1Clean) => 6,
+        Some(Model::Oto1Isolate) => 7,
     }
 }
 
@@ -397,6 +403,8 @@ pub fn decode_model(v: u8) -> Option<Model> {
         3 => Some(Model::DpdfNet),
         4 => Some(Model::FastEnhancer),
         5 => Some(Model::Nearfield),
+        6 => Some(Model::Oto1Clean),
+        7 => Some(Model::Oto1Isolate),
         _ => None,
     }
 }
@@ -654,7 +662,8 @@ pub fn peak_dbfs(buf: &[f32]) -> f32 {
 /// Where a model's chain runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
-    /// Inside the capture callback. For models that never allocate once primed (RNNoise).
+    /// Inside the capture callback. For models that never allocate once primed (RNNoise,
+    /// Oto-1).
     Inline,
     /// On a dedicated DSP thread fed through two rings from the capture callback (design B in
     /// docs/plans/0001-deepfilternet3-default.md). For models that allocate per frame
@@ -662,10 +671,11 @@ pub enum Placement {
     Worker,
 }
 
-/// Where this engine runs `model`'s chain: RNNoise inline, every neural model on the DSP worker.
+/// Where this engine runs `model`'s chain: RNNoise and Oto-1 (allocation-free once primed)
+/// inline, the other neural models on the DSP worker.
 pub fn placement_for(model: Model) -> Placement {
     match model {
-        Model::RNNoise => Placement::Inline,
+        Model::RNNoise | Model::Oto1Clean | Model::Oto1Isolate => Placement::Inline,
         Model::DeepFilterNet3 | Model::DpdfNet | Model::FastEnhancer | Model::Nearfield => {
             Placement::Worker
         }
@@ -730,30 +740,58 @@ fn max_block48(in_block: usize, rate: f64, resampled: bool) -> usize {
 /// The chain running inside the capture callback.
 struct InlineChain {
     chain: Chain,
-    denoise: bool,
-    atten: f32,
+    settings: Applied,
     /// Whether `Chain::prime` has run on the audio thread yet.
     primed: bool,
 }
 
 impl InlineChain {
     fn process(&mut self, buf: &mut [f32], shared: &Shared) {
-        apply_settings(&mut self.chain, &mut self.denoise, &mut self.atten, shared);
+        self.settings.apply(&mut self.chain, shared);
         self.chain.process(buf);
+        if self.chain.is_fail_closed() {
+            shared
+                .inference_degraded
+                .store(self.chain.last_inference_failed(), Relaxed);
+        }
     }
 }
 
-/// Copies changed bypass/strength settings from `shared` into `chain`.
-fn apply_settings(chain: &mut Chain, denoise: &mut bool, atten: &mut f32, shared: &Shared) {
-    let d = shared.denoise.load(Relaxed);
-    if d != *denoise {
-        *denoise = d;
-        chain.set_enabled(d);
+/// The settings a runner last copied from [`Shared`] into its chain.
+#[derive(Clone, Copy)]
+struct Applied {
+    denoise: bool,
+    atten: f32,
+    preset: VoicePreset,
+}
+
+impl Applied {
+    fn of(chain: &Chain) -> Self {
+        Self {
+            denoise: chain.enabled(),
+            atten: chain.max_attenuation_db(),
+            preset: chain.voice_preset(),
+        }
     }
-    let a = f32::from_bits(shared.max_atten_bits.load(Relaxed));
-    if a.to_bits() != atten.to_bits() {
-        *atten = a;
-        chain.set_max_attenuation_db(a);
+
+    /// Copies changed bypass, strength and voice preset settings from `shared` into `chain`.
+    /// Lock- and allocation-free.
+    fn apply(&mut self, chain: &mut Chain, shared: &Shared) {
+        let d = shared.denoise.load(Relaxed);
+        if d != self.denoise {
+            self.denoise = d;
+            chain.set_enabled(d);
+        }
+        let a = f32::from_bits(shared.max_atten_bits.load(Relaxed));
+        if a.to_bits() != self.atten.to_bits() {
+            self.atten = a;
+            chain.set_max_attenuation_db(a);
+        }
+        let p = VoicePreset::from_u8(shared.voice_preset.load(Relaxed));
+        if p != self.preset {
+            self.preset = p;
+            chain.set_voice_preset(p);
+        }
     }
 }
 
@@ -1021,7 +1059,7 @@ fn worker_main(
     shared.worker_times.record(t0.elapsed().as_nanos() as u64);
     let _ = ready.send(());
     let mut buf = vec![0.0f32; MAX_BLOCK];
-    let (mut denoise, mut atten) = (chain.enabled(), chain.max_attenuation_db());
+    let mut settings = Applied::of(&chain);
     let mut seen = 0u32;
     while !sync.stop.load(Acquire) {
         let g = sync.flush_req.load(Acquire);
@@ -1041,7 +1079,7 @@ fn worker_main(
             continue;
         }
         let _ = input.pop_entire_slice(&mut buf[..n]);
-        apply_settings(&mut chain, &mut denoise, &mut atten, shared);
+        settings.apply(&mut chain, shared);
         let t = Instant::now();
         chain.process(&mut buf[..n]);
         let dt = t.elapsed().as_nanos() as u64;
@@ -1059,7 +1097,8 @@ fn worker_main(
 }
 
 enum ChainRunner {
-    Inline(InlineChain),
+    /// Boxed: a `Chain` is far larger than the worker's handle. Allocated once, at construction.
+    Inline(Box<InlineChain>),
     Worker(Worker),
 }
 
@@ -1150,18 +1189,18 @@ impl CaptureStage {
         let atten = f32::from_bits(shared.max_atten_bits.load(Relaxed));
         chain.set_enabled(denoise);
         chain.set_max_attenuation_db(atten);
+        chain.set_voice_preset(VoicePreset::from_u8(shared.voice_preset.load(Relaxed)));
         let runner = match placement {
             Placement::Inline => {
                 shared.worker_times.reset();
                 shared.worker_times.period_ns.store(0, Relaxed);
                 shared.worker_realtime.store(false, Relaxed);
                 shared.worker_workgroup.store(false, Relaxed);
-                ChainRunner::Inline(InlineChain {
+                ChainRunner::Inline(Box::new(InlineChain {
+                    settings: Applied::of(&chain),
                     chain,
-                    denoise,
-                    atten,
                     primed: false,
-                })
+                }))
             }
             Placement::Worker => {
                 let block = in_block.clamp(1, MAX_BLOCK);
@@ -1815,6 +1854,62 @@ mod tests {
         for m in Model::ALL {
             assert_eq!(decode_model(encode_model(Some(m))), Some(m));
         }
+    }
+
+    #[test]
+    fn rnnoise_and_oto1_run_inline_the_rest_on_the_worker() {
+        for m in Model::ALL {
+            let want = match m {
+                Model::RNNoise | Model::Oto1Clean | Model::Oto1Isolate => Placement::Inline,
+                _ => Placement::Worker,
+            };
+            assert_eq!(placement_for(m), want, "{m:?}");
+        }
+    }
+
+    /// The runner copies a changed preset into its chain at the next block, and a new stage
+    /// starts with the preset already in `Shared` (a stream restart keeps it).
+    #[test]
+    fn voice_preset_reaches_the_chain_live_and_across_restarts() {
+        let sh = shared();
+        let mut chain = rnnoise();
+        let mut applied = Applied::of(&chain);
+        for p in VoicePreset::ALL.into_iter().rev() {
+            sh.voice_preset.store(p.to_u8(), Relaxed);
+            applied.apply(&mut chain, &sh);
+            assert_eq!(chain.voice_preset(), p);
+        }
+        sh.voice_preset.store(VoicePreset::Warm.to_u8(), Relaxed);
+        let (prod, _cons) = RingBuffer::new(RING_CAPACITY);
+        let mut cap = CaptureStage::new(48_000.0, 256, rnnoise(), prod, sh.clone()).unwrap();
+        let ChainRunner::Inline(c) = &cap.runner else {
+            panic!("RNNoise runs inline");
+        };
+        assert_eq!(c.chain.voice_preset(), VoicePreset::Warm);
+        sh.voice_preset
+            .store(VoicePreset::Broadcast.to_u8(), Relaxed);
+        cap.process(256, 0);
+        let ChainRunner::Inline(c) = &cap.runner else {
+            unreachable!()
+        };
+        assert_eq!(c.chain.voice_preset(), VoicePreset::Broadcast);
+    }
+
+    /// On the worker the preset is applied too: Broadcast changes the delivered audio.
+    #[test]
+    fn voice_preset_reaches_the_worker_chain() {
+        let rate = 48_000.0;
+        let src = oto_dsp::signal::noisy_speech(48_000, 4);
+        let run = |preset: VoicePreset| {
+            let sh = shared();
+            sh.voice_preset.store(preset.to_u8(), Relaxed);
+            let source = |k: usize| src[k % src.len()];
+            run_capture(rate, 256, Placement::Worker, 120, sh, source, |_, _| false)
+        };
+        let off = run(VoicePreset::Off);
+        let on = run(VoicePreset::Broadcast);
+        assert_eq!(off.out.len(), on.out.len());
+        assert_ne!(off.out, on.out, "the worker's chain ignored the preset");
     }
 
     /// RNNoise explicitly: `Chain::new()` is DeepFilterNet3 in `dfn3` builds, which would put

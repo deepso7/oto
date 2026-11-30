@@ -69,6 +69,30 @@ min_hfp_attenuation_db = 30.0                # [39.2]
 # Bench gates read `oto bench --json` (bench.rs field names: p50_us, p99_us, p999_us, max_us,
 # realtime_factor, cpu_percent) on 480-sample (10 ms) blocks.
 
+[models.oto1_clean]
+# Oto-1 Clean, the default model (Standard tier). Inline in the capture callback, 0 heap
+# allocations per frame. 512 adapter + 512 STFT = 1024 samples. Bars from [oto1.clean].
+chain_latency_ms = 21.33
+max_macos_e2e_latency_ms = 40.0        # provisional until measured with `oto latency`
+max_linux_e2e_latency_ms = 35.0        # provisional
+max_bench_cpu_percent = 5.0
+min_bench_realtime_factor = 20.0
+max_bench_p999_us = 2000.0
+max_live_deadline_misses = 0
+max_live_starvations = 0
+
+[models.oto1_isolate]
+# Oto-1 Isolate (Voice Isolation, Isolate tier, fail-closed). Inline, same kernel and delay as
+# Clean. Bars from [oto1.isolate].
+chain_latency_ms = 21.33
+max_macos_e2e_latency_ms = 40.0        # provisional until measured with `oto latency`
+max_linux_e2e_latency_ms = 35.0        # provisional
+max_bench_cpu_percent = 5.0
+min_bench_realtime_factor = 20.0
+max_bench_p999_us = 2000.0
+max_live_deadline_misses = 0
+max_live_starvations = 0
+
 [models.rnnoise]
 chain_latency_ms = 20.0
 max_macos_e2e_latency_ms = 40.0        # measured 34–35 ms

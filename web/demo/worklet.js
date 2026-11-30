@@ -11,6 +11,12 @@
 //   warmup   hops to run in the constructor so V8 tiers the hot functions up to TurboFan before
 //            audio flows (wasm has no on-stack replacement; Liftoff code is ~1.5x slower)
 //   forcedBypass  start in (matched-delay) bypass
+//   voicePreset   Voice Enhancer after the model: 0 = Off (default; raw model output, bit-exact),
+//                 1 = Natural, 2 = Warm, 3 = Broadcast (or those names). Switch live with
+//                 port.postMessage({ type: "voicePreset", preset }); the processor answers
+//                 { type: "voicePreset", preset } with the code now in effect. The enhancer is
+//                 click-free (20 ms crossfade to/from Off, 50 ms glide between presets) and ends
+//                 in a -1 dBFS limiter. It runs inside oto_process_hop, so it adds no latency.
 //
 // Only 48 kHz is supported: at any other context rate the processor stays in bypass and posts an
 // error (code "sampleRate"); the demo does not resample.
@@ -32,6 +38,17 @@ const SLOW_MS = 2.0;
 // on hops that fit the 2.67 ms quantum comfortably.
 const HAS_PERF = !!(globalThis.performance && typeof globalThis.performance.now === "function");
 const now = HAS_PERF ? () => performance.now() : () => Date.now();
+const PRESETS = ["off", "natural", "warm", "broadcast"];
+
+// Voice preset code from a number or a name; anything unknown is Off (0), like oto_set_voice_preset.
+function presetCode(p) {
+  if (typeof p === "string") {
+    const i = PRESETS.indexOf(p.trim().toLowerCase());
+    if (i >= 0) return i;
+    p = Number(p);
+  }
+  return Number.isInteger(p) && p >= 0 && p < PRESETS.length ? p : 0;
+}
 
 class OtoProcessor extends AudioWorkletProcessor {
   constructor(options) {
@@ -61,6 +78,7 @@ class OtoProcessor extends AudioWorkletProcessor {
     this.overloaded = false;
     this.refillHops = 0;
     this.disableOverload = !!o.disableOverload;
+    this.voicePreset = presetCode(o.voicePreset);
     try {
       if (typeof sampleRate === "number" && sampleRate !== RATE) {
         this.errorCode = "sampleRate";
@@ -86,6 +104,9 @@ class OtoProcessor extends AudioWorkletProcessor {
       // Views only after init: init grows linear memory, processing never does.
       this.inView = new Float32Array(w.memory.buffer, w.oto_input_ptr(), HOP);
       this.outView = new Float32Array(w.memory.buffer, w.oto_output_ptr(), HOP);
+      // Before the warm-up, so the enhancer's code tiers up too (and its one-time setup happens
+      // here, not on the audio thread's first live hop). oto_reset below keeps the preset.
+      this.voicePreset = this._applyPreset(this.voicePreset);
       const warm = o.warmup === undefined ? 300 : o.warmup;
       let seed = 1;
       const t0 = now();
@@ -107,6 +128,8 @@ class OtoProcessor extends AudioWorkletProcessor {
         warmup: warm,
         warmupMs: warmMs,
         latencySamples: DELAY,
+        voicePreset: this.voicePreset,
+        isolating: typeof w.oto_is_isolating === "function" ? w.oto_is_isolating() : 0,
       });
       this.bypass = false;
     } catch (e) {
@@ -121,6 +144,11 @@ class OtoProcessor extends AudioWorkletProcessor {
       const d = ev.data;
       if (d.type === "bypass") this.forcedBypass = !!d.value;
       if (d.type === "reset" && this.wasm) this.wasm.oto_reset();
+      if (d.type === "voicePreset") {
+        // Without a model (init error) there is nothing to shape; remember it and report it.
+        this.voicePreset = this.wasm ? this._applyPreset(presetCode(d.preset)) : presetCode(d.preset);
+        this.port.postMessage({ type: "voicePreset", preset: this.voicePreset });
+      }
       if (d.type === "unoverload" && this.overloaded) {
         if (this.wasm) {
           // Keep inView[0..pos] intact so samples already buffered for the current hop are not lost.
@@ -133,6 +161,15 @@ class OtoProcessor extends AudioWorkletProcessor {
         this.overloaded = false;
       }
     };
+  }
+
+  // Sets the preset in the wasm and returns the code it reports back (0 on binaries without
+  // the voice-preset exports, which can only ever be Off).
+  _applyPreset(code) {
+    const w = this.wasm;
+    if (typeof w.oto_set_voice_preset !== "function") return 0;
+    w.oto_set_voice_preset(code);
+    return typeof w.oto_voice_preset === "function" ? w.oto_voice_preset() : code;
   }
 
   // Module first; if it is missing or will not instantiate here, compile the bytes instead.
@@ -279,6 +316,7 @@ class OtoProcessor extends AudioWorkletProcessor {
         p99Ms,
         maxMs: this.maxMs,
         pTarget: this.wasm ? this.wasm.oto_p_target() : 0,
+        voicePreset: this.voicePreset,
         bypass: !liveNow,
         overloaded: this.overloaded,
         slowMs: SLOW_MS,

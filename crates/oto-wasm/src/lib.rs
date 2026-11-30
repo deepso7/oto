@@ -10,18 +10,50 @@
 //! 2. Make `Float32Array` views on `oto_input_ptr()` / `oto_output_ptr()` (512 floats each)
 //!    *after* init: init grows memory, processing never does.
 //! 3. Per hop: write 512 samples to the input, `oto_process_hop()`, read 512 samples of output.
+//! 4. Optional: `oto_set_voice_preset(code)` (0 = Off … 3 = Broadcast, see [`VoicePreset`]) runs
+//!    the presence-gated [`VoiceEnhancer`] and a −1 dBFS safety [`Limiter`] on the model output.
+//!    Any time, from any state; the preset survives `oto_init*`, `oto_reset` and `oto_unload`.
+//!    `Off` (the default) skips both entirely, so the output is the raw model's, bit for bit.
 //!
 //! The model itself delays by 512 samples; buffering 128-sample quanta into 512-sample hops adds
 //! another 512 (1024 total, 21.33 ms), the same as `FrameAdapter` natively.
 //!
 //! Build: `crates/oto-wasm/build-wasm.sh` (SIMD and scalar binaries into `web/demo/wasm/`).
 
-use oto_dsp::Denoiser;
+use oto_dsp::filters::Limiter;
 use oto_dsp::oto1::{Arch, HOP, Oto1, random_otow};
+use oto_dsp::{Denoiser, LIMITER_CEILING_DB, SAMPLE_RATE, VoiceEnhancer, VoicePreset};
+
+/// Release of the post-enhancer safety limiter.
+const LIMITER_RELEASE_MS: f32 = 50.0;
+
+/// Voice shaping after the model. Built on first use: neither constructor is `const`, and
+/// [`AbiState::new`] must stay `const` for the wasm `static`.
+struct Post {
+    enhancer: VoiceEnhancer,
+    limiter: Limiter,
+}
+
+impl Post {
+    fn new() -> Self {
+        Self {
+            enhancer: VoiceEnhancer::new(SAMPLE_RATE as f32),
+            limiter: Limiter::new(SAMPLE_RATE as f32, LIMITER_CEILING_DB, LIMITER_RELEASE_MS),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.enhancer.reset();
+        self.limiter.reset();
+    }
+}
 
 /// Self-contained state backing the single-threaded WASM C ABI (and isolated native tests).
 pub struct AbiState {
     model: Option<Oto1>,
+    /// The requested preset; `post` follows it once built.
+    preset: VoicePreset,
+    post: Option<Post>,
     input: [f32; HOP],
     output: [f32; HOP],
     error: [u8; 256],
@@ -32,6 +64,8 @@ impl AbiState {
     pub const fn new() -> Self {
         Self {
             model: None,
+            preset: VoicePreset::Off,
+            post: None,
             input: [0.0; HOP],
             output: [0.0; HOP],
             error: [0; 256],
@@ -51,6 +85,11 @@ impl AbiState {
                 self.model = Some(m);
                 self.input.fill(0.0);
                 self.output.fill(0.0);
+                // A new model starts a new stream: clean enhancer state, same preset (no fade).
+                if let Some(p) = &mut self.post {
+                    p.enhancer.set_preset(self.preset);
+                    p.reset();
+                }
                 self.error_len = 0;
                 0
             }
@@ -86,6 +125,13 @@ impl AbiState {
             Some(m) => {
                 oto_dsp::sanitize(&mut self.input);
                 m.process_frame(&self.input, &mut self.output);
+                // Off (once any fade-out is done) touches nothing: raw model output, bit-exact.
+                if let Some(p) = &mut self.post
+                    && p.enhancer.is_active()
+                {
+                    p.enhancer.process(&mut self.output, Some(m.presence()));
+                    p.limiter.process(&mut self.output);
+                }
                 0
             }
             None => {
@@ -99,7 +145,35 @@ impl AbiState {
         if let Some(m) = &mut self.model {
             m.reset();
         }
+        if let Some(p) = &mut self.post {
+            p.reset();
+        }
         self.output.fill(0.0);
+    }
+
+    /// Select the voice preset by [`VoicePreset::to_u8`] code; unknown codes mean `Off`.
+    /// Realtime-safe and click-free (the enhancer glides or crossfades); takes effect on the
+    /// next hop.
+    pub fn set_voice_preset(&mut self, code: u32) {
+        let preset = u8::try_from(code).map_or(VoicePreset::Off, VoicePreset::from_u8);
+        self.preset = preset;
+        if self.post.is_none() {
+            if preset == VoicePreset::Off {
+                return;
+            }
+            self.post = Some(Post::new());
+        }
+        let p = self.post.as_mut().expect("built above");
+        if !p.enhancer.is_active() {
+            // Coming back from a fully faded Off: the limiter's envelope is stale.
+            p.limiter.reset();
+        }
+        p.enhancer.set_preset(preset);
+    }
+
+    /// The current preset's [`VoicePreset::to_u8`] code.
+    pub fn voice_preset(&self) -> u32 {
+        self.preset.to_u8() as u32
     }
 
     pub fn unload(&mut self) {
@@ -258,6 +332,21 @@ mod wasm_abi {
         state().is_isolating()
     }
 
+    /// Voice preset after the model: 0 = Off (default, bit-exact raw output), 1 = Natural,
+    /// 2 = Warm, 3 = Broadcast; unknown codes are Off. Works with or without a model loaded and
+    /// persists across `oto_init*`, `oto_reset` and `oto_unload`. Never allocates after the
+    /// first non-Off call.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn oto_set_voice_preset(preset: u32) {
+        state().set_voice_preset(preset);
+    }
+
+    /// The current voice preset code (see [`oto_set_voice_preset`]).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn oto_voice_preset() -> u32 {
+        state().voice_preset()
+    }
+
     #[unsafe(no_mangle)]
     pub extern "C" fn oto_error_ptr() -> *const u8 {
         state().error.as_ptr()
@@ -305,5 +394,212 @@ mod tests {
         assert_eq!(st.init_random(1, 7), 0);
         assert!(st.params() > 500_000);
         assert!(oto_dsp::oto1::Backend::detect().is_supported());
+    }
+
+    const CEILING: f32 = 0.891_250_9; // −1 dBFS
+
+    fn trained(name: &str) -> Vec<u8> {
+        let path = format!("{}/../oto-dsp/models/{name}", env!("CARGO_MANIFEST_DIR"));
+        std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+    }
+
+    /// Hop `h` of a loud, speech-ish test signal: a voiced 150 Hz tone with harmonics, 0.5 s
+    /// syllables, and a little noise, peaking near 0 dBFS so the limiter has work to do.
+    fn hop_input(h: usize) -> [f32; HOP] {
+        let mut x = [0.0; HOP];
+        let mut seed = 0x9e37_79b9_u32.wrapping_mul(h as u32 + 1);
+        for (i, v) in x.iter_mut().enumerate() {
+            let t = (h * HOP + i) as f32 / SAMPLE_RATE as f32;
+            let env = if (t * 2.0).fract() < 0.7 { 1.0 } else { 0.05 };
+            let w = core::f32::consts::TAU * 150.0 * t;
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let n = seed as f32 / u32::MAX as f32 - 0.5;
+            *v = env * (0.6 * w.sin() + 0.25 * (2.0 * w).sin() + 0.12 * (3.0 * w).sin()) + 0.05 * n;
+        }
+        x
+    }
+
+    fn run(st: &mut AbiState, hops: core::ops::Range<usize>) -> Vec<f32> {
+        let mut out = Vec::new();
+        for h in hops {
+            st.input.copy_from_slice(&hop_input(h));
+            assert_eq!(st.process_hop(), 0);
+            out.extend_from_slice(&st.output);
+        }
+        out
+    }
+
+    /// The raw model on the same hops, without the ABI wrapper.
+    fn reference(bytes: &[u8], hops: core::ops::Range<usize>) -> Vec<f32> {
+        let mut m = Oto1::from_otow(bytes).unwrap();
+        let mut out = Vec::new();
+        let mut o = [0.0; HOP];
+        for h in hops {
+            let mut x = hop_input(h);
+            oto_dsp::sanitize(&mut x);
+            m.process_frame(&x, &mut o);
+            out.extend_from_slice(&o);
+        }
+        out
+    }
+
+    fn bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    #[test]
+    fn voice_preset_codes() {
+        let mut st = AbiState::new();
+        assert_eq!(st.voice_preset(), 0);
+        assert!(st.post.is_none(), "Off never builds the enhancer");
+        st.set_voice_preset(0);
+        assert!(st.post.is_none());
+        for p in VoicePreset::ALL {
+            st.set_voice_preset(p.to_u8() as u32);
+            assert_eq!(st.voice_preset(), p.to_u8() as u32);
+        }
+        for bad in [4, 255, 256, 257, u32::MAX] {
+            st.set_voice_preset(2);
+            st.set_voice_preset(bad);
+            assert_eq!(st.voice_preset(), 0, "code {bad}");
+        }
+        // No model: still zeroed output and status 1, with or without a preset.
+        st.set_voice_preset(3);
+        assert_eq!(st.process_hop(), 1);
+        assert!(st.output.iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn off_is_bit_identical_to_raw_model() {
+        let bytes = trained("oto1_clean.otow");
+        let want = reference(&bytes, 0..40);
+        let mut st = AbiState::new();
+        assert_eq!(st.init(&bytes), 0);
+        assert_eq!(bits(&run(&mut st, 0..40)), bits(&want));
+
+        // Explicit Off, and Off after an enhanced stretch: once the 20 ms fade (< 2 hops) is
+        // over, the output is the raw model's again, bit for bit (the enhancer has no feedback
+        // into the model).
+        let mut st = AbiState::new();
+        st.set_voice_preset(0);
+        assert_eq!(st.init(&bytes), 0);
+        assert_eq!(bits(&run(&mut st, 0..10)), bits(&want[..10 * HOP]));
+        st.set_voice_preset(3);
+        let enhanced = run(&mut st, 10..20);
+        assert_ne!(bits(&enhanced), bits(&want[10 * HOP..20 * HOP]));
+        st.set_voice_preset(0);
+        let fading = run(&mut st, 20..23);
+        assert_ne!(bits(&fading[..HOP]), bits(&want[20 * HOP..21 * HOP]));
+        assert!(!st.post.as_ref().unwrap().enhancer.is_active());
+        assert_eq!(bits(&run(&mut st, 23..40)), bits(&want[23 * HOP..]));
+    }
+
+    #[test]
+    fn presets_are_finite_and_under_minus_1_dbfs() {
+        for name in ["oto1_clean.otow", "oto1_isolate.otow"] {
+            let bytes = trained(name);
+            let raw = reference(&bytes, 0..60);
+            for p in [
+                VoicePreset::Natural,
+                VoicePreset::Warm,
+                VoicePreset::Broadcast,
+            ] {
+                let mut st = AbiState::new();
+                st.set_voice_preset(p.to_u8() as u32);
+                assert_eq!(st.init(&bytes), 0);
+                let out = run(&mut st, 0..60);
+                let peak = out.iter().fold(0.0f32, |a, x| a.max(x.abs()));
+                assert!(out.iter().all(|x| x.is_finite()), "{name} {p:?}");
+                assert!(peak <= CEILING, "{name} {p:?}: peak {peak} > -1 dBFS");
+                assert!(peak > 0.05, "{name} {p:?}: peak {peak}, output went silent");
+                assert_ne!(bits(&out), bits(&raw), "{name} {p:?} changed nothing");
+            }
+        }
+    }
+
+    /// A model driven 4–16× hot overshoots full scale by up to ~24×; every preset still ends at
+    /// or under −1 dBFS (the limiter clamps exactly) while Off passes the overshoot through.
+    #[test]
+    fn presets_limit_hot_model_output_to_minus_1_dbfs() {
+        let models = [
+            ("oto1_clean", trained("oto1_clean.otow")),
+            ("random A", random_otow(Arch::A, 1)),
+            ("random B", random_otow(Arch::B, 1)),
+        ];
+        for (name, bytes) in &models {
+            for gain in [4.0f32, 16.0] {
+                for p in VoicePreset::ALL {
+                    let mut st = AbiState::new();
+                    st.set_voice_preset(p.to_u8() as u32);
+                    assert_eq!(st.init(bytes), 0);
+                    let mut peak = 0.0f32;
+                    for h in 0..60 {
+                        let mut x = hop_input(h);
+                        x.iter_mut().for_each(|v| *v *= gain);
+                        st.input.copy_from_slice(&x);
+                        assert_eq!(st.process_hop(), 0);
+                        assert!(
+                            st.output.iter().all(|x| x.is_finite()),
+                            "{name} x{gain} {p:?}"
+                        );
+                        peak = st.output.iter().fold(peak, |a, x| a.max(x.abs()));
+                    }
+                    if p == VoicePreset::Off {
+                        assert!(
+                            peak > 1.0,
+                            "{name} x{gain}: raw peak {peak} never overshoots"
+                        );
+                    } else {
+                        assert!(peak <= CEILING, "{name} x{gain} {p:?}: peak {peak}");
+                        assert!(peak > 0.25, "{name} x{gain} {p:?}: peak {peak}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reset_restarts_the_enhanced_stream() {
+        let bytes = random_otow(Arch::B, 4);
+        let mut st = AbiState::new();
+        st.set_voice_preset(2);
+        assert_eq!(st.init(&bytes), 0);
+        let first = run(&mut st, 0..12);
+        run(&mut st, 12..30);
+        st.reset();
+        assert!(st.output.iter().all(|&x| x == 0.0));
+        assert_eq!(st.voice_preset(), 2);
+        // Same model state, same enhancer state, same input: same output.
+        assert_eq!(bits(&run(&mut st, 0..12)), bits(&first));
+    }
+
+    #[test]
+    fn preset_survives_model_reload() {
+        let clean = trained("oto1_clean.otow");
+        let mut st = AbiState::new();
+        st.set_voice_preset(3);
+        assert_eq!(st.init_random(2, 9), 0);
+        run(&mut st, 0..20);
+        // Reload mid-stream (and through an unload): preset kept, state as fresh as a new
+        // instance that was set to Broadcast before its first load.
+        st.unload();
+        assert_eq!(st.voice_preset(), 3);
+        assert_eq!(st.init(&clean), 0);
+        assert_eq!(st.voice_preset(), 3);
+        let reloaded = run(&mut st, 0..20);
+
+        let mut fresh = AbiState::new();
+        fresh.set_voice_preset(3);
+        assert_eq!(fresh.init(&clean), 0);
+        assert_eq!(bits(&reloaded), bits(&run(&mut fresh, 0..20)));
+        assert_ne!(bits(&reloaded), bits(&reference(&clean, 0..20)));
+
+        // Reloading while a fade to Off is in flight lands cleanly on raw output.
+        st.set_voice_preset(0);
+        assert_eq!(st.init(&clean), 0);
+        assert_eq!(st.voice_preset(), 0);
+        assert_eq!(bits(&run(&mut st, 0..20)), bits(&reference(&clean, 0..20)));
     }
 }
