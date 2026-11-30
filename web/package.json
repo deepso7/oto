@@ -14,5 +14,8 @@
   },
   "dependencies": {
     "blume": "^2.2.7"
+  },
+  "devDependencies": {
+    "@astrojs/cloudflare": "^14.4.9"
   }
 }

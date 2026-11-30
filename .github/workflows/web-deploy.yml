@@ -1,0 +1,119 @@
+# Builds the Oto-1 WASM binaries and the Blume Cloudflare Workers bundle in web/,
+# validates tests and links, and deploys to Cloudflare Workers on pushes to main.
+#
+# Required repository secrets for deployment:
+#   CLOUDFLARE_API_TOKEN   (Workers Scripts: Edit)
+#   CLOUDFLARE_ACCOUNT_ID
+name: Web deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - web/**
+      - crates/oto-wasm/**
+      - crates/oto-dsp/src/oto1/**
+      - crates/oto-dsp/models/oto1_*.otow
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .github/workflows/web-deploy.yml
+  pull_request:
+    paths:
+      - web/**
+      - crates/oto-wasm/**
+      - crates/oto-dsp/src/oto1/**
+      - crates/oto-dsp/models/oto1_*.otow
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .github/workflows/web-deploy.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: web-deploy-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-and-deploy:
+    name: Build and deploy tryo.to
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain and wasm32 target
+        run: |
+          rustup toolchain install
+          rustup target add wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: oto-wasm
+
+      - name: Build Oto-1 WASM binaries
+        run: crates/oto-wasm/build-wasm.sh
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Cache Blume OG cards
+        uses: actions/cache@v4
+        with:
+          path: web/node_modules/.cache/blume/og
+          key: blume-og-${{ runner.os }}-${{ hashFiles('web/pnpm-lock.yaml') }}
+          restore-keys: blume-og-${{ runner.os }}-
+
+      - name: Install web dependencies
+        working-directory: web
+        run: pnpm install --frozen-lockfile
+
+      - name: Test, check, build, and validate site
+        working-directory: web
+        run: |
+          pnpm test
+          pnpm run doctor
+          pnpm build
+          pnpm exec blume validate
+
+      - name: Deploy to Cloudflare Workers
+        if: >-
+          github.event_name != 'pull_request' &&
+          github.ref == 'refs/heads/main' &&
+          github.repository_owner == 'deepso7' &&
+          secrets.CLOUDFLARE_API_TOKEN != '' &&
+          secrets.CLOUDFLARE_ACCOUNT_ID != ''
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: web
+          command: deploy
+
+      - name: Note missing Cloudflare secrets
+        if: >-
+          github.event_name != 'pull_request' &&
+          github.ref == 'refs/heads/main' &&
+          github.repository_owner == 'deepso7' &&
+          (secrets.CLOUDFLARE_API_TOKEN == '' || secrets.CLOUDFLARE_ACCOUNT_ID == '')
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "::error::Add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID repository secrets before deploying."
+            exit 1
+          fi
+          echo "::notice::Skipped Cloudflare Workers deploy — add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID repository secrets to enable automatic deploys."

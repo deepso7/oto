@@ -1,4 +1,5 @@
 import { defineConfig } from "blume";
+import { cloudflare } from "blume/deploy";
 import { orama } from "blume/search";
 
 const description =
@@ -87,7 +88,7 @@ export default defineConfig({
     },
   },
 
-  deployment: {
+  deployment: cloudflare({
     site: "https://tryo.to",
-  },
+  }),
 });

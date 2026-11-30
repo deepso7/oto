@@ -11,6 +11,18 @@ pnpm run doctor       # Blume config checks
 pnpm exec blume validate  # broken links, missing pages
 ```
 
+## Deployment (Cloudflare Workers)
+
+[blume.config.ts](./blume.config.ts) uses Blume's `cloudflare({ site: "https://tryo.to" })` adapter (`@astrojs/cloudflare`), which builds a Cloudflare Workers bundle with static assets and `Accept: text/markdown` content negotiation for AI agents. [wrangler.jsonc](./wrangler.jsonc) sets the Worker name (`oto-web`) and compatibility date; `blume build` writes the generated deploy config into `.wrangler/deploy/` (gitignored). [pnpm-workspace.yaml](./pnpm-workspace.yaml) approves `esbuild` and `workerd` install scripts for pnpm 12.
+
+`.github/workflows/web-deploy.yml` builds the Oto-1 WASM binaries, runs tests/doctor/build/validate, and deploys to Cloudflare Workers on pushes to `main` once `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` are set in GitHub repository secrets.
+
+For a manual local deploy (after building WASM and running `pnpm build`):
+
+```sh
+cd web && pnpm dlx wrangler deploy
+```
+
 ## Oto-1 browser demo (`/demo`)
 
 `/demo` runs Oto-1 (`crates/oto-wasm`) inside an `AudioWorkletProcessor`. It doesn't need a bundler, `wasm-bindgen`, `SharedArrayBuffer` or COOP/COEP headers.
