@@ -227,13 +227,17 @@ const SCENES: &[Scene] = &[
         s.tiers = vec![Tier::Light, Tier::Standard, Tier::Max, Tier::Isolate];
         s.set_tier(Tier::Isolate);
         active(s);
-        s.set_running(Some((oto_engine::dsp::Model::Nearfield, 42.0)));
+        s.set_running(Some((oto_engine::model_for(Tier::Isolate), 42.0)));
+    }),
+    ("main-voice-enhancer", |s| {
+        active(s);
+        s.prefs.voice_preset = oto_engine::VoicePreset::Broadcast;
     }),
     ("main-degraded", |s| {
         s.tiers = vec![Tier::Light, Tier::Standard, Tier::Max, Tier::Isolate];
         s.set_tier(Tier::Isolate);
         active(s);
-        s.set_running(Some((oto_engine::dsp::Model::Nearfield, 42.0)));
+        s.set_running(Some((oto_engine::model_for(Tier::Isolate), 42.0)));
         s.on_event(oto_engine::Event::Degraded(
             "Voice Isolation couldn\u{2019}t load, so Oto Microphone is muted.".into(),
         ));
@@ -262,7 +266,7 @@ const SCENES: &[Scene] = &[
     ("main-model-fallback", |s| {
         active(s);
         s.on_event(oto_engine::Event::ModelFallback {
-            requested: oto_engine::dsp::Model::DeepFilterNet3,
+            requested: oto_engine::model_for(Tier::Standard),
             effective: oto_engine::dsp::Model::RNNoise,
             reason: "running pass codegen".into(),
         });
@@ -467,6 +471,7 @@ fn start_hear_test(job: HearJob) {
                 job.device.as_deref(),
                 job.model,
                 job.strength,
+                job.voice_preset,
                 HEAR_SECONDS,
                 &job.cancel,
             );

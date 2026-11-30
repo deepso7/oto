@@ -13,7 +13,8 @@ use crate::meter::{BAR_H, BAR_W};
 use crate::permission::Mic;
 use crate::state::{
     DRIVER_PAUSE, DriverUiState, EngineState, HEAR_TEST, HearTest, Install, MODES, Open, Page,
-    STRENGTHS, State, UpdateState, install_mode_note, openable_url, update_driver_note,
+    STRENGTHS, State, UpdateState, VOICE_PRESETS, install_mode_note, openable_url, tier_name,
+    update_driver_note,
 };
 use crate::updater::apply::InstallMode;
 use crate::updater::verify::UNRECOGNIZED_KEY_MESSAGE;
@@ -1158,6 +1159,19 @@ fn main_page(s: &State, p: &Paint, layer: &mut Vec<El>) -> El {
         controls = controls.child(row);
     }
     controls = controls.child(labelled(p, "strength-row", "Strength", strength));
+    // The Voice Enhancer shapes the cleaned voice after the model; it applies live.
+    let labels: Vec<&str> = VOICE_PRESETS.iter().map(|v| v.name()).collect();
+    let voice = pills(
+        p,
+        "Voice Enhancer",
+        &labels,
+        VOICE_PRESETS
+            .iter()
+            .position(|v| *v == s.prefs.voice_preset),
+        CARD_INNER,
+        |s, i| s.set_voice_preset(VOICE_PRESETS[i]),
+    );
+    controls = controls.child(labelled(p, "voice-row", "Voice Enhancer", voice));
 
     let mut page = col()
         .key("main")
@@ -1441,9 +1455,12 @@ fn models_card(s: &State, p: &Paint, layer: &mut Vec<El>) -> Option<El> {
                 p,
                 "model-about",
                 if s.isolating() {
-                    "Used when you switch back to Noise Cancellation."
+                    "Used when you switch back to Noise Cancellation.".to_string()
                 } else {
-                    "DeepFilterNet3 suits most calls. RNNoise uses the least CPU."
+                    format!(
+                        "{} suits most calls. RNNoise uses the least CPU.",
+                        tier_name(oto_engine::Tier::Standard)
+                    )
                 },
             )),
     )
@@ -1947,7 +1964,7 @@ mod tests {
     use super::*;
     use crate::prefs::Prefs;
     use crate::state::Request;
-    use oto_engine::{Command, Strength, Tier};
+    use oto_engine::{Command, Strength, Tier, VoicePreset};
     use rune::{Env, Runtime};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2009,6 +2026,61 @@ mod tests {
         click(&mut rt, "strength-row/segment2");
         assert_eq!(rt.state.prefs.strength, Strength::Strong);
         assert_eq!(sent(&rt), [Command::SetStrength(Strength::Strong)]);
+    }
+
+    #[test]
+    fn voice_enhancer_segments_send_the_preset() {
+        let mut rt = runtime(installed());
+        assert!(
+            rt.find("voice-row").is_some(),
+            "the Voice Enhancer is on the main page"
+        );
+        // Off is picked by default.
+        assert_eq!(rt.state.prefs.voice_preset, VoicePreset::Off);
+        click(&mut rt, "voice-row/segment3");
+        assert_eq!(rt.state.prefs.voice_preset, VoicePreset::Broadcast);
+        click(&mut rt, "voice-row/segment3");
+        click(&mut rt, "voice-row/segment1");
+        assert_eq!(rt.state.prefs.voice_preset, VoicePreset::Natural);
+        click(&mut rt, "voice-row/segment0");
+        assert_eq!(rt.state.prefs.voice_preset, VoicePreset::Off);
+        assert_eq!(
+            sent(&rt),
+            [
+                Command::SetVoicePreset(VoicePreset::Broadcast),
+                Command::SetVoicePreset(VoicePreset::Natural),
+                Command::SetVoicePreset(VoicePreset::Off),
+            ]
+        );
+        // It shows in Voice Isolation too: the enhancer runs after either model.
+        let mut s = installed();
+        s.tiers = vec![Tier::Light, Tier::Standard, Tier::Isolate];
+        s.set_tier(Tier::Isolate);
+        assert!(runtime(s).find("voice-row").is_some());
+    }
+
+    #[test]
+    fn the_model_picker_names_the_model_that_runs() {
+        let mut s = settings();
+        s.tiers = vec![Tier::Light, Tier::Standard, Tier::Max];
+        let rt = runtime(s);
+        let labels: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .flat_map(|e| [e.label, e.text])
+            .flatten()
+            .collect();
+        let standard = oto_engine::model_for(Tier::Standard).name();
+        assert!(
+            labels.iter().any(|l| l.contains(standard)),
+            "{standard} not in {labels:?}"
+        );
+        if cfg!(feature = "oto1") {
+            assert!(
+                !labels.iter().any(|l| l.contains("DeepFilterNet3")),
+                "stale model name in {labels:?}"
+            );
+        }
     }
 
     #[test]
@@ -2190,7 +2262,8 @@ mod tests {
         s.tiers = vec![Tier::Light, Tier::Standard, Tier::Max, Tier::Fast];
         let mut rt = runtime(s);
         assert!(rt.find("model-row").is_some());
-        // Options follow TIERS: DeepFilterNet3, DPDFNet-2, FastEnhancer-S, RNNoise.
+        // Options follow TIERS: Standard (Oto-1 Clean or DeepFilterNet3), DPDFNet-2,
+        // FastEnhancer-S, RNNoise.
         click(&mut rt, "model-picker-trigger");
         assert_eq!(rt.state.open, Some(Open::Model));
         click(&mut rt, "option1");

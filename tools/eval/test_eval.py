@@ -9,6 +9,7 @@ passthrough/oracle processors or a fake `oto` script.
 
 from __future__ import annotations
 
+import copy
 import io
 import json
 import math
@@ -354,7 +355,7 @@ class GateTests(unittest.TestCase):
         cases = [{"case": c, "strength": s, "leaked_samples": 0, "leaked_frames": 0, "fallback_to_other_model": 0, "checked_samples": 4800, "isolator": "nearfield" if c == "inference_error" else "silencer"} for c in fi["cases"] for s in fi["strengths"]]
         ok = harness.evaluate_fault_report({"cases": cases}, self.gates)
         self.assertTrue(all(c["status"] == "pass" for c in ok["checks"]), ok["checks"])
-        # inference_error must run the real "nearfield" model (rejecting silencer, mock, empty, bool) and check >0 samples.
+        # inference_error must run a real isolating model (rejecting silencer, mock, empty, bool) and check >0 samples.
         for bad_iso in ("silencer", "mock", "", False, None):
             mock = [dict(c, isolator=bad_iso) if c["case"] == "inference_error" else c for c in cases]
             failed = {c["gate"] for c in harness.evaluate_fault_report({"cases": mock}, self.gates)["checks"] if c["status"] == "fail"}
@@ -368,6 +369,34 @@ class GateTests(unittest.TestCase):
         failed = {c["gate"] for c in bad["checks"] if c["status"] == "fail"}
         self.assertIn(f"{cases[0]['case']}/{cases[0]['strength']}/max_leaked_samples", failed)
         self.assertIn(f"{cases[-1]['case']}/{cases[-1]['strength']}", failed)  # missing case fails
+
+
+    def test_fault_report_accepts_either_real_isolator(self):
+        fi = self.gates["voice_isolation"]["fault_injection"]
+        self.assertEqual(fi["real_model_isolator"], ["oto1_isolate", "nearfield"])
+
+        def report(real, model):
+            return {"model": model, "cases": [{"case": c, "strength": s, "leaked_samples": 0, "leaked_frames": 0, "fallback_to_other_model": 0, "checked_samples": 4800, "isolator": real if c == "inference_error" else "silencer"} for c in fi["cases"] for s in fi["strengths"]]}
+
+        def failed(rep, gates):
+            return {c["gate"] for c in harness.evaluate_fault_report(rep, gates)["checks"] if c["status"] == "fail"}
+
+        real_gates = {f"inference_error/{s}/real_model" for s in fi["strengths"]}
+        # `oto fault-check --json` out of the box: Oto-1 Isolate (oto1) and Nearfield builds.
+        for real, model in (("oto1_isolate", "oto1_isolate"), ("nearfield", "nearfield_v2_3_fast")):
+            self.assertEqual(failed(report(real, model), self.gates), set(), real)
+        # Without the gate set, the default accepts both too.
+        bare = copy.deepcopy(self.gates)
+        del bare["voice_isolation"]["fault_injection"]["real_model_isolator"]
+        for real in ("oto1_isolate", "nearfield"):
+            self.assertEqual(failed(report(real, real), bare), set(), real)
+        for bad in ("silencer", "oto1_clean", "mock", "", None, False, ["nearfield"]):
+            self.assertEqual(failed(report(bad, "x"), bare), real_gates, bad)
+        # A single name still works and pins that model.
+        pinned = copy.deepcopy(self.gates)
+        pinned["voice_isolation"]["fault_injection"]["real_model_isolator"] = "oto1_isolate"
+        self.assertEqual(failed(report("oto1_isolate", "oto1_isolate"), pinned), set())
+        self.assertEqual(failed(report("nearfield", "nearfield_v2_3_fast"), pinned), real_gates)
 
 
 class ModelsManifestTests(unittest.TestCase):

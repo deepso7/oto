@@ -1309,12 +1309,20 @@ def run_bench(binary: str, models: list[ModelSpec], gates: dict, seconds: float,
     return rows
 
 
+# What `oto fault-check --json` reports as `isolator` when the real isolating model ran.
+REAL_MODEL_ISOLATORS = ("oto1_isolate", "nearfield")
+
+
 def evaluate_fault_report(report: dict, gates: dict) -> dict:
     """Checks an engine fault-injection report against [voice_isolation.fault_injection].
     Format: {"model": ..., "cases": [{"case", "strength", "leaked_samples", "leaked_frames",
     "fallback_to_other_model", "isolator"}]}. Every case × strength must be present: the bar is
-    hard. `real_model_cases` must have run the real model, not the "silencer" stand-in."""
+    hard. `real_model_cases` must have run the real model, not the "silencer" stand-in:
+    `isolator` must be one of `real_model_isolator` (a name or a list of names; by default
+    Oto-1 Isolate's "oto1_isolate" or Nearfield's "nearfield")."""
     g = gates.get("voice_isolation", {}).get("fault_injection", {})
+    want = g.get("real_model_isolator", list(REAL_MODEL_ISOLATORS))
+    want = [want] if isinstance(want, str) else list(want)
     seen = {(c.get("case"), c.get("strength")): c for c in report.get("cases", [])}
     checks = []
     for case in g.get("cases", []):
@@ -1325,8 +1333,8 @@ def evaluate_fault_report(report: dict, gates: dict) -> dict:
                 continue
             if case in g.get("real_model_cases", []):
                 iso = c.get("isolator")
-                want = g.get("real_model_isolator", "nearfield")
-                checks.append({"gate": f"{case}/{strength}/real_model", "metric": "isolator", "op": "eq", "threshold": want, "value": iso, "status": "pass" if iso == want else "fail"})
+                ok_iso = isinstance(iso, str) and iso in want
+                checks.append({"gate": f"{case}/{strength}/real_model", "metric": "isolator", "op": "in", "threshold": want, "value": iso, "status": "pass" if ok_iso else "fail"})
             checked = c.get("checked_samples")
             ok_checked = isinstance(checked, int) and not isinstance(checked, bool) and checked > 0
             checks.append({"gate": f"{case}/{strength}/checked_samples", "metric": "checked_samples", "op": "min", "threshold": 1, "value": checked, "status": "pass" if ok_checked else "fail"})

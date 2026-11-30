@@ -175,6 +175,9 @@ max_fallback_to_other_model = 0
 # Cases that only count when the real model ran (`isolator` in the report), not the
 # perfect-isolator stand-in the plumbing cases use.
 real_model_cases = ["inference_error"]
+# The `isolator` names that count as the real model: Oto-1 Isolate (`oto1` builds) or
+# Nearfield (`nearfield` without `oto1`).
+real_model_isolator = ["oto1_isolate", "nearfield"]
 
 [voice_isolation.opt_in]
 # Healthy inference, to ship Voice Isolation as an opt-in mode. Same-ASR head-to-head on the

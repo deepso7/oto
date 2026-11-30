@@ -139,6 +139,7 @@ fn track(settings: &mut Settings, cmd: &Command) {
         Command::SetInputDevice(d) => settings.input_device = d.clone(),
         Command::SetStrength(s) => settings.strength = *s,
         Command::SetTier(t) => settings.tier = *t,
+        Command::SetVoicePreset(v) => settings.voice_preset = *v,
         Command::Shutdown => {}
     }
 }
@@ -429,6 +430,10 @@ mod tests {
         track(&mut s, &Command::SetStrength(oto_engine::Strength::Strong));
         track(&mut s, &Command::SetTier(oto_engine::Tier::Light));
         track(&mut s, &Command::SetInputDevice(Some("usb".into())));
+        track(
+            &mut s,
+            &Command::SetVoicePreset(oto_engine::VoicePreset::Broadcast),
+        );
         track(&mut s, &Command::Shutdown);
         assert_eq!(
             s,
@@ -437,6 +442,7 @@ mod tests {
                 input_device: Some("usb".into()),
                 strength: oto_engine::Strength::Strong,
                 tier: oto_engine::Tier::Light,
+                voice_preset: oto_engine::VoicePreset::Broadcast,
             }
         );
     }

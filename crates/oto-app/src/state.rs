@@ -10,7 +10,7 @@ use oto_engine::dsp::Model;
 use oto_engine::test_capture::TestRecording;
 use oto_engine::{
     BUNDLED_DRIVER_VERSION, Command, DriverStatus, Event, InputDevice,
-    MIN_COMPATIBLE_DRIVER_VERSION, Settings, Strength, Tier,
+    MIN_COMPATIBLE_DRIVER_VERSION, Settings, Strength, Tier, VoicePreset,
 };
 
 use crate::driver::{Outcome, REBOOT_MESSAGE, UninstallOutcome};
@@ -58,14 +58,25 @@ pub const STRENGTHS: [(Strength, &str); 3] = [
     (Strength::Balanced, "Balanced"),
     (Strength::Strong, "Strong"),
 ];
+/// The Voice Enhancer's presets, in the order the main page offers them.
+pub const VOICE_PRESETS: [VoicePreset; 4] = VoicePreset::ALL;
 /// The Noise Cancellation model picker's rows (Settings), in the order offered. Only tiers in
-/// [`State::tiers`] show. [`Tier::Isolate`] is a mode, not one of these.
-pub const TIERS: [(Tier, &str); 4] = [
-    (Tier::Standard, "DeepFilterNet3"),
-    (Tier::Max, "DPDFNet-2 (stronger)"),
-    (Tier::Fast, "FastEnhancer-S (low delay)"),
-    (Tier::Light, "RNNoise (low CPU)"),
-];
+/// [`State::tiers`] show. [`Tier::Isolate`] is a mode, not one of these. Labels come from
+/// [`tier_name`].
+pub const TIERS: [Tier; 4] = [Tier::Standard, Tier::Max, Tier::Fast, Tier::Light];
+
+/// A Noise Cancellation tier's label in the model picker: the model this build runs for it
+/// ([`oto_engine::model_for`]), so Standard reads "Oto-1 Clean" with `oto1`, "DeepFilterNet3"
+/// with only `dfn3`, and "RNNoise" with neither.
+pub fn tier_name(t: Tier) -> &'static str {
+    match t {
+        Tier::Standard => oto_engine::model_for(Tier::Standard).name(),
+        Tier::Max => "DPDFNet-2 (stronger)",
+        Tier::Fast => "FastEnhancer-S (low delay)",
+        Tier::Light => "RNNoise (low CPU)",
+        Tier::Isolate => oto_engine::model_for(Tier::Isolate).name(),
+    }
+}
 pub const SYSTEM_DEFAULT: &str = "System default";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -326,6 +337,7 @@ pub struct HearJob {
     pub device: Option<String>,
     pub model: Model,
     pub strength: Strength,
+    pub voice_preset: VoicePreset,
     pub cancel: Arc<AtomicBool>,
 }
 
@@ -542,7 +554,7 @@ impl State {
             prefs.nc_tier = Tier::default();
         }
         // Never silently rewrite a saved Voice Isolation choice to Noise Cancellation: if this
-        // build lacks Nearfield, the engine must fail closed and surface Event::Degraded.
+        // build lacks its model, the engine must fail closed and surface Event::Degraded.
         if prefs.tier != Tier::Isolate && !tiers.contains(&prefs.tier) {
             prefs.tier = prefs.nc_tier;
         }
@@ -672,6 +684,17 @@ impl State {
         }
     }
 
+    /// The Voice Enhancer's preset. Applies live: the engine doesn't restart its streams.
+    pub fn set_voice_preset(&mut self, v: VoicePreset) {
+        if self.prefs.voice_preset != v {
+            self.prefs.voice_preset = v;
+            // A take was cleaned with the old preset.
+            self.stop_hear_test();
+            self.command(Command::SetVoicePreset(v));
+            self.save();
+        }
+    }
+
     /// Runs tier `t`. A Noise Cancellation tier also becomes the one that mode comes back to.
     pub fn set_tier(&mut self, t: Tier) {
         self.open = None;
@@ -717,7 +740,8 @@ impl State {
         self.tiers.contains(&Tier::Isolate)
     }
 
-    /// Noise Cancellation runs the model picked in Settings; Voice Isolation runs Nearfield.
+    /// Noise Cancellation runs the model picked in Settings; Voice Isolation runs the Isolate
+    /// tier's model (Oto-1 Isolate, or Nearfield without `oto1`).
     pub fn set_mode(&mut self, m: Mode) {
         match m {
             Mode::NoiseCancellation => self.set_tier(self.prefs.nc_tier),
@@ -752,23 +776,27 @@ impl State {
     pub fn tier_options(&self) -> Vec<&'static str> {
         TIERS
             .iter()
-            .filter(|(t, _)| self.tiers.contains(t))
-            .map(|(_, l)| *l)
+            .filter(|t| self.tiers.contains(t))
+            .map(|t| tier_name(*t))
             .collect()
     }
 
     /// The Noise Cancellation model's label.
     pub fn tier_label(&self) -> &'static str {
-        TIERS
-            .iter()
-            .find(|(t, _)| *t == self.prefs.nc_tier)
-            .map_or("", |(_, l)| *l)
+        if TIERS.contains(&self.prefs.nc_tier) {
+            tier_name(self.prefs.nc_tier)
+        } else {
+            ""
+        }
     }
 
-    /// Picks the Noise Cancellation model by its label in [`TIERS`].
+    /// Picks the Noise Cancellation model by its label ([`tier_name`]).
     pub fn choose_tier(&mut self, label: &str) {
         self.open = None;
-        if let Some((t, _)) = TIERS.iter().find(|(_, l)| *l == label) {
+        if let Some(t) = TIERS
+            .iter()
+            .find(|t| self.tiers.contains(t) && tier_name(**t) == label)
+        {
             self.set_nc_tier(*t);
         }
     }
@@ -1078,6 +1106,7 @@ impl State {
             device: self.prefs.input_device.clone(),
             model: oto_engine::model_for(self.prefs.tier),
             strength: self.prefs.strength,
+            voice_preset: self.prefs.voice_preset,
             cancel,
         });
     }
@@ -1678,7 +1707,7 @@ impl State {
             .map(|l| format!("{:.0}% CPU", l * 100.0))
     }
 
-    /// The running model and its delay, as "DeepFilterNet3 · 56 ms", while streams run.
+    /// The running model and its delay, as "Oto-1 Clean · 56 ms", while streams run.
     pub fn running_model(&self) -> Option<String> {
         self.running
             .filter(|_| self.clients_active)
@@ -1998,7 +2027,7 @@ mod tests {
         let mut s = state();
         s.tiers = vec![Tier::Light, Tier::Standard, Tier::Max, Tier::Fast];
         assert!(s.offers_tiers());
-        assert_eq!(s.tier_label(), "DeepFilterNet3");
+        assert_eq!(s.tier_label(), tier_name(Tier::Standard));
         assert_eq!(s.tier_options().len(), 4);
         s.choose_tier("DPDFNet-2 (stronger)");
         s.choose_tier("DPDFNet-2 (stronger)");
@@ -2015,9 +2044,111 @@ mod tests {
             ]
         );
         s.tiers = vec![Tier::Light, Tier::Standard];
-        assert_eq!(s.tier_options(), ["DeepFilterNet3", "RNNoise (low CPU)"]);
+        assert_eq!(
+            s.tier_options(),
+            [tier_name(Tier::Standard), "RNNoise (low CPU)"]
+        );
         s.tiers = vec![Tier::Standard];
         assert!(!s.offers_tiers());
+    }
+
+    /// The Standard row names the model that actually runs for it, never a stale one.
+    #[test]
+    fn tier_names_follow_the_build() {
+        let standard = tier_name(Tier::Standard);
+        assert_eq!(standard, oto_engine::model_for(Tier::Standard).name());
+        if cfg!(feature = "oto1") {
+            assert_eq!(standard, "Oto-1 Clean");
+            assert_eq!(tier_name(Tier::Isolate), "Oto-1 Isolate");
+        } else if cfg!(feature = "dfn3") {
+            assert_eq!(standard, "DeepFilterNet3");
+        } else {
+            assert_eq!(standard, "RNNoise");
+        }
+        if !cfg!(feature = "oto1") {
+            assert_ne!(standard, "Oto-1 Clean");
+            assert_eq!(tier_name(Tier::Isolate), "Nearfield");
+        }
+        let s = state();
+        // The default model is Standard, and its label is what the picker shows.
+        assert_eq!(s.prefs.nc_tier, Tier::Standard);
+        assert_eq!(s.tier_label(), standard);
+        // Every offered label picks its own tier back.
+        for t in TIERS {
+            let mut s = state();
+            s.tiers = TIERS.to_vec();
+            s.choose_tier(tier_name(t));
+            assert_eq!(s.prefs.nc_tier, t, "{}", tier_name(t));
+        }
+        // Labels are distinct, so choosing by label is unambiguous.
+        let mut names: Vec<_> = TIERS.iter().map(|t| tier_name(*t)).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), TIERS.len());
+    }
+
+    #[test]
+    fn the_voice_preset_sends_only_changes_and_is_saved() {
+        static SAVED: std::sync::Mutex<Vec<VoicePreset>> = std::sync::Mutex::new(Vec::new());
+        let mut s = state();
+        s.hooks.save = |p| {
+            SAVED.lock().unwrap().push(p.voice_preset);
+            Ok(())
+        };
+        assert_eq!(s.prefs.voice_preset, VoicePreset::Off);
+        s.set_voice_preset(VoicePreset::Off);
+        assert!(sent(&s).is_empty(), "no change, no command");
+        for v in VOICE_PRESETS {
+            s.set_voice_preset(v);
+            s.set_voice_preset(v);
+        }
+        s.set_voice_preset(VoicePreset::Natural);
+        assert_eq!(s.prefs.voice_preset, VoicePreset::Natural);
+        assert_eq!(
+            sent(&s),
+            [
+                Command::SetVoicePreset(VoicePreset::Natural),
+                Command::SetVoicePreset(VoicePreset::Warm),
+                Command::SetVoicePreset(VoicePreset::Broadcast),
+                Command::SetVoicePreset(VoicePreset::Natural),
+            ]
+        );
+        assert_eq!(
+            *SAVED.lock().unwrap(),
+            [
+                VoicePreset::Natural,
+                VoicePreset::Warm,
+                VoicePreset::Broadcast,
+                VoicePreset::Natural,
+            ]
+        );
+        // It is what the engine starts with next launch, and survives a save and load.
+        assert_eq!(s.prefs.engine_settings().voice_preset, VoicePreset::Natural);
+        assert_eq!(
+            Prefs::parse(&s.prefs.to_toml()).0.voice_preset,
+            VoicePreset::Natural
+        );
+        // A saved preset reaches a new state as is.
+        let s = State::new(
+            Prefs {
+                voice_preset: VoicePreset::Broadcast,
+                ..Prefs::default()
+            },
+            true,
+        );
+        assert_eq!(s.prefs.voice_preset, VoicePreset::Broadcast);
+    }
+
+    #[test]
+    fn a_voice_preset_change_stops_a_take() {
+        let mut s = state();
+        s.hooks.start_hear_test = |_| {};
+        s.start_hear_test();
+        assert_eq!(s.hear, HearTest::Recording { processing: false });
+        let job = s.hear_job_for_test();
+        s.set_voice_preset(VoicePreset::Warm);
+        assert_eq!(s.hear, HearTest::Idle);
+        assert!(job.load(Ordering::Acquire), "the take was cancelled");
     }
 
     #[test]
@@ -2219,10 +2350,12 @@ mod tests {
     fn hear_the_difference() {
         let mut s = hear_state();
         s.prefs.strength = Strength::Strong;
+        s.prefs.voice_preset = VoicePreset::Broadcast;
         s.start_hear_test();
         assert_eq!(s.hear, HearTest::Recording { processing: false });
         let job = HEAR_JOBS.lock().unwrap().pop().unwrap();
         assert_eq!(job.strength, Strength::Strong);
+        assert_eq!(job.voice_preset, VoicePreset::Broadcast);
         assert_eq!(job.model, oto_engine::model_for(s.prefs.tier));
         s.hear_processing(&job.cancel);
         assert_eq!(s.hear, HearTest::Recording { processing: true });
@@ -3018,6 +3151,7 @@ mod tests {
 
         s.probed(probe(true));
         s.set_strength(Strength::Strong);
+        s.set_voice_preset(VoicePreset::Warm);
         s.set_start_at_login(true);
         s.start_install();
         s.start_uninstall();
