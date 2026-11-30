@@ -39,7 +39,7 @@ The header is 64 bytes:
 | `0..4` | magic `b"OTOW"` |
 | `4..8` | `u32` version = 1 |
 | `8..12` | `u32` `arch_id`: 1 = Candidate A, 2 = Candidate B |
-| `12..16` | `u32` file dtype: 1 = f16, 2 = f32 |
+| `12..16` | `u32` file dtype: 1 = f16, 2 = f32, 3 = q8 (see below) |
 | `16..20` | `u32` flags: bit 0 = isolate (run fail-closed), bit 1 = enrollment (rejected by this kernel version). Other bits must be 0 |
 | `20..24` | `u32` `config_len` |
 | `24..28` | `u32` `num_tensors` |
@@ -53,10 +53,17 @@ The rest of the file:
   - `[0..64]` name, UTF-8, non-empty, zero-padded.
   - `[64..68]` `u32` ndim, from 1 to 4.
   - `[68..84]` `[u32; 4]` shape, row-major. Unused dimensions are 0, used ones are non-zero.
-  - `[84..88]` `u32` dtype: 1 = f16, 2 = f32.
+  - `[84..88]` `u32` dtype: 1 = f16, 2 = f32, 3 = q8. A q8 entry is only valid in a q8 file. A q8 file may also hold f16 and f32 entries; an f16 or f32 file may hold f16 and f32 entries.
   - `[88..96]` `u64` absolute byte offset, a multiple of 64, placed after the directory.
 - **Payloads:** contiguous, row-major, little-endian. Each is zero-padded to a multiple of 64. Payloads must not overlap, and all weights must be finite.
 - **f16:** IEEE binary16, written with round-to-nearest-even (`tensor.half()`). It is widened to f32 exactly at load.
+- **q8:** per-row symmetric int8. For shape `[d0, d1, ..., dk]` (rank ≥ 1), `R = d0` rows of `C = d1·…·dk` columns (`C = 1` for rank 1). The payload is `4·R + R·C` bytes, then the usual zero padding:
+  - `[0 .. 4R]`: `R` little-endian `f32` scales, `scale[r]` for row `r`.
+  - `[4R .. 4R + R·C]`: `R·C` `i8` codes, row-major (row `r`, column `c` at `4R + r·C + c`).
+  - **Load:** `w[r][c] = f32(q[r][c]) · scale[r]` in f32. A scale that is NaN, ±inf or negative is corruption and rejected, as is the code `−128` (never written) and any product that overflows f32.
+  - **Write:** per row, in f32, `max_abs = max_c |w[r][c]|` and `scale = max_abs / 127`. If `scale == 0` (an all-zero row, or one so small the scale underflows), store `scale = 0` and all-zero codes. Otherwise `q = clamp(round_half_even(w / scale), −127, 127)`. `OtowWriter` (`quantize_q8`) and `export_otow.py --dtype q8` write identical bytes.
+  - A **q8 file** (header dtype 3) as written by both writers stores every tensor of rank ≥ 2 (conv, linear and GRU weight matrices) as q8 and every rank-1 tensor (biases) as f16. The rule is the writers'; the reader accepts any per-entry mix above.
+  - Dequantization happens once in `Otow::parse`, so the processing path is identical to an f16 model. Candidate B at C=40, H=224 (1 103 545 parameters) is 1 125 632 bytes as q8 against 2 210 304 as f16; on random weights its output is −48 dB from the f16 model's.
 
 Strictness:
 
