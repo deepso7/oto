@@ -1150,6 +1150,9 @@ fn fail_closed_broadcast_emits_no_eq_tail_after_reenable_or_inference_error() {
         c.set_voice_preset(VoicePreset::Broadcast);
         let mut prime_buf: Vec<f32> = (0..2048).map(|i| (i as f32 * 0.09).sin() * 0.95).collect();
         c.process(&mut prime_buf);
+        // Seed active limiter gain reduction right before the probe so a spurious
+        // limiter.reset() on the later failed segment changes the preceding healthy segment.
+        c.limiter.process(&mut [2.0]);
         assert!(c.inject_inference_error(1));
         let mut probe: Vec<f32> = (0..1024).map(|i| (i as f32 * 0.07).sin() * 0.95).collect();
         for chunk in probe.chunks_mut(block_len) {
