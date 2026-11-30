@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.7](https://github.com/deepso7/oto/compare/v0.0.6...v0.0.7) - 2026-11-30
+
+### Added
+
+- ship Oto-1 Clean & Isolate with presence-gated Voice Enhancer (Phase 4) ([#30](https://github.com/deepso7/oto/pull/30))
+- add Oto-1 pure-Rust/WASM kernel, Krisp eval harness, and PyTorch trainer ([#18](https://github.com/deepso7/oto/pull/18))
+
+### Other
+
+- tiled SIMD conv/GEMV speedups, Candidate B C=24 width lock, and demo fixes ([#20](https://github.com/deepso7/oto/pull/20))
+
 ## [0.0.6](https://github.com/deepso7/oto/compare/v0.0.5...v0.0.6) - 2026-11-27
 
 ### Added
