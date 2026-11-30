@@ -22,11 +22,11 @@ pub const XFADE_MS: f32 = 20.0;
 /// How long a preset change takes to glide to the new settings.
 pub const GLIDE_MS: f32 = 50.0;
 
-/// Auto-gain target loudness, dBFS RMS.
-pub const AGC_TARGET_DB: f32 = -18.0;
+/// Auto-gain target loudness for `Natural`, dBFS RMS (`Warm` and `Broadcast` sit slightly higher).
+pub const AGC_TARGET_DB: f32 = -14.0;
 /// Auto-gain range, dB.
 pub const AGC_MIN_DB: f32 = -6.0;
-pub const AGC_MAX_DB: f32 = 12.0;
+pub const AGC_MAX_DB: f32 = 16.0;
 /// Speech gate without a model presence estimate: short-term level above this, dBFS RMS.
 pub const GATE_LEVEL_DB: f32 = -45.0;
 /// Speech gate with a presence estimate: presence ≥ 0.5 and short-term level above this.
@@ -35,11 +35,13 @@ const GATE_PRESENCE: f32 = 0.5;
 
 /// Short-term level detector for the gate (time constant).
 const GATE_DETECT_MS: f32 = 30.0;
+/// Fast level detector used to close the fallback (no-presence) gate promptly at pause onset.
+const GATE_FAST_MS: f32 = 5.0;
 /// Loudness tracker the auto-gain steers by; only moves while the gate is open.
-const LOUDNESS_MS: f32 = 400.0;
+const LOUDNESS_MS: f32 = 250.0;
 /// Auto-gain slew: reducing gain (attack) and raising it (release).
 const AGC_ATTACK_MS: f32 = 250.0;
-const AGC_RELEASE_MS: f32 = 600.0;
+const AGC_RELEASE_MS: f32 = 350.0;
 /// Compressor level detector.
 const COMP_ATTACK_MS: f32 = 5.0;
 const COMP_RELEASE_MS: f32 = 80.0;
@@ -133,7 +135,8 @@ impl VoicePreset {
             mud_db: 0.0,
             presence_db: 0.0,
             air_db: 0.0,
-            threshold_db: -16.0,
+            target_db: AGC_TARGET_DB,
+            threshold_db: -12.0,
             ratio: 2.0,
         };
         match self {
@@ -141,7 +144,8 @@ impl VoicePreset {
             VoicePreset::Warm => Params {
                 low_shelf_db: 3.0,
                 presence_db: 1.5,
-                threshold_db: -15.0,
+                target_db: -13.5,
+                threshold_db: -11.0,
                 ratio: 2.5,
                 ..flat
             },
@@ -151,7 +155,8 @@ impl VoicePreset {
                 mud_db: -1.5,
                 presence_db: 2.5,
                 air_db: 2.0,
-                threshold_db: -14.0,
+                target_db: -13.0,
+                threshold_db: -10.0,
                 ratio: 3.0,
             },
         }
@@ -166,6 +171,7 @@ struct Params {
     mud_db: f32,
     presence_db: f32,
     air_db: f32,
+    target_db: f32,
     threshold_db: f32,
     ratio: f32,
 }
@@ -179,6 +185,7 @@ impl Params {
             mud_db: l(a.mud_db, b.mud_db),
             presence_db: l(a.presence_db, b.presence_db),
             air_db: l(a.air_db, b.air_db),
+            target_db: l(a.target_db, b.target_db),
             threshold_db: l(a.threshold_db, b.threshold_db),
             ratio: l(a.ratio, b.ratio),
         }
@@ -232,6 +239,7 @@ pub struct VoiceEnhancer {
 
     ctrl_left: usize,
     gate_ms: f32,
+    fast_ms: f32,
     loudness_ms: f32,
     agc_db: f32,
     agc_gain: f32,
@@ -241,6 +249,7 @@ pub struct VoiceEnhancer {
     comp_step: f32,
 
     a_gate: f32,
+    a_fast: f32,
     a_loudness: f32,
     a_agc_attack: f32,
     a_agc_release: f32,
@@ -276,6 +285,7 @@ impl VoiceEnhancer {
             ],
             ctrl_left: 0,
             gate_ms: 0.0,
+            fast_ms: 0.0,
             loudness_ms: 0.0,
             agc_db: 0.0,
             agc_gain: 1.0,
@@ -284,6 +294,7 @@ impl VoiceEnhancer {
             comp_gain: 1.0,
             comp_step: 0.0,
             a_gate: coeff(sr, GATE_DETECT_MS, 1),
+            a_fast: coeff(sr, GATE_FAST_MS, 1),
             a_loudness: coeff(sr, LOUDNESS_MS, CTRL),
             a_agc_attack: coeff(sr, AGC_ATTACK_MS, CTRL),
             a_agc_release: coeff(sr, AGC_RELEASE_MS, CTRL),
@@ -317,8 +328,8 @@ impl VoiceEnhancer {
         if !self.is_active() {
             // Fully off: start the new preset from a clean, unity-gain state; the crossfade
             // from dry hides nothing because there is nothing to hide.
-            self.reset_dynamics();
             self.jump_to(preset.params());
+            self.reset_dynamics();
         } else if preset != VoicePreset::Off {
             // Glide from wherever we are now (even mid-glide).
             self.from = self.now;
@@ -361,7 +372,9 @@ impl VoiceEnhancer {
                 }
             }
             let x = x as f32;
-            self.gate_ms += (x * x - self.gate_ms) * self.a_gate;
+            let x2 = x * x;
+            self.gate_ms += (x2 - self.gate_ms) * self.a_gate;
+            self.fast_ms += (x2 - self.fast_ms) * self.a_fast;
 
             self.agc_gain += self.agc_step;
             let y = x * self.agc_gain;
@@ -394,8 +407,8 @@ impl VoiceEnhancer {
     /// Clear all state (filters, detectors, gains) and finish any crossfade or glide. Keeps the
     /// preset. Allocation-free.
     pub fn reset(&mut self) {
-        self.reset_dynamics();
         self.jump_to(self.preset.params());
+        self.reset_dynamics();
         self.mix = if self.preset == VoicePreset::Off {
             0.0
         } else {
@@ -407,9 +420,10 @@ impl VoiceEnhancer {
         self.eq.iter_mut().for_each(Biquad::reset);
         self.ctrl_left = 0;
         self.gate_ms = 0.0;
+        self.fast_ms = 0.0;
         // Start as if the voice were already at the target: unity gain until speech says
         // otherwise.
-        self.loudness_ms = from_db(AGC_TARGET_DB).powi(2);
+        self.loudness_ms = from_db(self.now.target_db).powi(2);
         self.agc_db = 0.0;
         self.agc_gain = 1.0;
         self.agc_step = 0.0;
@@ -488,6 +502,7 @@ impl VoiceEnhancer {
 
         // Self-heal: nothing non-finite may survive in the detectors.
         if !(self.gate_ms.is_finite()
+            && self.fast_ms.is_finite()
             && self.loudness_ms.is_finite()
             && self.comp_env.is_finite()
             && self.agc_gain.is_finite()
@@ -498,6 +513,9 @@ impl VoiceEnhancer {
         }
         if self.gate_ms < FLOOR_MS {
             self.gate_ms = 0.0;
+        }
+        if self.fast_ms < FLOOR_MS {
+            self.fast_ms = 0.0;
         }
         if self.comp_env < FLOOR_MS {
             self.comp_env = 0.0;
@@ -510,14 +528,20 @@ impl VoiceEnhancer {
             p >= GATE_PRESENCE && level_db > GATE_LEVEL_WITH_PRESENCE_DB
         });
         if speech {
-            self.loudness_ms += (self.gate_ms - self.loudness_ms) * self.a_loudness;
-            let want = (AGC_TARGET_DB - to_db_ms(self.loudness_ms)).clamp(AGC_MIN_DB, AGC_MAX_DB);
-            let a = if want < self.agc_db {
-                self.a_agc_attack
-            } else {
-                self.a_agc_release
-            };
-            self.agc_db += (want - self.agc_db) * a;
+            // In the level-only fallback (no presence head), the 30 ms gate takes ~100 ms to
+            // decay into a pause; require the fast detector to still be above threshold before
+            // pulling loudness down or raising gain, so pause onset does not pump noise.
+            let allow_boost = presence.is_some() || to_db_ms(self.fast_ms) > GATE_LEVEL_DB;
+            if allow_boost || self.gate_ms > self.loudness_ms {
+                self.loudness_ms += (self.gate_ms - self.loudness_ms) * self.a_loudness;
+            }
+            let want =
+                (self.now.target_db - to_db_ms(self.loudness_ms)).clamp(AGC_MIN_DB, AGC_MAX_DB);
+            if want < self.agc_db {
+                self.agc_db += (want - self.agc_db) * self.a_agc_attack;
+            } else if allow_boost {
+                self.agc_db += (want - self.agc_db) * self.a_agc_release;
+            }
         }
         self.agc_step = (from_db(self.agc_db) - self.agc_gain) / CTRL as f32;
 
@@ -843,5 +867,54 @@ mod tests {
         );
         let peak = y.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
         assert!(peak < 2.0, "unstable filter growth at 16 kHz: peak={peak}");
+    }
+
+    #[test]
+    fn preset_targets_step_up_and_lock_on_quickly() {
+        // Fast lock-on: a -30 dBFS voice is already boosted substantially by 1.0–2.0 s.
+        let quiet = scaled(&speech_like(SR * 3, 16), -30.0);
+        let mut e = VoiceEnhancer::new(SR as f32);
+        e.set_preset(VoicePreset::Natural);
+        let y = run(&mut e, &quiet, 480, Some(0.95));
+        let early = db(rms(&y[SR..2 * SR]));
+        assert!(early > -20.0, "slow lock-on: 1..2 s at {early:.1} dBFS");
+
+        // Use a -22 dBFS flat sine so AGC stays well below AGC_MAX_DB and EQ tilt does not mask
+        // the per-preset AGC targets (-14.0 < -13.5 < -13.0 dBFS).
+        let tone = scaled(&sine(1000.0, 0.1, SR * 5), -22.0);
+        let agc_for = |preset: VoicePreset| {
+            let mut e = VoiceEnhancer::new(SR as f32);
+            e.set_preset(preset);
+            run(&mut e, &tone, 480, Some(0.95));
+            e.agc_db
+        };
+        let nat = agc_for(VoicePreset::Natural);
+        let warm = agc_for(VoicePreset::Warm);
+        let bc = agc_for(VoicePreset::Broadcast);
+        assert!(
+            (nat - 8.0).abs() < 0.3 && warm > nat + 0.3 && bc > warm + 0.3,
+            "expected Natural(~8.0) < Warm < Broadcast, got nat={nat:.2} warm={warm:.2} bc={bc:.2}"
+        );
+    }
+
+    #[test]
+    fn fallback_gate_freezes_promptly_at_pause_onset() {
+        let mut e = VoiceEnhancer::new(SR as f32);
+        e.set_preset(VoicePreset::Natural);
+        // 750 ms of -30 dBFS speech (AGC still rising) followed by 200 ms of -50 dBFS noise with
+        // no presence estimate: gain must stop climbing after the first ~20 ms of the pause.
+        let speech = scaled(&speech_like(SR * 3 / 4, 17), -30.0);
+        let noise = scaled(&pink_noise(1.0, SR / 5, 18), -50.0);
+        run(&mut e, &speech, 480, None);
+        let y = run(&mut e, &noise, 480, None);
+        let ms20 = SR / 50;
+        let ms60 = SR * 3 / 50;
+        let ms160 = SR * 4 / 25;
+        let early = db(rms(&y[ms20..ms60]) / rms(&noise[ms20..ms60]));
+        let late = db(rms(&y[ms160..]) / rms(&noise[ms160..]));
+        assert!(
+            late - early < 0.5,
+            "fallback pause pumped noise after 20 ms: {early:.2} -> {late:.2} dB"
+        );
     }
 }
