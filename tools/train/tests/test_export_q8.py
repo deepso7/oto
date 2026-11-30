@@ -208,7 +208,7 @@ def test_q8_export_in_wasm(arch, tmp_path):
     from test_rust_parity import WASM, _check_pytorch_to_rust
 
     if not (WASM / "oto-simd.wasm").exists():
-        pytest.skip("needs web/demo/wasm builds")
+        pytest.skip("needs web/public/demo/wasm builds")
     torch.manual_seed(3)
     m = build_model(arch)
     _randomise_bn(m, 3)

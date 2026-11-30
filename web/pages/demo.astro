@@ -1,0 +1,112 @@
+---
+import PageLayout from "blume/components/layout/PageLayout.astro";
+import data from "blume:data";
+
+const { config } = data;
+
+// The runtime (main.js, worklet.js, bench-*.js) is plain static JS in public/demo/; the wasm builds
+// come from crates/oto-wasm/build-wasm.sh and the trained weights from scripts/sync-demo-models.mjs.
+const field = "flex flex-col gap-1 text-sm";
+const control =
+  "rounded-md border border-border bg-background text-foreground px-2 py-1.5 text-sm";
+const button =
+  "rounded-md border border-border bg-muted text-foreground px-3 py-1.5 text-sm font-medium hover:bg-accent hover:text-accent-foreground disabled:opacity-50";
+---
+
+<PageLayout
+  site={{ title: config.title, description: config.description }}
+  logo={config.logo}
+  banner={config.banner}
+  analytics={config.analytics}
+  navigation={data.navigation}
+  favicon={config.favicon}
+  fontCssVars={data.fontCssVars}
+  themeMode={config.theme.mode}
+  searchEnabled={config.search.enabled}
+  siteUrl={config.site}
+  ogEnabled={config.og.enabled}
+  structuredDataEnabled={config.structuredData}
+  page={{
+    title: "Oto-1 in an AudioWorklet — Oto demo",
+    description:
+      "Run the Oto-1 noise-cancelling model in your browser: a pure-Rust kernel compiled to WebAssembly, one 512-sample hop per four render quanta inside an AudioWorklet.",
+  }}
+>
+  <section class="mx-auto max-w-4xl px-6 py-12 text-foreground">
+    <h1 class="text-3xl font-semibold tracking-tight">Oto-1 in an AudioWorklet</h1>
+    <p class="mt-4 text-muted-foreground">
+      The pure-Rust Oto-1 kernel compiled to <code>wasm32-unknown-unknown</code> (no wasm-bindgen, zero
+      imports) runs one 512-sample hop per four 128-sample render quanta inside the worklet. Pick random
+      benchmark weights, the trained Oto-1 Clean / Isolate models, or any <code>.otow</code> file. The Voice
+      Enhancer (presence-gated EQ, auto-gain and compression, then a −1 dBFS limiter) switches live and adds
+      no delay. Chain delay is 1024 samples (21.33 ms) plus the browser's own context and device latency.
+    </p>
+
+    <fieldset class="mt-8 grid gap-4 rounded-lg border border-border p-4 sm:grid-cols-2 lg:grid-cols-3">
+      <legend class="px-1 text-sm font-medium">Settings</legend>
+      <label class={field}>
+        <span class="text-muted-foreground">Model</span>
+        <select id="model" class={control}>
+          <option value="random-1">Random weights: Candidate A (DFN-style)</option>
+          <option value="random-2">Random weights: Candidate B (FastEnhancer-style)</option>
+          <option value="oto1_clean">Oto-1 Clean (trained)</option>
+          <option value="oto1_isolate">Oto-1 Isolate (trained)</option>
+          <option value="file">.otow file (pick below)</option>
+        </select>
+      </label>
+      <label class={field}>
+        <span class="text-muted-foreground">Build</span>
+        <select id="build" class={control}>
+          <option value="auto">auto (SIMD probe)</option>
+          <option value="simd">simd128</option>
+          <option value="scalar">scalar</option>
+        </select>
+      </label>
+      <label class={field}>
+        <span class="text-muted-foreground">Wasm into worklet as</span>
+        <select id="transfer" class={control}>
+          <option value="module">Module (bytes fallback)</option>
+          <option value="bytes">bytes</option>
+        </select>
+      </label>
+      <label class={field}>
+        <span class="text-muted-foreground">Voice Enhancer</span>
+        <select id="voice" class={control}>
+          <option value="0">Off (raw model output)</option>
+          <option value="1">Natural</option>
+          <option value="2">Warm</option>
+          <option value="3">Broadcast</option>
+        </select>
+      </label>
+      <label class={field}>
+        <span class="text-muted-foreground">Paced seconds</span>
+        <input type="number" id="paced" value="10" min="1" max="120" class={control} />
+      </label>
+      <label class={field}>
+        <span class="text-muted-foreground">Weights (.otow)</span>
+        <input
+          type="file"
+          id="weights"
+          accept=".otow"
+          class="text-sm text-muted-foreground file:mr-3 file:rounded-md file:border file:border-border file:bg-muted file:px-3 file:py-1.5 file:text-sm file:text-foreground"
+        />
+      </label>
+    </fieldset>
+
+    <div class="mt-6 flex flex-wrap items-center gap-3">
+      <button id="bench" type="button" class={button}>Worker benchmark (racing + paced)</button>
+      <button id="offline" type="button" class={button}>OfflineAudioContext through the worklet</button>
+      <button id="live" type="button" class={button}>Start live mic</button>
+      <button id="stop" type="button" class={button}>Stop</button>
+      <label class="inline-flex items-center gap-2 text-sm">
+        <input type="checkbox" id="bypass" /> bypass (matched delay)
+      </label>
+    </div>
+
+    <div id="stats" class="mt-6 min-h-[1.4em] font-mono text-sm"></div>
+    <pre
+      id="log"
+      class="mt-3 h-[26rem] overflow-auto whitespace-pre-wrap rounded-lg border border-border bg-muted p-3 font-mono text-xs text-foreground"></pre>
+  </section>
+  <script is:inline type="module" src="/demo/main.js"></script>
+</PageLayout>

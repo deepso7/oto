@@ -1,0 +1,8 @@
+node_modules/
+.blume/
+dist/
+.env.local
+
+# Demo runtime artifacts: wasm from crates/oto-wasm/build-wasm.sh, weights from scripts/sync-demo-models.mjs.
+public/demo/wasm/
+public/demo/models/

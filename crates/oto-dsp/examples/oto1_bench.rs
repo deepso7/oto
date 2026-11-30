@@ -3,7 +3,7 @@
 //! `cargo run --release -p oto-dsp --no-default-features --features oto1 --example oto1_bench`
 //! Optional args: `racing_frames paced_seconds` (default `5000 5`). `--write` also writes the
 //! random `.otow` files and native reference vectors (input and scalar-backend output, raw f32 LE,
-//! 200 hops) to `target/oto1/`, which `web/demo/bench-node.mjs` checks the wasm builds against.
+//! 200 hops) to `target/oto1/`, which `web/scripts/bench-node.mjs` checks the wasm builds against.
 //! `--eval <model.otow> <in.f32> <out-prefix>` runs any `.otow` (e.g. a PyTorch export) instead.
 
 use oto_dsp::Denoiser;

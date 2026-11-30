@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the two browser binaries of oto-wasm into web/demo/wasm/:
+# Builds the two browser binaries of oto-wasm into web/public/demo/wasm/ (served by the web/ site at /demo/wasm/):
 #   oto-simd.wasm    wasm32-unknown-unknown +simd128 kernels
 #   oto-scalar.wasm  wasm32-unknown-unknown, no SIMD (the fallback WebAssembly.validate picks)
 # then lists their imports (must be none) and sizes.
@@ -10,7 +10,7 @@
 set -eu
 cd "$(dirname "$0")/../.."
 tc=${OTO_WASM_TOOLCHAIN:+"+$OTO_WASM_TOOLCHAIN"}
-out=web/demo/wasm
+out=web/public/demo/wasm
 mkdir -p "$out"
 
 if ! rustc ${tc:-} --print target-libdir --target wasm32-unknown-unknown >/dev/null 2>&1 \

@@ -1,0 +1,32 @@
+---
+import PageLayout from "blume/components/layout/PageLayout.astro";
+import data from "blume:data";
+
+const { config } = data;
+---
+
+<PageLayout
+  site={{ title: config.title, description: config.description }}
+  logo={config.logo}
+  banner={config.banner}
+  analytics={config.analytics}
+  navigation={data.navigation}
+  favicon={config.favicon}
+  fontCssVars={data.fontCssVars}
+  themeMode={config.theme.mode}
+  searchEnabled={config.search.enabled}
+  siteUrl={config.site}
+  ogEnabled={config.og.enabled}
+  structuredDataEnabled={config.structuredData}
+  page={{ title: "Oto — a noise-cancelling microphone for every app", description: config.description }}
+>
+  <section class="mx-auto max-w-3xl px-6 py-24 text-center">
+    <h1 class="text-4xl font-semibold tracking-tight">Oto</h1>
+    <p class="mt-4 text-lg opacity-80">{config.description}</p>
+    <p class="mt-8">
+      <a class="underline" href="/docs">Read the docs</a>
+      <span class="mx-2 opacity-60">·</span>
+      <a class="underline" href="/demo">Try the in-browser demo</a>
+    </p>
+  </section>
+</PageLayout>

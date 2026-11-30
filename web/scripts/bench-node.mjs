@@ -1,5 +1,5 @@
 // Node/V8 (the engine Chrome uses) timing and parity for the built wasm binaries.
-//   node web/demo/bench-node.mjs [pacedSeconds] [--weights <path.otow>] [--label <name>] [--build simd|scalar|both]
+//   node web/scripts/bench-node.mjs [pacedSeconds] [--weights <path.otow>] [--label <name>] [--build simd|scalar|both]
 // Without --weights it times random Candidate A and B models (seed 1). With --weights it times that
 // .otow file instead (any arch/width, e.g. a C=24 Candidate B); the row is named --label or the
 // file name, and there is no parity check (the reference vectors are for the random models).
@@ -13,7 +13,8 @@ import { dirname, join, basename } from "node:path";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..", "..");
-const { otoInstance, benchAll, HOP, HOP_MS } = createRequire(import.meta.url)("./bench-core.js");
+const demo = join(here, "..", "public", "demo");
+const { otoInstance, benchAll, HOP, HOP_MS } = createRequire(import.meta.url)("../public/demo/bench-core.js");
 const f = (x) => x.toFixed(4);
 
 function parseArgs(argv) {
@@ -55,11 +56,11 @@ let args;
 try {
   args = parseArgs(process.argv.slice(2));
 } catch (e) {
-  console.error(`bench-node: ${e.message}\nusage: node web/demo/bench-node.mjs [pacedSeconds] [--weights <path.otow>] [--label <name>] [--build simd|scalar|both]`);
+  console.error(`bench-node: ${e.message}\nusage: node web/scripts/bench-node.mjs [pacedSeconds] [--weights <path.otow>] [--label <name>] [--build simd|scalar|both]`);
   process.exit(2);
 }
 if (args.help) {
-  console.log("usage: node web/demo/bench-node.mjs [pacedSeconds] [--weights <path.otow>] [--label <name>] [--build simd|scalar|both]");
+  console.log("usage: node web/scripts/bench-node.mjs [pacedSeconds] [--weights <path.otow>] [--label <name>] [--build simd|scalar|both]");
   process.exit(0);
 }
 const { pacedSeconds } = args;
@@ -89,7 +90,7 @@ const f32 = (p) => { const b = readFileSync(p); return new Float32Array(b.buffer
 
 let parityFailed = false;
 for (const build of builds) {
-  const module = new WebAssembly.Module(readFileSync(join(here, "wasm", `oto-${build}.wasm`)));
+  const module = new WebAssembly.Module(readFileSync(join(demo, "wasm", `oto-${build}.wasm`)));
   for (const [arch, name, w] of models) {
     const ref = w ? null : join(root, "target", "oto1", `ref-${arch === 1 ? "a" : "b"}-out.f32`);
     let parity = w ? "custom weights, no parity" : "no reference vectors";
