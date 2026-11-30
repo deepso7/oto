@@ -132,15 +132,32 @@ def lowpass_fft(x: Tensor, cutoff: Tensor) -> Tensor:
     return torch.fft.irfft(X * g, n=n, dim=-1)
 
 
+def _next_smooth_even(m: int) -> int:
+    """Smallest even 5-smooth integer (2^a * 3^b * 5^c) >= m so cuFFT stays off Bluestein."""
+    best = 1 << max(1, (m - 1).bit_length())
+    p5 = 1
+    while p5 < best:
+        p35 = p5
+        while p35 < best:
+            v = p35 * 2
+            while v < m:
+                v *= 2
+            if v < best:
+                best = v
+            p35 *= 3
+        p5 *= 5
+    return best
+
+
 def highpass_fft(x: Tensor, cutoff: Tensor, rolloff: float = 100.0) -> Tensor:
     """Smooth high-pass (cosine roll-off over ``rolloff`` Hz centred on ``cutoff``) per batch item.
 
     Zero-pads before the FFT so end-of-clip speech never wraps into leading silence (e.g.
-    background-first clips).
+    background-first clips), rounded to an even 5-smooth length for fast cuFFT execution.
     """
     n = x.shape[-1]
     pad = max(8_192, int(8 * SR / max(rolloff, 1.0)))
-    n_fft = ((n + pad + 255) // 256) * 256
+    n_fft = _next_smooth_even(n + pad)
     X = torch.fft.rfft(x.float(), n=n_fft, dim=-1)
     f = torch.fft.rfftfreq(n_fft, 1.0 / SR).to(x.device)[None, :]
     c = cutoff.to(x.device).float()[:, None]

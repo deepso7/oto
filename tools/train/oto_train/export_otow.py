@@ -203,8 +203,10 @@ def read_otow(path_or_bytes: str | Path | bytes) -> Otow:
     if canonical_json(config) != blob[HEADER_LEN : HEADER_LEN + config_len]:
         raise OtowError("config JSON is not canonical")
     dir_end = align(table_offset + n * ENTRY_LEN)
+    entries: list[tuple[str, tuple[int, ...], int, int, int, bool]] = []
     ranges: list[tuple[int, int]] = []
-    tensors: dict[str, np.ndarray] = {}
+    seen_names: set[str] = set()
+    # Pass 1: validate every directory entry and reject overlaps before decoding any payload.
     for i in range(n):
         e = table_offset + i * ENTRY_LEN
         name = blob[e : e + NAME_LEN].rstrip(b"\0").decode("utf-8")
@@ -220,10 +222,20 @@ def read_otow(path_or_bytes: str | Path | bytes) -> Otow:
         nbytes = 4 * rows + count if q8 else count * _NP_DTYPE[tdtype].itemsize
         if off + nbytes > len(blob):
             raise OtowError(f"{name}: payload out of bounds")
-        ranges.append((off, off + nbytes))
-        if name in tensors:
+        if name in seen_names:
             raise OtowError(f"duplicate tensor {name}")
+        seen_names.add(name)
+        ranges.append((off, off + nbytes))
+        entries.append((name, shape[:ndim], tdtype, off, count, q8))
+    ranges.sort()
+    for (_, prev_end), (start, _) in zip(ranges, ranges[1:]):
+        if start < prev_end:
+            raise OtowError("overlapping tensor payloads")
+    # Pass 2: decode validated payloads.
+    tensors: dict[str, np.ndarray] = {}
+    for name, dims, tdtype, off, count, q8 in entries:
         if q8:
+            rows = dims[0]
             scales = np.frombuffer(blob, dtype="<f4", count=rows, offset=off)
             q = np.frombuffer(blob, dtype=np.int8, count=count, offset=off + 4 * rows).reshape(rows, -1)
             if not np.isfinite(scales).all() or (scales < 0).any():
@@ -231,17 +243,13 @@ def read_otow(path_or_bytes: str | Path | bytes) -> Otow:
             if (q == -128).any():
                 raise OtowError(f"{name}: q8 code -128")
             with np.errstate(over="ignore"):
-                arr = dequantize_q8(scales, q, shape[:ndim])
+                arr = dequantize_q8(scales, q, dims)
             if not np.isfinite(arr).all():
                 raise OtowError(f"{name}: non-finite weight")
             tensors[name] = arr
             continue
-        arr = np.frombuffer(blob, dtype=_NP_DTYPE[tdtype], count=count, offset=off).reshape(shape[:ndim])
+        arr = np.frombuffer(blob, dtype=_NP_DTYPE[tdtype], count=count, offset=off).reshape(dims)
         tensors[name] = arr.astype(np.float32)
-    ranges.sort()
-    for (_, prev_end), (start, _) in zip(ranges, ranges[1:]):
-        if start < prev_end:
-            raise OtowError("overlapping tensor payloads")
     return Otow(arch_id, dtype, flags, config, tensors, digest)
 
 
