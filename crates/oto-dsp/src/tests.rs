@@ -1136,4 +1136,40 @@ fn fail_closed_broadcast_emits_no_eq_tail_after_reenable_or_inference_error() {
         fail_peak, 0.0,
         "EQ tail leaked during failed frame: peak {fail_peak}"
     );
+
+    // 3. A failed frame later in the same callback must not reset the limiter before the
+    //    preceding healthy segment is limited (output must be invariant to 1024 vs 2×512).
+    let run_with_block = |block_len: usize| -> Vec<f32> {
+        let mut c = Chain::with_denoiser(
+            Model::Oto1Isolate,
+            Box::new(SilentOrFail {
+                fail_left: 0,
+                failed: false,
+            }),
+        );
+        c.set_voice_preset(VoicePreset::Broadcast);
+        let mut prime_buf: Vec<f32> = (0..2048).map(|i| (i as f32 * 0.09).sin() * 0.95).collect();
+        c.process(&mut prime_buf);
+        assert!(c.inject_inference_error(1));
+        let mut probe: Vec<f32> = (0..1024).map(|i| (i as f32 * 0.07).sin() * 0.95).collect();
+        for chunk in probe.chunks_mut(block_len) {
+            c.process(chunk);
+        }
+        probe
+    };
+    let one_1024 = run_with_block(1024);
+    let two_512 = run_with_block(512);
+    let max_diff = one_1024
+        .iter()
+        .zip(&two_512)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff < 1e-6,
+        "failed frame altered preceding segment across block sizes: max_diff={max_diff}"
+    );
+    assert_eq!(
+        one_1024[512..].iter().fold(0.0f32, |m, &x| m.max(x.abs())),
+        0.0
+    );
 }

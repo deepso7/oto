@@ -703,9 +703,9 @@ impl Chain {
                 self.denoise.process_in_place(seg);
                 if failed_silenced {
                     // Fail closed through the enhancer too: clear EQ/compressor state so prior
-                    // audio cannot ring out during a failed inference frame.
+                    // audio cannot ring out during a failed inference frame. Leave the limiter
+                    // alone here (it runs once on `buf` after the loop, and limiting 0.0 is 0.0).
                     self.enhancer.reset();
-                    self.limiter.reset();
                     seg.fill(0.0);
                 } else {
                     self.enhancer.process(seg, presence);

@@ -266,10 +266,12 @@ async function startLive() {
     }
     if (gen !== liveGen) return;
     // Re-sync bypass and preset in case either control changed while resume() was pending.
-    node.port.postMessage({ type: "bypass", value: rateBypass || $("bypass").checked });
+    // Never OR rateBypass into bypass: an unsupported sampleRate is an automatic failure, so
+    // isolating models must stay silenced unless the user explicitly checks Bypass.
+    node.port.postMessage({ type: "bypass", value: $("bypass").checked });
     if (voicePreset() !== preset0) node.port.postMessage({ type: "voicePreset", preset: voicePreset() });
     log(`live: baseLatency ${f(session.ctx.baseLatency * 1000)} ms, outputLatency ${f((session.ctx.outputLatency || 0) * 1000)} ms, state ${session.ctx.state}`);
-    live = { ctx: session.ctx, stream: session.stream, node, rateBypass };
+    live = { ctx: session.ctx, stream: session.stream, node };
     session.stream = null;
     session.ctx = null;
     session.node = null;
@@ -305,7 +307,7 @@ $("bench").onclick = guard(benchWorker);
 $("offline").onclick = guard(benchOffline);
 $("live").onclick = guard(startLive);
 $("stop").onclick = guard(stopLive);
-$("bypass").onchange = (e) => live && live.node.port.postMessage({ type: "bypass", value: live.rateBypass || e.target.checked });
+$("bypass").onchange = (e) => live && live.node.port.postMessage({ type: "bypass", value: e.target.checked });
 $("voice").onchange = () => live && live.node.port.postMessage({ type: "voicePreset", preset: voicePreset() });
 // Picking a file means using it.
 $("weights").onchange = () => {
