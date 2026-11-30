@@ -10,13 +10,15 @@ fails and 2 on a usage or environment error.
 The CI suite needs only Python 3.11+ (stdlib). No network access and no downloaded data.
 
 ```bash
-cargo build --release -p oto-cli                     # or a debug build; OTO_BIN / --oto pick another
-python3 tools/eval/eval.py --suite ci                # rnnoise, dfn3, dpdfnet2 × light/balanced/strong
+cargo build --release -p oto-cli                           # or a debug build; OTO_BIN / --oto pick another
+python3 tools/eval/eval.py --suite ci                      # rnnoise, oto1_clean, dpdfnet2 × light/balanced/strong
 python3 tools/eval/eval.py --suite ci --models fastenhancer --strengths balanced
-python3 tools/eval/eval.py --suite ci --bench        # adds `oto bench --json` (p50/p99/p99.9/RTF/CPU)
-python3 tools/eval/eval.py --bench --live --models dfn3   # real engine (needs the driver)
-python3 -m unittest discover -s tools/eval -v        # the harness's own tests
+python3 tools/eval/eval.py --suite ci --bench              # adds `oto bench --json` (p50/p99/p99.9/RTF/CPU)
+python3 tools/eval/eval.py --bench --live --models oto1_clean  # real engine (needs the driver)
+python3 -m unittest discover -s tools/eval -v              # the harness's own tests
 ```
+
+> **Live tier feature sets:** In default (`oto1`-enabled) builds, `--tier standard` runs **Oto-1 Clean** and `--tier isolate` runs **Oto-1 Isolate**. To run `--bench --live` on legacy models sharing those tiers, build `oto-cli` without `oto1`: `--no-default-features --features dfn3` for DeepFilterNet3 (`standard`), or `--no-default-features --features nearfield` for Nearfield (`isolate`).
 
 With `uv`, `uv run --project tools/eval tools/eval/eval.py …` works the same. Extras:
 `--extra metrics` (numpy, scipy), `--extra perceptual` (PESQ, onnxruntime for DNSMOS),

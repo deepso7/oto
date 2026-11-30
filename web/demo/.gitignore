@@ -1,1 +1,3 @@
 wasm/
+# Optional symlink to crates/oto-dsp/models (see README): the trained weights stay in one place.
+models

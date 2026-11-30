@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use lexopt::prelude::*;
 use oto_engine::offline::{self, ProcessOptions, ProcessReport};
 use oto_engine::{
-    CallbackStats, Engine, EngineOptions, Event, Settings, Stimulus, Strength, Tier, dsp,
+    CallbackStats, Engine, EngineOptions, Event, Settings, Stimulus, Strength, Tier, VoicePreset,
+    dsp,
 };
 
 const USAGE: &str = "\
@@ -18,7 +19,7 @@ oto: noise-cancelling virtual microphone (headless)
 
 USAGE:
     oto run [--device ID] [--strength light|balanced|strong] [--tier TIER]
-            [--no-denoise] [--set-default]
+            [--enhance PRESET] [--no-denoise] [--set-default]
         Run until Ctrl-C, printing events and a level line. Audio only flows while an app
         records from Oto Microphone. --set-default makes Oto Microphone the default input
         until exit.
@@ -26,29 +27,28 @@ USAGE:
         List physical input devices (IDs for --device).
     oto status
         Driver and device status. Exits 1 when the driver is not installed.
-    oto latency [--seconds N] [--device ID] [--strength S] [--tier TIER] [--no-denoise]
-                [--stimulus tone|speech] [--json]
+    oto latency [--seconds N] [--device ID] [--strength S] [--tier TIER] [--enhance PRESET]
+                [--no-denoise] [--stimulus tone|speech] [--json]
         Measure end-to-end latency through the real Oto Microphone path (needs the driver).
         --no-denoise keeps the tier's model and its delay but bypasses its processing, so it
         cannot suppress the test tone. --stimulus speech injects voiced bursts the models
         keep, to measure with denoising on. Exits 1 if fewer than 80% of the bursts arrive.
-    oto bench [--model rnnoise|dfn3|dpdfnet|fastenhancer|nearfield] [--tier TIER] [--seconds N]
-              [--json]
+    oto bench [--model MODEL] [--tier TIER] [--enhance PRESET] [--seconds N] [--json]
         Time the DSP chain on synthetic audio.
-    oto bench --live [--tier TIER] [--seconds N] [--device ID] [--strength S] [--no-denoise]
-                     [--json]
+    oto bench --live [--tier TIER] [--enhance PRESET] [--seconds N] [--device ID] [--strength S]
+                     [--no-denoise] [--json]
         Run the real engine as if an app were recording and report callback timing
         (p50/p99/p99.9/max against the period, deadline misses), xruns, CPU and latency.
-    oto process INPUT.wav OUTPUT.wav [--model M] [--tier TIER] [--strength S] [--no-denoise]
-                [--chunk-size N] [--no-delay-comp] [--json]
+    oto process INPUT.wav OUTPUT.wav [--model MODEL] [--tier TIER] [--strength S]
+                [--enhance PRESET] [--no-denoise] [--chunk-size N] [--no-delay-comp] [--json]
         Run a WAV file (16/24/32-bit PCM or 32-bit float, any rate and channel count) through
         the live chain offline. Writes mono at the input's rate, aligned with the input and of
         the same length unless --no-delay-comp keeps the chain's delay. --chunk-size is the
         block size fed to the chain at 48 kHz (default 480).
     oto fault-check [--json]
-        Inject every Voice Isolation fault (start-up, worker starvation, overflow and flush,
-        inference errors, load failure, mode-switch preload) at every strength and count raw
-        mic samples that leak to the output. Exits 1 on any leak or fallback. --json prints
+        Inject every Voice Isolation fault (start-up, starvation, overflow and flush,
+        inference errors, load failure, mode-switch preload) at every strength into the
+        isolate tier's model and count raw mic samples that leak to the output. Exits 1 on any leak or fallback. --json prints
         the report `tools/eval/eval.py --fault-report` checks.
     oto recover-update
         Finish or undo an app update that was interrupted (e.g. the Mac lost power mid-update),
@@ -56,10 +56,13 @@ USAGE:
         interrupted.
     oto --version | --help
 
---tier takes standard (DeepFilterNet3, the default), light (RNNoise, the app's Low CPU
-mode), max (DPDFNet-2), fast (FastEnhancer-S) or isolate (Nearfield Voice Isolation: also
-removes background voices, and fails closed to silence), limited to the tiers this build has a
-distinct model for.
+--tier takes standard (Oto-1 Clean, the default; DeepFilterNet3 in builds without Oto-1),
+light (RNNoise, the app's Low CPU mode), max (DPDFNet-2), fast (FastEnhancer-S) or isolate
+(Voice Isolation: Oto-1 Isolate, or Nearfield in builds without Oto-1; also removes background
+voices, and fails closed to silence), limited to the tiers this build has a distinct model for.
+--model takes oto1-clean, oto1-isolate, rnnoise, dfn3, dpdfnet, fastenhancer or nearfield.
+--enhance takes off (the default), natural, warm or broadcast: voice shaping (EQ, auto-gain,
+compression) after the denoiser, adding no delay.
 --seconds takes a number above 0, up to 86400.
 
 --json prints one JSON object on stdout instead of text.
@@ -75,6 +78,9 @@ const MAX_SECONDS: f64 = 86_400.0;
 
 /// The largest `--chunk-size` accepted (about 1.4 s at 48 kHz).
 const MAX_CHUNK: usize = 65_536;
+
+/// `--enhance`'s values, in [`VoicePreset::ALL`] order.
+const PRESETS: &str = "off, natural, warm or broadcast";
 
 /// `oto bench` flags that only mean something with `--live`.
 const LIVE_ONLY: [&str; 6] = [
@@ -129,10 +135,11 @@ impl Cmd {
     /// The flags this subcommand reads. Anything else is an error, not silently ignored.
     fn flags(self) -> &'static [&'static str] {
         const ENGINE: [&str; 4] = ["mic-uid", "sink-uid", "force-clients", "input-raw"];
-        const RUN: [&str; 9] = [
+        const RUN: [&str; 10] = [
             "device",
             "strength",
             "tier",
+            "enhance",
             "no-denoise",
             "set-default",
             ENGINE[0],
@@ -140,11 +147,12 @@ impl Cmd {
             ENGINE[2],
             ENGINE[3],
         ];
-        const LATENCY: [&str; 11] = [
+        const LATENCY: [&str; 12] = [
             "seconds",
             "device",
             "strength",
             "tier",
+            "enhance",
             "no-denoise",
             "stimulus",
             "json",
@@ -153,9 +161,10 @@ impl Cmd {
             ENGINE[2],
             ENGINE[3],
         ];
-        const BENCH: [&str; 11] = [
+        const BENCH: [&str; 12] = [
             "model",
             "tier",
+            "enhance",
             "seconds",
             "json",
             "live",
@@ -166,10 +175,11 @@ impl Cmd {
             LIVE_ONLY[4],
             LIVE_ONLY[5],
         ];
-        const PROCESS: [&str; 7] = [
+        const PROCESS: [&str; 8] = [
             "model",
             "tier",
             "strength",
+            "enhance",
             "no-denoise",
             "chunk-size",
             "no-delay-comp",
@@ -191,6 +201,8 @@ struct Args {
     device: Option<String>,
     strength: Strength,
     tier: Tier,
+    /// `--enhance`.
+    enhance: VoicePreset,
     no_denoise: bool,
     set_default: bool,
     seconds: Option<f64>,
@@ -222,6 +234,33 @@ fn tier_name(t: Tier) -> &'static str {
         Tier::Fast => "fast",
         Tier::Isolate => "isolate",
     }
+}
+
+/// Parses `--model`: the `cli_model` names in MODELS.toml.
+fn parse_model(s: &str) -> Result<dsp::Model, String> {
+    Ok(match s {
+        "oto1-clean" => dsp::Model::Oto1Clean,
+        "oto1-isolate" => dsp::Model::Oto1Isolate,
+        "rnnoise" => dsp::Model::RNNoise,
+        "dfn3" => dsp::Model::DeepFilterNet3,
+        "dpdfnet" => dsp::Model::DpdfNet,
+        "fastenhancer" => dsp::Model::FastEnhancer,
+        "nearfield" => dsp::Model::Nearfield,
+        _ => {
+            return Err(format!(
+                "unknown model {s:?} (oto1-clean, oto1-isolate, rnnoise, dfn3, dpdfnet, \
+                 fastenhancer or nearfield)"
+            ));
+        }
+    })
+}
+
+/// Parses `--enhance`: exactly the lower-case names, like the other flags.
+fn parse_enhance(s: &str) -> Result<VoicePreset, String> {
+    VoicePreset::ALL
+        .into_iter()
+        .find(|p| p.as_str() == s)
+        .ok_or_else(|| format!("unknown --enhance preset {s:?} ({PRESETS})"))
 }
 
 /// Parses `--tier`, refusing tiers this build has no distinct model for: accepting them would
@@ -314,15 +353,12 @@ where
                 "tier"
             }
             Long("model") => {
-                a.model = Some(match text(&mut p)?.as_str() {
-                    "rnnoise" => dsp::Model::RNNoise,
-                    "dfn3" => dsp::Model::DeepFilterNet3,
-                    "dpdfnet" => dsp::Model::DpdfNet,
-                    "fastenhancer" => dsp::Model::FastEnhancer,
-                    "nearfield" => dsp::Model::Nearfield,
-                    s => return Err(format!("unknown model {s:?}")),
-                });
+                a.model = Some(parse_model(&text(&mut p)?)?);
                 "model"
+            }
+            Long("enhance") => {
+                a.enhance = parse_enhance(&text(&mut p)?)?;
+                "enhance"
             }
             Long("no-denoise") => {
                 a.no_denoise = true;
@@ -529,6 +565,7 @@ fn settings(a: &Args) -> Settings {
         input_device: a.device.clone(),
         strength: a.strength,
         tier: a.tier,
+        voice_preset: a.enhance,
     }
 }
 
@@ -541,10 +578,11 @@ fn run(a: Args) -> Result<(), String> {
         println!("Oto Microphone is the default input until exit");
     }
     println!(
-        "oto running (denoise {}, strength {:?}, tier {:?}); Ctrl-C to stop",
+        "oto running (denoise {}, strength {:?}, tier {:?}, enhance {}); Ctrl-C to stop",
         if a.no_denoise { "off" } else { "on" },
         a.strength,
-        a.tier
+        a.tier,
+        a.enhance.as_str()
     );
     let levels = engine.levels();
     let mut last_line = Instant::now();
@@ -916,7 +954,7 @@ impl Incidents {
 /// The tier and what it runs, for progress lines.
 fn describe_run(a: &Args) -> String {
     format!(
-        "tier {}, {} {}",
+        "tier {}, {} {}, enhance {}",
         tier_name(a.tier),
         oto_engine::model_for(a.tier).name(),
         if a.no_denoise {
@@ -924,6 +962,7 @@ fn describe_run(a: &Args) -> String {
         } else {
             "denoising"
         },
+        a.enhance.as_str(),
     )
 }
 
@@ -952,6 +991,7 @@ fn latency(a: Args) -> Result<(), String> {
             .str("stimulus", r.stimulus.name())
             .str("tier", tier_name(a.tier))
             .str("strength", strength_name(a.strength))
+            .str("enhance", a.enhance.as_str())
             .bool("denoise", !a.no_denoise)
             .num("seconds", seconds)
             .int("injections", r.injections)
@@ -1017,10 +1057,11 @@ fn latency(a: Args) -> Result<(), String> {
 fn bench(a: Args) -> Result<(), String> {
     let seconds = a.seconds.unwrap_or(10.0);
     let model = a.model.unwrap_or_else(|| oto_engine::model_for(a.tier));
-    let r = dsp::try_bench(model, seconds as f32)?;
+    let r = offline::bench(model, seconds as f32, a.enhance)?;
     if a.json {
         let json = Json::default()
             .str("model", r.model.name())
+            .str("enhance", a.enhance.as_str())
             .int("frames", r.frames as u64)
             .int("block", r.block as u64)
             .num("p50_us", r.p50_us)
@@ -1033,8 +1074,10 @@ fn bench(a: Args) -> Result<(), String> {
             .num("latency_ms", r.latency_ms)
             .int("latency_samples", r.latency_samples as u64);
         println!("{}", json.finish());
-    } else {
+    } else if a.enhance == VoicePreset::Off {
         println!("{r}");
+    } else {
+        println!("{r}, enhance {}", a.enhance.as_str());
     }
     Ok(())
 }
@@ -1073,6 +1116,7 @@ fn bench_live(a: Args) -> Result<(), String> {
             .str("platform", std::env::consts::OS)
             .str("tier", tier_name(a.tier))
             .str("strength", strength_name(a.strength))
+            .str("enhance", a.enhance.as_str())
             .bool("denoise", !a.no_denoise)
             .num("seconds", seconds)
             .opt("cpu_percent", cpu)
@@ -1127,6 +1171,7 @@ fn process_options(a: &Args) -> ProcessOptions {
         model: a.model.unwrap_or_else(|| oto_engine::model_for(a.tier)),
         enabled: !a.no_denoise,
         max_attenuation_db: a.strength.max_attenuation_db(),
+        voice_preset: a.enhance,
         chunk_size: a.chunk_size.unwrap_or(offline::DEFAULT_CHUNK),
         delay_compensate: !a.no_delay_comp,
     }
@@ -1139,14 +1184,15 @@ fn process(a: Args) -> Result<(), String> {
         println!("{}", process_json(&r, &a.paths[0], &a.paths[1]).finish());
     } else {
         println!(
-            "{} -> {}: {} ({}, max attenuation {} dB), {} Hz, {} samples, chain latency {} \
-             samples at 48 kHz ({}), {:.0} ms ({:.1}x realtime), rms {:.1} -> {:.1} dBFS, \
-             peak {:.1} dBFS",
+            "{} -> {}: {} ({}, max attenuation {} dB, enhance {}), {} Hz, {} samples, chain \
+             latency {} samples at 48 kHz ({}), {:.0} ms ({:.1}x realtime), rms {:.1} -> {:.1} \
+             dBFS, peak {:.1} dBFS",
             a.paths[0],
             a.paths[1],
             r.model.name(),
             if r.enabled { "denoising" } else { "bypassed" },
             r.max_attenuation_db,
+            r.voice_preset.as_str(),
             r.sample_rate,
             r.output_samples,
             r.chain_latency_samples,
@@ -1175,9 +1221,11 @@ fn process(a: Args) -> Result<(), String> {
 fn fault_check(a: Args) -> Result<(), String> {
     if !a.json {
         println!(
-            "injecting {} Voice Isolation faults × {} strengths with −12 dBFS background speech",
+            "injecting {} Voice Isolation faults × {} strengths into {} with −12 dBFS \
+             background speech",
             oto_engine::fault_check::CASES.len(),
-            oto_engine::fault_check::STRENGTHS.len()
+            oto_engine::fault_check::STRENGTHS.len(),
+            oto_engine::fault_check::isolating_model().name()
         );
     }
     let report = oto_engine::fault_check::run_all()?;
@@ -1212,6 +1260,7 @@ fn process_json(r: &ProcessReport, input: &str, output: &str) -> Json {
         .str("model", r.model.name())
         .bool("denoise", r.enabled)
         .num32("max_attenuation_db", r.max_attenuation_db)
+        .str("enhance", r.voice_preset.as_str())
         .int("chunk_size", r.chunk_size as u64)
         .int("sample_rate", r.sample_rate as u64)
         .int("input_samples", r.input_samples as u64)
@@ -1358,7 +1407,13 @@ mod tests {
         assert_eq!(a.model, Some(dsp::Model::Nearfield));
         if oto_engine::available_tiers().contains(&Tier::Isolate) {
             assert_eq!(args("run --tier isolate").unwrap().1.tier, Tier::Isolate);
-            assert_eq!(oto_engine::model_for(Tier::Isolate), dsp::Model::Nearfield);
+            let want = if cfg!(feature = "oto1") {
+                dsp::Model::Oto1Isolate
+            } else {
+                dsp::Model::Nearfield
+            };
+            assert_eq!(oto_engine::model_for(Tier::Isolate), want);
+            assert_eq!(oto_engine::fault_check::isolating_model(), want);
         } else {
             assert!(error("run --tier isolate").contains("not available"));
         }
@@ -1370,6 +1425,68 @@ mod tests {
             "--no-denoise does not apply to `oto fault-check`"
         );
         assert_eq!(tier_name(Tier::Isolate), "isolate");
+    }
+
+    #[test]
+    fn oto1_models_parse_for_bench_and_process() {
+        let (_, a) = args("bench --model oto1-clean --seconds 1").unwrap();
+        assert_eq!(a.model, Some(dsp::Model::Oto1Clean));
+        let (_, a) = args("process in.wav out.wav --model oto1-isolate").unwrap();
+        assert_eq!(process_options(&a).model, dsp::Model::Oto1Isolate);
+        assert!(error("run --model oto1-clean").contains("does not apply"));
+        let e = error("bench --model oto1");
+        assert!(
+            e.contains("unknown model") && e.contains("oto1-clean"),
+            "{e}"
+        );
+        // The default tier runs Oto-1 Clean when it is in the build.
+        if cfg!(feature = "oto1") {
+            assert_eq!(
+                oto_engine::model_for(args("bench").unwrap().1.tier),
+                dsp::Model::Oto1Clean
+            );
+        }
+    }
+
+    #[test]
+    fn enhance_applies_to_run_process_bench_and_latency() {
+        for cmd in [
+            "run",
+            "process a.wav b.wav",
+            "bench",
+            "bench --live",
+            "latency",
+        ] {
+            assert_eq!(args(cmd).unwrap().1.enhance, VoicePreset::Off, "{cmd}");
+            for p in VoicePreset::ALL {
+                let line = format!("{cmd} --enhance {}", p.as_str());
+                assert_eq!(args(&line).unwrap().1.enhance, p, "{line}");
+            }
+        }
+        let (_, a) = args("run --enhance warm").unwrap();
+        assert_eq!(settings(&a).voice_preset, VoicePreset::Warm);
+        let (_, a) = args("process a.wav b.wav --enhance broadcast").unwrap();
+        assert_eq!(process_options(&a).voice_preset, VoicePreset::Broadcast);
+        let (_, a) = args("bench --live --enhance natural").unwrap();
+        assert_eq!(settings(&a).voice_preset, VoicePreset::Natural);
+        assert_eq!(
+            settings(&args("latency").unwrap().1).voice_preset,
+            VoicePreset::Off
+        );
+        let e = error("run --enhance loud");
+        assert!(
+            e.contains("unknown --enhance preset") && e.contains("broadcast"),
+            "{e}"
+        );
+        assert!(error("run --enhance Warm").contains("unknown --enhance preset"));
+        assert_eq!(
+            error("fault-check --enhance warm"),
+            "--enhance does not apply to `oto fault-check`"
+        );
+        assert_eq!(
+            error("devices --enhance warm"),
+            "--enhance does not apply to `oto devices`"
+        );
     }
 
     #[test]
@@ -1478,7 +1595,7 @@ mod tests {
             .write(&inp)
             .unwrap();
         let line = format!(
-            "process {} {} --model rnnoise --chunk-size 256 --json",
+            "process {} {} --model rnnoise --chunk-size 256 --enhance natural --json",
             inp.display(),
             outp.display()
         );
@@ -1539,17 +1656,20 @@ mod tests {
                 .contains("unknown tier")
         );
 
-        // With DeepFilterNet3 in the build, light is RNNoise and standard is DeepFilterNet3.
+        // With Oto-1 or DeepFilterNet3 in the build, light is RNNoise and standard is Oto-1
+        // Clean (else DeepFilterNet3).
         if oto_engine::available_tiers().len() > 1 {
             let tier = |line: &str| args(line).unwrap().1.tier;
             assert_eq!(
                 oto_engine::model_for(tier("run --tier light")),
                 dsp::Model::RNNoise
             );
-            assert_eq!(
-                oto_engine::model_for(tier("run --tier standard")),
+            let standard = if cfg!(feature = "oto1") {
+                dsp::Model::Oto1Clean
+            } else {
                 dsp::Model::DeepFilterNet3
-            );
+            };
+            assert_eq!(oto_engine::model_for(tier("run --tier standard")), standard);
             assert_eq!(
                 oto_engine::model_for(tier("latency --tier light --no-denoise")),
                 dsp::Model::RNNoise

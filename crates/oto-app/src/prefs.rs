@@ -3,8 +3,8 @@
 
 use std::path::PathBuf;
 
-use oto_engine::{Settings, Strength, Tier};
-use serde::Serialize;
+use oto_engine::{Settings, Strength, Tier, VoicePreset};
+use serde::{Serialize, Serializer};
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Prefs {
@@ -23,6 +23,10 @@ pub struct Prefs {
     /// [`Tier::Isolate`]. Files from before it existed take it from `tier`.
     #[serde(with = "TierDef")]
     pub nc_tier: Tier,
+    /// The Voice Enhancer's preset, applied after the model. Saved as "off", "natural", "warm"
+    /// or "broadcast".
+    #[serde(serialize_with = "voice_preset")]
+    pub voice_preset: VoicePreset,
     pub start_at_login: bool,
     /// "Use Oto as the system microphone": Oto Microphone is the default input while Oto runs.
     pub system_microphone: bool,
@@ -46,6 +50,7 @@ impl Default for Prefs {
             strength: Strength::default(),
             tier: Tier::default(),
             nc_tier: Tier::default(),
+            voice_preset: VoicePreset::Off,
             start_at_login: false,
             system_microphone: false,
             onboarded: false,
@@ -64,6 +69,7 @@ impl Prefs {
             input_device: self.input_device.clone(),
             strength: self.strength,
             tier: self.tier,
+            voice_preset: self.voice_preset,
         }
     }
 
@@ -107,6 +113,12 @@ impl Prefs {
                 Some("balanced") => p.strength = Strength::Balanced,
                 Some("strong") => p.strength = Strength::Strong,
                 _ => bad("strength", v),
+            }
+        }
+        if let Some(v) = table.get("voice_preset") {
+            match v.as_str().and_then(VoicePreset::parse) {
+                Some(vp) => p.voice_preset = vp,
+                None => bad("voice_preset", v),
             }
         }
         // A tier this build doesn't offer falls back in `State::new`.
@@ -166,6 +178,10 @@ enum TierDef {
     Isolate,
 }
 
+fn voice_preset<S: Serializer>(v: &VoicePreset, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(v.as_str())
+}
+
 pub fn path() -> Option<PathBuf> {
     let folder = if cfg!(target_os = "macos") {
         "Oto"
@@ -214,6 +230,7 @@ mod tests {
             strength: Strength::Strong,
             tier: Tier::Light,
             nc_tier: Tier::Light,
+            voice_preset: VoicePreset::Warm,
             start_at_login: true,
             system_microphone: true,
             onboarded: true,
@@ -223,6 +240,7 @@ mod tests {
         };
         let src = p.to_toml();
         assert!(src.contains("strength = \"strong\""), "{src}");
+        assert!(src.contains("voice_preset = \"warm\""), "{src}");
         assert_eq!(Prefs::parse(&src), (p, Vec::new()));
         let d = Prefs::default();
         assert_eq!(Prefs::parse(&d.to_toml()), (d, Vec::new()));
@@ -253,6 +271,58 @@ mod tests {
         assert!(!Prefs::parse("tier = \"huge\"\n").1.is_empty());
         assert_eq!(Prefs::default().tier, Tier::Standard);
         assert!(Prefs::default().to_toml().contains("tier = \"standard\""));
+    }
+
+    #[test]
+    fn voice_presets_round_trip() {
+        for vp in VoicePreset::ALL {
+            let p = Prefs {
+                voice_preset: vp,
+                ..Prefs::default()
+            };
+            let src = p.to_toml();
+            assert!(
+                src.contains(&format!("voice_preset = \"{}\"", vp.as_str())),
+                "{src}"
+            );
+            assert_eq!(Prefs::parse(&src), (p.clone(), Vec::new()));
+            assert_eq!(p.engine_settings().voice_preset, vp);
+        }
+        let parsed = |v: &str| Prefs::parse(&format!("voice_preset = \"{v}\"\n")).0;
+        assert_eq!(parsed("off").voice_preset, VoicePreset::Off);
+        assert_eq!(parsed("natural").voice_preset, VoicePreset::Natural);
+        assert_eq!(parsed("warm").voice_preset, VoicePreset::Warm);
+        assert_eq!(parsed("broadcast").voice_preset, VoicePreset::Broadcast);
+        assert_eq!(Prefs::default().voice_preset, VoicePreset::Off);
+        assert!(
+            Prefs::default()
+                .to_toml()
+                .contains("voice_preset = \"off\"")
+        );
+    }
+
+    #[test]
+    fn a_bad_or_missing_voice_preset_is_off() {
+        // Files from before the Voice Enhancer existed.
+        let (p, w) = Prefs::parse("strength = \"strong\"\n");
+        assert_eq!((p.voice_preset, w.len()), (VoicePreset::Off, 0));
+        for src in [
+            "voice_preset = \"podcast\"\nstrength = \"strong\"\n",
+            "voice_preset = 2\nstrength = \"strong\"\n",
+            "voice_preset = true\nstrength = \"strong\"\n",
+        ] {
+            let (p, w) = Prefs::parse(src);
+            assert_eq!(
+                p,
+                Prefs {
+                    strength: Strength::Strong,
+                    ..Prefs::default()
+                },
+                "{src}"
+            );
+            assert_eq!(w.len(), 1, "{src}");
+            assert!(w[0].starts_with("voice_preset = "), "{w:?}");
+        }
     }
 
     #[test]

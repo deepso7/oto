@@ -9,6 +9,7 @@ passthrough/oracle processors or a fake `oto` script.
 
 from __future__ import annotations
 
+import copy
 import io
 import json
 import math
@@ -313,13 +314,23 @@ class GateTests(unittest.TestCase):
         self.assertEqual(harness.ci_gates(self.gates, "dfn3", "strong")["min_noise_only_attenuation_db"], 40.0)
         self.assertEqual(harness.ci_gates(self.gates, "dfn3", "light")["max_noise_only_model_attenuation_db"], 12.5)
         self.assertNotIn("max_noise_only_model_attenuation_db", harness.ci_gates(self.gates, "dfn3", "strong"))
+        # Fail-closed Voice Isolation models omit the dry-mix strength floor, so shared upper caps are skipped.
+        self.assertNotIn("max_noise_only_model_attenuation_db", harness.ci_gates(self.gates, "oto1_isolate", "light", fail_closed=True))
+        self.assertNotIn("max_noise_only_model_attenuation_db", harness.ci_gates(self.gates, "oto1_isolate", "balanced", fail_closed=True))
+        self.assertEqual(harness.ci_gates(self.gates, "oto1_clean", "balanced", fail_closed=False)["max_noise_only_model_attenuation_db"], 24.5)
+        models = harness.load_models(REPO / "MODELS.toml")
+        self.assertTrue(models["oto1_isolate"].fail_closed)
+        self.assertTrue(models["nearfield_v2_3_fast"].fail_closed)
+        self.assertFalse(models["oto1_clean"].fail_closed)
+        self.assertIn("oto1_clean", harness.DEFAULT_MODELS)
+        self.assertNotIn("dfn3", harness.DEFAULT_MODELS)
 
     def test_gates_file_shape(self):
         g = self.gates
         self.assertTrue(g["meta"]["provisional_latency"])
         self.assertIn("before freezing", g["meta"]["note"])
         models = harness.load_toml(REPO / "MODELS.toml")["models"]
-        for key in ("rnnoise", "dfn3", "dpdfnet2_48khz_hr", "fastenhancer_s_48khz", "nearfield_v2_3_fast"):
+        for key in ("oto1_clean", "oto1_isolate", "rnnoise", "dfn3", "dpdfnet2_48khz_hr", "fastenhancer_s_48khz", "nearfield_v2_3_fast"):
             self.assertIn(key, models)
             m = g["models"][key]
             for k in ("chain_latency_ms", "max_macos_e2e_latency_ms", "max_linux_e2e_latency_ms", "max_bench_cpu_percent"):
@@ -327,6 +338,15 @@ class GateTests(unittest.TestCase):
             self.assertLessEqual(m["chain_latency_ms"], m["max_macos_e2e_latency_ms"])
         self.assertEqual(g["models"]["dfn3"]["max_macos_e2e_latency_ms"], 65.0)
         self.assertEqual(g["models"]["dpdfnet2_48khz_hr"]["max_macos_e2e_latency_ms"], 85.0)
+        # Every model in MODELS.toml has per-model gates, and Oto-1's match its [oto1.*] bars.
+        self.assertEqual(set(models), set(g["models"]))
+        for key, profile in (("oto1_clean", "clean"), ("oto1_isolate", "isolate")):
+            m, bars = g["models"][key], g["oto1"][profile]
+            self.assertEqual(m["chain_latency_ms"], bars["max_chain_latency_ms"], key)
+            self.assertEqual(m["max_macos_e2e_latency_ms"], bars["max_macos_e2e_latency_ms"], key)
+            self.assertEqual(m["max_bench_cpu_percent"], bars["max_bench_cpu_percent"], key)
+            self.assertEqual((m["max_linux_e2e_latency_ms"], m["min_bench_realtime_factor"], m["max_bench_p999_us"]), (35.0, 20.0, 2000.0), key)
+            self.assertEqual((m["max_live_deadline_misses"], m["max_live_starvations"]), (0, 0), key)
 
     def test_voice_isolation_gates(self):
         vi = self.gates["voice_isolation"]
@@ -345,7 +365,7 @@ class GateTests(unittest.TestCase):
         cases = [{"case": c, "strength": s, "leaked_samples": 0, "leaked_frames": 0, "fallback_to_other_model": 0, "checked_samples": 4800, "isolator": "nearfield" if c == "inference_error" else "silencer"} for c in fi["cases"] for s in fi["strengths"]]
         ok = harness.evaluate_fault_report({"cases": cases}, self.gates)
         self.assertTrue(all(c["status"] == "pass" for c in ok["checks"]), ok["checks"])
-        # inference_error must run the real "nearfield" model (rejecting silencer, mock, empty, bool) and check >0 samples.
+        # inference_error must run a real isolating model (rejecting silencer, mock, empty, bool) and check >0 samples.
         for bad_iso in ("silencer", "mock", "", False, None):
             mock = [dict(c, isolator=bad_iso) if c["case"] == "inference_error" else c for c in cases]
             failed = {c["gate"] for c in harness.evaluate_fault_report({"cases": mock}, self.gates)["checks"] if c["status"] == "fail"}
@@ -361,6 +381,34 @@ class GateTests(unittest.TestCase):
         self.assertIn(f"{cases[-1]['case']}/{cases[-1]['strength']}", failed)  # missing case fails
 
 
+    def test_fault_report_accepts_either_real_isolator(self):
+        fi = self.gates["voice_isolation"]["fault_injection"]
+        self.assertEqual(fi["real_model_isolator"], ["oto1_isolate", "nearfield"])
+
+        def report(real, model):
+            return {"model": model, "cases": [{"case": c, "strength": s, "leaked_samples": 0, "leaked_frames": 0, "fallback_to_other_model": 0, "checked_samples": 4800, "isolator": real if c == "inference_error" else "silencer"} for c in fi["cases"] for s in fi["strengths"]]}
+
+        def failed(rep, gates):
+            return {c["gate"] for c in harness.evaluate_fault_report(rep, gates)["checks"] if c["status"] == "fail"}
+
+        real_gates = {f"inference_error/{s}/real_model" for s in fi["strengths"]}
+        # `oto fault-check --json` out of the box: Oto-1 Isolate (oto1) and Nearfield builds.
+        for real, model in (("oto1_isolate", "oto1_isolate"), ("nearfield", "nearfield_v2_3_fast")):
+            self.assertEqual(failed(report(real, model), self.gates), set(), real)
+        # Without the gate set, the default accepts both too.
+        bare = copy.deepcopy(self.gates)
+        del bare["voice_isolation"]["fault_injection"]["real_model_isolator"]
+        for real in ("oto1_isolate", "nearfield"):
+            self.assertEqual(failed(report(real, real), bare), set(), real)
+        for bad in ("silencer", "oto1_clean", "mock", "", None, False, ["nearfield"]):
+            self.assertEqual(failed(report(bad, "x"), bare), real_gates, bad)
+        # A single name still works and pins that model.
+        pinned = copy.deepcopy(self.gates)
+        pinned["voice_isolation"]["fault_injection"]["real_model_isolator"] = "oto1_isolate"
+        self.assertEqual(failed(report("oto1_isolate", "oto1_isolate"), pinned), set())
+        self.assertEqual(failed(report("nearfield", "nearfield_v2_3_fast"), pinned), real_gates)
+
+
 class ModelsManifestTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -369,15 +417,18 @@ class ModelsManifestTests(unittest.TestCase):
         cls.models = harness.load_models(REPO / "MODELS.toml")
 
     def test_sha256_matches_vendored_models(self):
-        onnx = sorted((REPO / "crates/oto-dsp/models").glob("*.onnx"))
-        self.assertTrue(onnx, "no ONNX models in crates/oto-dsp/models")
+        vendored = sorted((REPO / "crates/oto-dsp/models").glob("*.onnx")) + sorted((REPO / "crates/oto-dsp/models").glob("*.otow"))
+        self.assertTrue(vendored, "no model files in crates/oto-dsp/models")
         listed = {m.path for m in self.models.values() if m.path}
-        for p in onnx:
+        for p in vendored:
             self.assertIn(str(p.relative_to(REPO)), listed, f"{p.name} is not in MODELS.toml")
         rows = harness.verify_hashes(self.models, REPO)
         for r in rows:
             self.assertTrue(r["ok"], r)
-        self.assertEqual({r["model"] for r in rows if r["status"] == "ok"}, {"dpdfnet2_48khz_hr", "fastenhancer_s_48khz", "nearfield_v2_3_fast"})
+        # Every model with a vendored file is hashed: the ONNX models and Oto-1's .otow weights.
+        expected = {k for k, m in self.models.items() if m.path}
+        self.assertEqual({r["model"] for r in rows if r["status"] == "ok"}, expected)
+        self.assertLessEqual({"oto1_clean", "oto1_isolate", "dpdfnet2_48khz_hr", "fastenhancer_s_48khz", "nearfield_v2_3_fast"}, expected)
 
     def test_hash_mismatch_and_missing_file_fail(self):
         with tempfile.TemporaryDirectory() as d:

@@ -15,14 +15,28 @@
 <body>
 <h1>Oto-1 in an AudioWorklet</h1>
 <p>Pure-Rust Oto-1 kernel compiled to <code>wasm32-unknown-unknown</code> (no wasm-bindgen, zero imports), run one
-512-sample hop per four 128-sample render quanta inside the worklet. Random weights unless you pick a
-<code>.otow</code> file. Chain delay 1024 samples (21.33 ms) plus the browser's own context and device latency.</p>
+512-sample hop per four 128-sample render quanta inside the worklet. Pick random benchmark weights, the trained
+Oto-1 Clean / Isolate models (fetched from <code>crates/oto-dsp/models/</code>, so serve the repo root), or any
+<code>.otow</code> file. The Voice Enhancer (presence-gated EQ, auto-gain and compression, then a −1 dBFS limiter)
+switches live and adds no delay. Chain delay 1024 samples (21.33 ms) plus the browser's own context and device latency.</p>
 
 <fieldset>
-  <label>Model <select id="arch"><option value="1">Candidate A (DFN-style)</option><option value="2">Candidate B (FastEnhancer-style)</option></select></label>
+  <label>Model <select id="model">
+    <option value="random-1">Random weights: Candidate A (DFN-style)</option>
+    <option value="random-2">Random weights: Candidate B (FastEnhancer-style)</option>
+    <option value="oto1_clean">Oto-1 Clean (trained)</option>
+    <option value="oto1_isolate">Oto-1 Isolate (trained)</option>
+    <option value="file">.otow file (pick below)</option>
+  </select></label>
   <label>Build <select id="build"><option value="auto">auto (SIMD probe)</option><option value="simd">simd128</option><option value="scalar">scalar</option></select></label>
   <label>Wasm into worklet as <select id="transfer"><option value="module">Module (bytes fallback)</option><option value="bytes">bytes</option></select></label>
   <label>Weights <input type="file" id="weights" accept=".otow"></label>
+  <label>Voice Enhancer <select id="voice">
+    <option value="0">Off (raw model output)</option>
+    <option value="1">Natural</option>
+    <option value="2">Warm</option>
+    <option value="3">Broadcast</option>
+  </select></label>
   <label>Paced seconds <input type="number" id="paced" value="10" min="1" max="120" style="width:4rem"></label>
 </fieldset>
 <p>

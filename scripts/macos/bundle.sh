@@ -73,7 +73,7 @@ HELPER="$ROOT/driver/macos/build/oto-hal-helper"
 [ -x "$HELPER" ] || die "the driver build did not produce $HELPER."
 
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-12.0}"
-# OTO_FEATURES replaces the app's default cargo features, e.g. "dfn3,onnx" for a release.
+# OTO_FEATURES replaces the app's default cargo features, e.g. "oto1,dfn3,onnx" for a release.
 FEATURE_ARGS=()
 if [ -n "${OTO_FEATURES:-}" ]; then
     FEATURE_ARGS=(--no-default-features --features "$OTO_FEATURES")
@@ -91,8 +91,9 @@ if [ "$UNIVERSAL" = 1 ]; then
         echo "==> oto-app $VERSION (release, $t)"
         if [ "$t" = x86_64-apple-darwin ]; then
             # ONNX Runtime (`ort`) has no prebuilt x86_64 macOS library, so Intel Macs get
-            # DeepFilterNet3 and RNNoise only; the app offers just the models in its slice.
-            (FEATURE_ARGS=(--no-default-features --features "${OTO_FEATURES_X86_64:-dfn3}")
+            # Oto-1 Clean and Isolate (pure Rust), DeepFilterNet3 and RNNoise; the app offers
+            # just the models in its slice.
+            (FEATURE_ARGS=(--no-default-features --features "${OTO_FEATURES_X86_64:-oto1,dfn3}")
                 build_app --target "$t")
         else
             build_app --target "$t"
@@ -106,7 +107,7 @@ else
     echo "==> oto-app $VERSION (release)"
     if [ "$(uname -m)" = x86_64 ] && [ -z "${OTO_FEATURES:-}" ]; then
         # No prebuilt ONNX Runtime for Intel Macs (see the universal build above).
-        FEATURE_ARGS=(--no-default-features --features "${OTO_FEATURES_X86_64:-dfn3}")
+        FEATURE_ARGS=(--no-default-features --features "${OTO_FEATURES_X86_64:-oto1,dfn3}")
     fi
     build_app
     APP_BIN="$TARGET_DIR/release/oto-app"

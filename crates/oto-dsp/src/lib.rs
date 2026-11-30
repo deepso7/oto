@@ -6,6 +6,7 @@
 mod bench;
 #[cfg(feature = "dfn3")]
 mod dfn3;
+pub mod enhance;
 pub mod filters;
 #[cfg(feature = "nearfield")]
 mod nearfield;
@@ -19,6 +20,7 @@ pub mod signal;
 pub use bench::{BENCH_BLOCK, BenchReport, bench, try_bench};
 #[cfg(feature = "dfn3")]
 pub use dfn3::DeepFilterNet3;
+pub use enhance::{VoiceEnhancer, VoicePreset};
 #[cfg(feature = "nearfield")]
 pub use nearfield::Nearfield;
 #[cfg(feature = "onnx")]
@@ -84,6 +86,11 @@ pub trait Denoiser: Send {
     fn last_frame_failed(&self) -> bool {
         false
     }
+    /// The model's probability (0..1) that the target voice is present in the most recent
+    /// frame, if it estimates one (Oto-1 does). Gates the [`VoiceEnhancer`]'s auto-gain.
+    fn target_presence(&self) -> Option<f32> {
+        None
+    }
 }
 
 impl<D: Denoiser + ?Sized> Denoiser for Box<D> {
@@ -107,6 +114,9 @@ impl<D: Denoiser + ?Sized> Denoiser for Box<D> {
     }
     fn last_frame_failed(&self) -> bool {
         (**self).last_frame_failed()
+    }
+    fn target_presence(&self) -> Option<f32> {
+        (**self).target_presence()
     }
 }
 
@@ -212,7 +222,9 @@ impl<D: Denoiser> FrameAdapter<D> {
 
 /// Which denoising model a [`Chain`] runs.
 ///
-/// The default is DeepFilterNet3 with the `dfn3` feature (on by default) and RNNoise without. Measured with [`bench`] on an M2 Pro (release, 20 s): RNNoise
+/// The default is Oto-1 Clean wherever its weights are compiled in (the `oto1` feature, on by
+/// default, on any non-wasm32 target), else DeepFilterNet3 with the `dfn3` feature, else
+/// RNNoise. Measured with [`bench`] on an M2 Pro (release, 20 s): RNNoise
 /// p50 43 µs / p99 50 µs per 10 ms block, 0.44% of a core, 20 ms chain latency; DeepFilterNet3
 /// p50 730 µs / p99 810–900 µs, 6.5% of a core, 40 ms chain latency, and it allocates per
 /// frame. With ~11 ms of macOS loopback plus device buffers on top, only RNNoise fits the
@@ -221,10 +233,10 @@ impl<D: Denoiser> FrameAdapter<D> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Model {
     /// RNNoise via `nnnoiseless` (BSD-3-Clause). Always available.
-    #[cfg_attr(not(feature = "dfn3"), default)]
+    #[cfg_attr(all(not(oto1_embedded), not(feature = "dfn3")), default)]
     RNNoise,
     /// DeepFilterNet3 via `libDF` + `tract`. Needs the `dfn3` cargo feature.
-    #[cfg_attr(feature = "dfn3", default)]
+    #[cfg_attr(all(not(oto1_embedded), feature = "dfn3"), default)]
     DeepFilterNet3,
     /// DPDFNet-2 (48 kHz) via ONNX Runtime. Needs the `onnx` cargo feature.
     DpdfNet,
@@ -235,15 +247,24 @@ pub enum Model {
     /// removes background voices. Needs the `nearfield` cargo feature (not in releases until
     /// its Phase 2 gates and provenance clear). Fails closed (see [`Model::is_isolating`]).
     Nearfield,
+    /// Oto-1 Clean: our own 48 kHz model on the pure-Rust kernel (`oto1`), weights compiled in.
+    /// Removes noise, keeps every voice. Needs the `oto1` feature on a non-wasm32 target.
+    #[cfg_attr(oto1_embedded, default)]
+    Oto1Clean,
+    /// Oto-1 Isolate: the same network trained to also remove background voices. Fails closed
+    /// (see [`Model::is_isolating`]). Needs the `oto1` feature on a non-wasm32 target.
+    Oto1Isolate,
 }
 
 impl Model {
-    pub const ALL: [Model; 5] = [
+    pub const ALL: [Model; 7] = [
         Model::RNNoise,
         Model::DeepFilterNet3,
         Model::DpdfNet,
         Model::FastEnhancer,
         Model::Nearfield,
+        Model::Oto1Clean,
+        Model::Oto1Isolate,
     ];
 
     /// Whether the model removes background *voices* (Voice Isolation), not just noise.
@@ -252,7 +273,7 @@ impl Model {
     /// not as a strength floor, not during warm-up and (in the engine) not when the worker
     /// starves or restarts. Silence is output instead. Explicit bypass still passes the mic.
     pub fn is_isolating(self) -> bool {
-        matches!(self, Model::Nearfield)
+        matches!(self, Model::Nearfield | Model::Oto1Isolate)
     }
 
     /// Whether this build can run the model.
@@ -263,6 +284,8 @@ impl Model {
             Model::DpdfNet => cfg!(feature = "onnx"),
             Model::FastEnhancer => cfg!(feature = "fastenhancer"),
             Model::Nearfield => cfg!(feature = "nearfield"),
+            // The weights are only compiled in off wasm32 (build.rs): `oto-wasm` loads its own.
+            Model::Oto1Clean | Model::Oto1Isolate => cfg!(oto1_embedded),
         }
     }
 
@@ -273,6 +296,8 @@ impl Model {
             Model::DpdfNet => "DPDFNet-2",
             Model::FastEnhancer => "FastEnhancer-S",
             Model::Nearfield => "Nearfield",
+            Model::Oto1Clean => "Oto-1 Clean",
+            Model::Oto1Isolate => "Oto-1 Isolate",
         }
     }
 
@@ -303,6 +328,16 @@ impl Model {
             Model::Nearfield => {
                 Err("Nearfield is not in this build (enable the `nearfield` feature)".into())
             }
+            #[cfg(oto1_embedded)]
+            Model::Oto1Clean => Ok(Box::new(Oto1::embedded_clean()?)),
+            #[cfg(oto1_embedded)]
+            Model::Oto1Isolate => Ok(Box::new(Oto1::embedded_isolate()?)),
+            #[cfg(not(oto1_embedded))]
+            Model::Oto1Clean | Model::Oto1Isolate => Err(format!(
+                "{} is not in this build (enable the `oto1` feature; its weights are not \
+                 embedded on wasm32)",
+                self.name()
+            )),
         }
     }
 }
@@ -340,6 +375,9 @@ struct Stage {
     inferences: u64,
     /// No frame processed since construction or reset.
     fresh: bool,
+    /// The model's target presence for the frame this stage last produced (`None` when the
+    /// model did not run for it, is bypassed, or has no estimate).
+    presence: Option<f32>,
 }
 
 impl Stage {
@@ -362,6 +400,7 @@ impl Stage {
             skip_after: settle,
             inferences: 0,
             fresh: true,
+            presence: None,
             model,
             fail_closed,
         }
@@ -421,11 +460,13 @@ impl Denoiser for Stage {
         };
         let run = !skipping && (self.enabled || self.wet_gain > 0.0);
 
+        self.presence = None;
         if run {
             self.model.process_frame(input, &mut self.wet_buf);
             self.inferences += 1;
             if self.enabled {
                 self.warmup = self.warmup.saturating_sub(1);
+                self.presence = self.model.target_presence();
             }
         } else if skipping {
             // Input, dry tail and model tail are all zero by now; so is the output.
@@ -470,14 +511,15 @@ impl Denoiser for Stage {
         self.wet_gain = if self.enabled { 1.0 } else { 0.0 };
         self.fresh = true;
         self.floor_now = self.floor;
+        self.presence = None;
     }
 }
 
-/// The full v1 signal chain: high-pass (80 Hz) → denoise → limiter (−1 dBFS).
+/// The full signal chain: high-pass (80 Hz) → denoise → voice enhancer → limiter (−1 dBFS).
 ///
-/// Mono, 48 kHz, any block size, in place. `process`, `set_enabled` and
-/// `set_max_attenuation_db` never allocate with RNNoise (DeepFilterNet3's libDF/tract allocate
-/// inside inference). Construction and [`reset`](Self::reset) allocate.
+/// Mono, 48 kHz, any block size, in place. `process`, `set_enabled`, `set_max_attenuation_db`
+/// and `set_voice_preset` never allocate with RNNoise or Oto-1 (DeepFilterNet3's libDF/tract
+/// allocate inside inference). Construction and [`reset`](Self::reset) allocate.
 ///
 /// - **High-pass**: 4th-order Butterworth at 80 Hz, zero latency.
 /// - **Denoise**: the model behind a [`FrameAdapter`]. Disabled = dry signal through a matching
@@ -487,11 +529,15 @@ impl Denoiser for Stage {
 ///   limits natively. RNNoise has no such control, so the chain mixes the aligned dry signal
 ///   back in at `10^(-dB/20)`: noise is never pulled down by more than the limit, at the cost
 ///   of also leaving that much of the noise's original colour.
+/// - **Voice enhancer**: [`VoiceEnhancer`], off by default
+///   ([`set_voice_preset`](Self::set_voice_preset)). EQ, auto-gain gated by the model's target
+///   presence (Oto-1) or by level, and a gentle compressor. Zero latency.
 /// - **Limiter**: instant-attack, 50 ms release peak limiter at −1 dBFS, zero latency.
 pub struct Chain {
     model: Model,
     hp: HighPass,
     denoise: FrameAdapter<Stage>,
+    enhancer: VoiceEnhancer,
     limiter: Limiter,
     enabled: bool,
     max_attenuation_db: f32,
@@ -512,6 +558,7 @@ impl Chain {
             model,
             hp: HighPass::new(sr as f64, HIGH_PASS_HZ as f64),
             denoise: FrameAdapter::new(Stage::new(model.build()?, model.is_isolating())),
+            enhancer: VoiceEnhancer::new(sr),
             limiter: Limiter::new(sr, LIMITER_CEILING_DB, 50.0),
             enabled: true,
             max_attenuation_db: 24.0,
@@ -529,6 +576,7 @@ impl Chain {
             model,
             hp: HighPass::new(sr as f64, HIGH_PASS_HZ as f64),
             denoise: FrameAdapter::new(Stage::new(denoiser, model.is_isolating())),
+            enhancer: VoiceEnhancer::new(sr),
             limiter: Limiter::new(sr, LIMITER_CEILING_DB, 50.0),
             enabled: true,
             max_attenuation_db: 24.0,
@@ -565,9 +613,12 @@ impl Chain {
     /// When `false`, denoising is bypassed (high-pass and limiter still run) and no inference runs.
     pub fn set_enabled(&mut self, enabled: bool) {
         if enabled && !self.enabled && self.is_fail_closed() {
-            // Up to one frame of bypassed (dry) output is still buffered: drop it, so the raw
-            // input stops the moment isolation is switched on.
+            // Up to one frame of bypassed (dry) output is still buffered: drop it and clear
+            // post-denoise filter/limiter history so dry audio cannot ring out of EQ biquads
+            // once isolation is switched back on.
             self.denoise.drop_pending_output();
+            self.enhancer.reset();
+            self.limiter.reset();
         }
         self.enabled = enabled;
         self.denoise.denoiser_mut().set_enabled(enabled);
@@ -585,6 +636,22 @@ impl Chain {
 
     pub fn max_attenuation_db(&self) -> f32 {
         self.max_attenuation_db
+    }
+
+    /// Voice shaping after the denoiser ([`VoicePreset::Off`] by default). Realtime-safe and
+    /// click-free; latency does not change.
+    pub fn set_voice_preset(&mut self, preset: VoicePreset) {
+        self.enhancer.set_preset(preset);
+    }
+
+    pub fn voice_preset(&self) -> VoicePreset {
+        self.enhancer.preset()
+    }
+
+    /// The model's target-voice presence (0..1) for the audio now leaving the denoiser, if the
+    /// model estimates one and ran for it (Oto-1 does; `None` while bypassed or idle).
+    pub fn target_presence(&self) -> Option<f32> {
+        self.denoise.denoiser().presence
     }
 
     /// Delay the chain adds, in samples at [`SAMPLE_RATE`]. Constant for a given model, whether
@@ -621,7 +688,33 @@ impl Chain {
     pub fn process(&mut self, buf: &mut [f32]) {
         sanitize(buf);
         self.hp.process(buf);
-        self.denoise.process_in_place(buf);
+        if self.enhancer.is_active() {
+            // Split at the adapter's frame boundaries so every sample reaches the enhancer with
+            // the presence of the model frame it came from, whatever the block size.
+            let n = self.denoise.inbuf.len();
+            let mut rest = &mut buf[..];
+            while !rest.is_empty() {
+                let len = (n - self.denoise.pos).min(rest.len());
+                let (seg, tail) = rest.split_at_mut(len);
+                let presence = self.denoise.denoiser().presence;
+                let failed_silenced = self.is_fail_closed()
+                    && self.enabled
+                    && self.denoise.denoiser().model.last_frame_failed();
+                self.denoise.process_in_place(seg);
+                if failed_silenced {
+                    // Fail closed through the enhancer too: clear EQ/compressor state so prior
+                    // audio cannot ring out during a failed inference frame. Leave the limiter
+                    // alone here (it runs once on `buf` after the loop, and limiting 0.0 is 0.0).
+                    self.enhancer.reset();
+                    seg.fill(0.0);
+                } else {
+                    self.enhancer.process(seg, presence);
+                }
+                rest = tail;
+            }
+        } else {
+            self.denoise.process_in_place(buf);
+        }
         self.limiter.process(buf);
     }
 
@@ -630,6 +723,7 @@ impl Chain {
     pub fn reset(&mut self) {
         self.hp.reset();
         self.denoise.reset();
+        self.enhancer.reset();
         self.limiter.reset();
     }
 }

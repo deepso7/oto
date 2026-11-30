@@ -2,7 +2,8 @@
 //!
 //! Evaluation needs the exact audio the virtual microphone would produce, without devices. This
 //! runs the same [`Chain`] the capture path runs, set up the same way (`set_enabled`,
-//! `set_max_attenuation_db`, then `prime`), fed in fixed blocks like a device callback:
+//! `set_max_attenuation_db`, `set_voice_preset`, then `prime`), fed in fixed blocks like a
+//! device callback:
 //!
 //! 1. Downmix to mono exactly like a live device ([`downmix`]: one or two channels averaged,
 //!    more than two take channel 0).
@@ -27,7 +28,7 @@ use std::time::Instant;
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Resampler};
 
-use crate::dsp::{Chain, Model, SAMPLE_RATE};
+use crate::dsp::{Chain, Model, SAMPLE_RATE, VoicePreset};
 use crate::pipeline::downmix;
 
 /// Block size [`ProcessOptions::default`] feeds the chain: 10 ms at 48 kHz.
@@ -287,6 +288,8 @@ pub struct ProcessOptions {
     pub enabled: bool,
     /// [`Chain::set_max_attenuation_db`], e.g. from `Strength::max_attenuation_db`.
     pub max_attenuation_db: f32,
+    /// [`Chain::set_voice_preset`], like `Settings::voice_preset`.
+    pub voice_preset: VoicePreset,
     /// Samples per [`Chain::process`] call, at 48 kHz. Live callbacks are typically 256–512.
     pub chunk_size: usize,
     /// Remove the chain's delay so the output lines up with the input (see the module docs).
@@ -299,6 +302,7 @@ impl Default for ProcessOptions {
             model: Model::default(),
             enabled: true,
             max_attenuation_db: crate::Strength::default().max_attenuation_db(),
+            voice_preset: VoicePreset::Off,
             chunk_size: DEFAULT_CHUNK,
             delay_compensate: true,
         }
@@ -312,6 +316,7 @@ pub struct ProcessReport {
     pub model: Model,
     pub enabled: bool,
     pub max_attenuation_db: f32,
+    pub voice_preset: VoicePreset,
     pub chunk_size: usize,
     /// Rate of the input and of the output, Hz.
     pub sample_rate: u32,
@@ -351,6 +356,7 @@ pub fn process(
     let mut chain = Chain::with_model(opts.model)?;
     chain.set_enabled(opts.enabled);
     chain.set_max_attenuation_db(opts.max_attenuation_db);
+    chain.set_voice_preset(opts.voice_preset);
     chain.prime();
     let lat = chain.latency();
     let delay = (lat as f64 * sample_rate as f64 / SAMPLE_RATE as f64).round() as usize;
@@ -381,6 +387,7 @@ pub fn process(
         model: chain.model(),
         enabled: opts.enabled,
         max_attenuation_db: opts.max_attenuation_db,
+        voice_preset: chain.voice_preset(),
         chunk_size: opts.chunk_size,
         sample_rate,
         input_samples: input.len(),
@@ -437,6 +444,59 @@ fn dbfs(amplitude: f32) -> f32 {
     } else {
         20.0 * amplitude.log10()
     }
+}
+
+/// [`crate::dsp::try_bench`] with a voice preset: `model` (strength unlimited) on `seconds` of
+/// the same deterministic noisy speech in [`crate::dsp::BENCH_BLOCK`] blocks, timed per block.
+/// With [`VoicePreset::Off`] it is the oto-dsp benchmark itself.
+pub fn bench(
+    model: Model,
+    seconds: f32,
+    preset: VoicePreset,
+) -> Result<crate::dsp::BenchReport, String> {
+    use crate::dsp::{BENCH_BLOCK, BenchReport, signal};
+    if preset == VoicePreset::Off {
+        return crate::dsp::try_bench(model, seconds);
+    }
+    // Mirrors `oto_dsp::bench::try_bench` line for line, plus the preset.
+    let mut chain = Chain::with_model(model)?;
+    chain.set_max_attenuation_db(f32::INFINITY);
+    chain.set_voice_preset(preset);
+    let blocks = ((seconds.max(0.01) * SAMPLE_RATE as f32) as usize).div_ceil(BENCH_BLOCK);
+    let input = signal::noisy_speech(blocks * BENCH_BLOCK, 0x070B_E7C4);
+    let mut buf = [0.0f32; BENCH_BLOCK];
+    for chunk in input.as_chunks::<BENCH_BLOCK>().0.iter().take(50) {
+        buf.copy_from_slice(chunk);
+        chain.process(&mut buf);
+    }
+    chain.reset();
+    let mut times = Vec::with_capacity(blocks);
+    for chunk in input.as_chunks::<BENCH_BLOCK>().0 {
+        buf.copy_from_slice(chunk);
+        let t = Instant::now();
+        chain.process(&mut buf);
+        times.push(t.elapsed().as_secs_f64() * 1e6);
+        std::hint::black_box(&buf);
+    }
+    let total: f64 = times.iter().sum();
+    times.sort_by(f64::total_cmp);
+    let pct = |p: f64| times[((times.len() - 1) as f64 * p).round() as usize];
+    let audio_us = (blocks * BENCH_BLOCK) as f64 / SAMPLE_RATE as f64 * 1e6;
+    let rtf = audio_us / total.max(1e-9);
+    Ok(BenchReport {
+        model,
+        frames: blocks,
+        block: BENCH_BLOCK,
+        p50_us: pct(0.50),
+        p99_us: pct(0.99),
+        p999_us: pct(0.999),
+        max_us: *times.last().unwrap_or(&0.0),
+        mean_us: total / blocks as f64,
+        realtime_factor: rtf,
+        cpu_percent: 100.0 / rtf,
+        latency_ms: chain.latency() as f64 * 1000.0 / SAMPLE_RATE as f64,
+        latency_samples: chain.latency(),
+    })
 }
 
 fn rms_dbfs(x: &[f32]) -> f32 {
@@ -677,6 +737,67 @@ mod tests {
         }
         let (y, _) = process(&[], 16_000, &rnnoise()).unwrap();
         assert!(y.is_empty());
+    }
+
+    #[test]
+    fn bench_runs_with_every_preset() {
+        for p in VoicePreset::ALL {
+            let r = bench(Model::RNNoise, 0.2, p).unwrap();
+            assert_eq!(r.model, Model::RNNoise);
+            assert_eq!(r.latency_samples, 960);
+            assert!(r.frames >= 20 && r.realtime_factor > 0.0, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn voice_preset_shapes_the_output() {
+        let x = signal::noisy_speech(48_000, 7);
+        let (off, r) = process(&x, 48_000, &rnnoise()).unwrap();
+        assert_eq!(r.voice_preset, VoicePreset::Off);
+        let opts = ProcessOptions {
+            voice_preset: VoicePreset::Broadcast,
+            ..rnnoise()
+        };
+        let (on, r) = process(&x, 48_000, &opts).unwrap();
+        assert_eq!(r.voice_preset, VoicePreset::Broadcast);
+        assert_eq!(on.len(), off.len(), "the enhancer adds no delay");
+        assert_ne!(on, off, "Broadcast must change the audio");
+        assert_eq!(r.non_finite_outputs, 0);
+        assert!(r.peak_dbfs <= -1.0 + 1e-3, "the limiter still holds");
+    }
+
+    /// Both Oto-1 models run offline with their 21.33 ms chain delay, aligned like the others.
+    #[cfg(feature = "oto1")]
+    #[test]
+    fn oto1_models_process_with_their_latency() {
+        let n = 24_000;
+        let at = n / 3;
+        let mut x = vec![0.0f32; n];
+        x[at] = 0.5;
+        for model in [Model::Oto1Clean, Model::Oto1Isolate] {
+            let opts = ProcessOptions {
+                model,
+                enabled: false,
+                ..ProcessOptions::default()
+            };
+            let (y, r) = process(&x, 48_000, &opts).unwrap();
+            assert_eq!(r.model, model);
+            assert_eq!(
+                r.chain_latency_samples, 1024,
+                "{model:?}: 512 frame + 512 model"
+            );
+            assert_eq!(y.len(), n);
+            assert_eq!(argmax(&y), at, "{model:?}: compensated impulse");
+            let speech = signal::noisy_speech(24_000, 11);
+            let opts = ProcessOptions {
+                model,
+                voice_preset: VoicePreset::Natural,
+                ..ProcessOptions::default()
+            };
+            let (_, r) = process(&speech, 48_000, &opts).unwrap();
+            assert_eq!(r.non_finite_outputs, 0, "{model:?}");
+        }
+        assert_eq!(ProcessOptions::default().model, Model::Oto1Clean);
     }
 
     #[test]

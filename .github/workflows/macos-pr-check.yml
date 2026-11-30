@@ -13,6 +13,7 @@ on:
       - Cargo.toml
       - Cargo.lock
       - crates/oto-app/**
+      - crates/oto-dsp/**
       - crates/oto-engine/**
       - crates/oto-cli/**
       - crates/oto-sign/**
@@ -104,16 +105,18 @@ jobs:
         run: |
           make -C driver/macos test
           cargo test --locked -p oto-sign
-          # Run engine/app/cli unit tests without heavy ML model features (the release build
-          # step below compiles dfn3,onnx) and serialize engine tests so realtime audio-callback
-          # timing tests are not starved by parallel threads on a 3-vCPU VM.
-          cargo test --locked --no-default-features -p oto-engine --lib -- --test-threads=1
+          # Run pure-Rust oto1 DSP/engine tests in --release so realtime audio-callback timing and
+          # 1.5M-MAC neural inference tests don't starve on the 3-vCPU VM (and the release build
+          # step below reuses those optimized artifacts). Serialize engine lib tests for the same reason.
+          cargo test --release --locked --no-default-features --features oto1 -p oto-dsp
+          cargo test --release --locked --no-default-features --features oto1 -p oto-engine --test no_alloc
+          cargo test --release --locked --no-default-features --features oto1 -p oto-engine --lib -- --test-threads=1
           cargo test --locked --no-default-features -p oto-app --bin oto-app
           cargo test --locked --no-default-features -p oto-cli
 
       - name: Build an ad-hoc signed Oto.app
         # The release's feature set; host architecture only (no Developer ID, so UNIVERSAL=0).
-        run: OTO_FEATURES=dfn3,onnx scripts/macos/bundle.sh
+        run: OTO_FEATURES=oto1,dfn3,onnx scripts/macos/bundle.sh
 
       - name: Zip and unpack with the updater's extractor
         run: |

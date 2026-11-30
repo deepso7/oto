@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::{Duration, Instant};
 
 use crate::offline::{ProcessOptions, process, resample};
-use crate::{EngineOptions, Strength, dsp, platform};
+use crate::{EngineOptions, Strength, VoicePreset, dsp, platform};
 
 /// Recording length limits, seconds.
 pub const MIN_SECONDS: f32 = 1.0;
@@ -49,12 +49,14 @@ pub fn is_bluetooth_hfp(bluetooth: bool, rate: f64) -> bool {
 }
 
 /// Records `seconds` (clamped to 1–10) from `device_uid` (or the input Oto would use), cleans
-/// it with `model` at `strength` and level-matches the two. Stops early, keeping what was
+/// it with `model` at `strength` through the Voice Enhancer at `voice_preset`, like live
+/// capture, and level-matches the two. Stops early, keeping what was
 /// recorded, when `cancel` is set. Blocks; call off the UI thread.
 pub fn record_and_process(
     device_uid: Option<&str>,
     model: dsp::Model,
     strength: Strength,
+    voice_preset: VoicePreset,
     seconds: f32,
     cancel: &AtomicBool,
 ) -> Result<TestRecording, String> {
@@ -91,6 +93,7 @@ pub fn record_and_process(
         model,
         enabled: true,
         max_attenuation_db: strength.max_attenuation_db(),
+        voice_preset,
         ..ProcessOptions::default()
     };
     let rate_u = rate.round() as u32;

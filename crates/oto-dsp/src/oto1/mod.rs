@@ -33,6 +33,14 @@ pub const N_FFT: usize = 1024;
 pub const HOP: usize = 512;
 pub const N_BINS: usize = N_FFT / 2 + 1;
 
+/// `models/oto1_clean.otow` (MODELS.toml `oto1_clean`). Native builds only (`build.rs` sets
+/// `oto1_embedded`), so the wasm32 binary stays small.
+#[cfg(oto1_embedded)]
+pub const EMBEDDED_CLEAN: &[u8] = include_bytes!("../../models/oto1_clean.otow");
+/// `models/oto1_isolate.otow` (MODELS.toml `oto1_isolate`). Native builds only.
+#[cfg(oto1_embedded)]
+pub const EMBEDDED_ISOLATE: &[u8] = include_bytes!("../../models/oto1_isolate.otow");
+
 /// Which network a `.otow` file holds (header `arch_id`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Arch {
@@ -152,6 +160,33 @@ impl Oto1 {
         })
     }
 
+    /// The shipped Oto-1 Clean model (`models/oto1_clean.otow`, compiled in). Removes noise,
+    /// keeps every voice. Native builds only: wasm32 loads its `.otow` at runtime instead.
+    #[cfg(oto1_embedded)]
+    pub fn embedded_clean() -> Result<Self, String> {
+        let m = Self::from_otow(EMBEDDED_CLEAN)?;
+        if m.is_isolating() {
+            return Err("Oto-1 Clean: embedded weights carry the Isolate flag".into());
+        }
+        Ok(m)
+    }
+
+    /// The shipped Oto-1 Isolate model (`models/oto1_isolate.otow`, compiled in): also removes
+    /// background voices, so callers must run it fail-closed. Native builds only.
+    #[cfg(oto1_embedded)]
+    pub fn embedded_isolate() -> Result<Self, String> {
+        let m = Self::from_otow(EMBEDDED_ISOLATE)?;
+        if !m.is_isolating() {
+            return Err("Oto-1 Isolate: embedded weights lack the Isolate flag".into());
+        }
+        Ok(m)
+    }
+
+    /// The target-presence probability of the most recent frame, `sigmoid(p_target)`.
+    pub fn presence(&self) -> f32 {
+        1.0 / (1.0 + (-self.p_target()).exp())
+    }
+
     /// A model with seeded random weights (default width), stored as f16 like a real export.
     pub fn random(arch: Arch, seed: u64) -> Self {
         Self::from_otow(&random_otow(arch, seed)).expect("random model loads")
@@ -233,6 +268,9 @@ impl crate::Denoiser for Oto1 {
             Net::A(n) => n.reset(),
             Net::B(n) => n.reset(),
         }
+    }
+    fn target_presence(&self) -> Option<f32> {
+        Some(self.presence())
     }
 }
 

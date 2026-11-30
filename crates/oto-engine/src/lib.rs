@@ -7,6 +7,7 @@
 //! for DeepFilterNet3 a realtime DSP worker (`oto-dsp`) that runs the chain off the callback.
 
 pub use oto_dsp as dsp;
+pub use oto_dsp::VoicePreset;
 
 mod control;
 /// Fault injection for Voice Isolation's fail-closed paths (`oto fault-check`).
@@ -127,7 +128,7 @@ pub enum Strength {
 pub enum Tier {
     /// RNNoise: the app's Low CPU mode.
     Light,
-    /// DeepFilterNet3.
+    /// Oto-1 Clean (DeepFilterNet3 in builds without the `oto1` feature).
     #[default]
     Standard,
     /// DPDFNet-2: stronger, about 3× DeepFilterNet3's CPU and 20 ms more delay.
@@ -135,7 +136,8 @@ pub enum Tier {
     /// FastEnhancer-S: the lowest delay of the neural models. Evaluation only (weights
     /// licence unstated upstream).
     Fast,
-    /// Voice Isolation (Nearfield v2.3 `fast`): removes background voices as well as noise.
+    /// Voice Isolation (Oto-1 Isolate; Nearfield v2.3 `fast` in builds without the `oto1`
+    /// feature): removes background voices as well as noise.
     /// Opt-in, and fails closed: when it cannot run correctly Oto Microphone is silent, never
     /// the raw mic and never another model ([`Event::Degraded`]).
     Isolate,
@@ -149,6 +151,8 @@ pub enum Command {
     SetInputDevice(Option<String>),
     SetStrength(Strength),
     SetTier(Tier),
+    /// Voice shaping after the denoiser. Applied live: streams do not restart.
+    SetVoicePreset(VoicePreset),
     Shutdown,
 }
 
@@ -731,6 +735,8 @@ pub struct Settings {
     pub input_device: Option<String>,
     pub strength: Strength,
     pub tier: Tier,
+    /// Voice enhancer preset ([`VoicePreset::Off`] by default).
+    pub voice_preset: VoicePreset,
 }
 
 #[cfg(test)]

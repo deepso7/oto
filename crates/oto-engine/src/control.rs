@@ -53,17 +53,20 @@ pub fn decide(enabled: bool, clients_active: bool, driver_installed: bool) -> Mo
 
 /// The model this build runs for a tier.
 ///
-/// [`Tier::Light`] ("Low CPU mode") is RNNoise. [`Tier::Standard`] is DeepFilterNet3 with the
-/// `dfn3` cargo feature and RNNoise without. [`Tier::Max`] is DPDFNet-2 with the `onnx`
-/// feature and [`Tier::Fast`] FastEnhancer-S with `fastenhancer`; without them they resolve to
-/// Standard's model (and [`available_tiers`] does not offer them). [`Tier::Isolate`] is always
-/// Nearfield (Voice Isolation): without the `nearfield` feature it fails to load, and the
-/// engine fails closed (silence, [`crate::Event::Degraded`]) instead of quietly running another
-/// model; [`available_tiers`] does not offer it then. Every model
-/// but RNNoise allocates during inference and runs on a realtime worker thread rather than in
-/// the audio callback ([`crate::pipeline::placement_for`]).
+/// [`Tier::Light`] ("Low CPU mode") is RNNoise. [`Tier::Standard`] is Oto-1 Clean with the
+/// `oto1` cargo feature, else DeepFilterNet3 with `dfn3`, else RNNoise. [`Tier::Max`] is
+/// DPDFNet-2 with the `onnx` feature and [`Tier::Fast`] FastEnhancer-S with `fastenhancer`;
+/// without them they resolve to Standard's model (and [`available_tiers`] does not offer them).
+/// [`Tier::Isolate`] (Voice Isolation) is Oto-1 Isolate with `oto1`, else Nearfield: without
+/// the `nearfield` feature either, it fails to load, and the engine fails closed (silence,
+/// [`crate::Event::Degraded`]) instead of quietly running another model; [`available_tiers`]
+/// does not offer it then. RNNoise and Oto-1 run inside the audio callback; the other models
+/// allocate during inference and run on a realtime worker thread
+/// ([`crate::pipeline::placement_for`]).
 pub fn model_for(tier: Tier) -> Model {
-    let standard = if cfg!(feature = "dfn3") {
+    let standard = if cfg!(feature = "oto1") {
+        Model::Oto1Clean
+    } else if cfg!(feature = "dfn3") {
         Model::DeepFilterNet3
     } else {
         Model::RNNoise
@@ -73,6 +76,7 @@ pub fn model_for(tier: Tier) -> Model {
         Tier::Standard => standard,
         Tier::Max if cfg!(feature = "onnx") => Model::DpdfNet,
         Tier::Fast if cfg!(feature = "fastenhancer") => Model::FastEnhancer,
+        Tier::Isolate if cfg!(feature = "oto1") => Model::Oto1Isolate,
         Tier::Isolate => Model::Nearfield,
         Tier::Max | Tier::Fast => standard,
     }
@@ -96,7 +100,8 @@ pub fn available_tiers() -> &'static [Tier] {
         for t in ALL_TIERS {
             let m = model_for(t);
             if !m.available() {
-                // Isolate without `nearfield`: requestable (it fails closed), never offered.
+                // Isolate without `oto1` or `nearfield`: requestable (it fails closed), never
+                // offered.
                 continue;
             }
             // Folded tiers resolve to Standard's model; offer that once, as Standard.
@@ -311,6 +316,11 @@ impl<P: Platform> Control<P> {
                     self.retry_at = None;
                 }
                 Command::SetStrength(s) => self.settings.strength = s,
+                Command::SetVoicePreset(v) => {
+                    // Live: the running chain picks it up at its next block; no restart.
+                    self.settings.voice_preset = v;
+                    self.shared.voice_preset.store(v.to_u8(), Relaxed);
+                }
                 Command::SetTier(t) => {
                     if t != self.settings.tier {
                         // The user asked again: give a model that failed to load another try.
@@ -429,6 +439,9 @@ impl<P: Platform> Control<P> {
         while !s.mute_silent.load(Acquire) && Instant::now() < deadline {
             if let Some(f) = &mut self.mute_wait {
                 f();
+                if s.mute_silent.load(Acquire) {
+                    break;
+                }
             }
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -585,6 +598,9 @@ impl<P: Platform> Control<P> {
             self.settings.strength.max_attenuation_db().to_bits(),
             Relaxed,
         );
+        self.shared
+            .voice_preset
+            .store(self.settings.voice_preset.to_u8(), Relaxed);
         if mode == Mode::Idle {
             self.stop();
             self.retry_at = None;
@@ -699,7 +715,7 @@ impl<P: Platform> Control<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{InputDevice, Levels, Strength};
+    use crate::{InputDevice, Levels, Strength, VoicePreset};
     use std::sync::mpsc;
 
     #[derive(Default)]
@@ -1032,6 +1048,62 @@ mod tests {
     }
 
     #[test]
+    fn voice_preset_reaches_shared_state_without_restarting_streams() {
+        let (mut c, _rx) = ctl(
+            Fake {
+                clients: true,
+                ..fake()
+            },
+            true,
+        );
+        c.reconcile();
+        assert_eq!(c.p.started.len(), 1);
+        assert_eq!(
+            c.shared.voice_preset.load(Relaxed),
+            VoicePreset::Off.to_u8()
+        );
+        for p in [VoicePreset::Broadcast, VoicePreset::Warm, VoicePreset::Off] {
+            c.handle(Msg::Cmd(Command::SetVoicePreset(p)));
+            // Live before any reconcile, and kept by it.
+            assert_eq!(VoicePreset::from_u8(c.shared.voice_preset.load(Relaxed)), p);
+            c.reconcile();
+            assert_eq!(VoicePreset::from_u8(c.shared.voice_preset.load(Relaxed)), p);
+            assert_eq!(c.settings.voice_preset, p);
+        }
+        assert_eq!(
+            c.p.started.len(),
+            1,
+            "a preset change must not restart audio"
+        );
+    }
+
+    #[test]
+    fn initial_voice_preset_reaches_shared_state() {
+        let (tx, _rx) = mpsc::channel();
+        let shared = Arc::new(Shared::new(Arc::new(Levels::default()), None));
+        let s = Settings {
+            enabled: true,
+            voice_preset: VoicePreset::Natural,
+            ..Default::default()
+        };
+        let mut c = Control::new(
+            Fake {
+                clients: true,
+                ..fake()
+            },
+            s,
+            false,
+            shared,
+            tx,
+        );
+        c.reconcile();
+        assert_eq!(
+            VoicePreset::from_u8(c.shared.voice_preset.load(Relaxed)),
+            VoicePreset::Natural
+        );
+    }
+
+    #[test]
     fn strength_reaches_shared_state_and_tier_restarts_only_for_another_model() {
         let (mut c, _rx) = ctl(
             Fake {
@@ -1071,12 +1143,18 @@ mod tests {
         for t in ALL_TIERS {
             assert!(models.contains(&model_for(t)) || !model_for(t).available());
         }
-        assert_eq!(model_for(Tier::Isolate), Model::Nearfield, "never folded");
+        let isolate = if cfg!(feature = "oto1") {
+            Model::Oto1Isolate
+        } else {
+            Model::Nearfield
+        };
+        assert_eq!(model_for(Tier::Isolate), isolate, "never folded");
+        assert!(isolate.is_isolating());
         let expected = 1
-            + cfg!(feature = "dfn3") as usize
+            + (cfg!(feature = "oto1") || cfg!(feature = "dfn3")) as usize
             + cfg!(feature = "onnx") as usize
             + cfg!(feature = "fastenhancer") as usize
-            + cfg!(feature = "nearfield") as usize;
+            + (cfg!(feature = "oto1") || cfg!(feature = "nearfield")) as usize;
         assert_eq!(tiers.len(), expected);
     }
 
@@ -1708,9 +1786,9 @@ mod tests {
         assert!(!rx.try_iter().any(|e| matches!(e, Event::Degraded(_))));
     }
 
-    /// Without the `nearfield` feature an explicit Isolate request still asks for Nearfield,
-    /// which cannot load: silence and `Degraded`, never Standard's model.
-    #[cfg(not(feature = "nearfield"))]
+    /// Without the `oto1` and `nearfield` features an explicit Isolate request still asks for
+    /// Nearfield, which cannot load: silence and `Degraded`, never Standard's model.
+    #[cfg(not(any(feature = "oto1", feature = "nearfield")))]
     #[test]
     fn explicit_isolate_without_nearfield_fails_closed() {
         assert!(!available_tiers().contains(&Tier::Isolate));
@@ -1892,7 +1970,26 @@ mod tests {
         c.reconcile();
         assert_eq!(running_model(&c), Some(Model::Nearfield));
         let play = Duration::from_millis(400);
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
         std::thread::sleep(play);
+        // On loaded CI VMs the initial worker priming + bypass ramp can take longer; wait until
+        // the trailing 100-block window actually has > 10_000 loud bypassed samples before
+        // re-enabling Voice Isolation.
+        loop {
+            let loud = {
+                let r = c.p.rec.lock().unwrap();
+                let n = r.len();
+                r[n.saturating_sub(100)..n]
+                    .iter()
+                    .flat_map(|(_, b)| b)
+                    .filter(|x| x.abs() > LEAK_THRESHOLD)
+                    .count()
+            };
+            if loud > 10_000 || Instant::now() >= wait_deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         // Every block rendered from here on comes after the command.
         let at = c.p.rec.lock().unwrap().len();
         c.handle(Msg::Cmd(Command::SetEnabled(true)));
@@ -2023,7 +2120,11 @@ mod tests {
             let mut step = 0.0f32;
             let mut step_at = Duration::ZERO;
             let mut prev: Option<f32> = None;
-            for &(t, x) in samples.iter().filter(|(t, _)| *t >= at - play / 2) {
+            // Use `skip_while` rather than `filter`: when the simulation thread catches up on
+            // two back-to-back blocks, wall-clock backdated sample timestamps can dip slightly
+            // backwards across the block boundary; `filter` would splice out the start of the
+            // next block and create a synthetic click right at `at - play / 2`.
+            for &(t, x) in samples.iter().skip_while(|(t, _)| *t < at - play / 2) {
                 if let Some(p) = prev
                     && (x - p).abs() > step
                 {
@@ -2033,7 +2134,7 @@ mod tests {
                 prev = Some(x);
                 if x.abs() > AUDIBLE {
                     if let Some(l) = last {
-                        gap = gap.max(t - l);
+                        gap = gap.max(t.saturating_duration_since(l));
                     }
                     last = Some(t);
                 }

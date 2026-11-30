@@ -14,6 +14,59 @@
 
 schema_version = 1
 
+[models.oto1_clean]
+display_name = "Oto-1 Clean"
+engine_name = "Oto-1 Clean"
+status = "shipping-default"
+ship_in_release = true
+cli_model = "oto1-clean"
+cli_tier = "standard"
+cargo_feature = "oto1"             # weights compiled in on non-wasm32 targets only (build.rs)
+source = "first-party"             # trained by Oto: docs/plans/0004-oto-v1-model-and-wasm.md
+code = "crates/oto-dsp/src/oto1"   # pure-Rust kernel; format and equations in SPEC.md there
+arch = "B"                         # .otow arch_id 2: conv U-Net + bottleneck GRU, complex ratio mask
+format = "otow-v1-f16"
+channels = 24
+gru_hidden = 128
+path = "crates/oto-dsp/models/oto1_clean.otow"
+sha256 = "6fc273b85e00e44d291dcf5a7ad8e4c6b10413e2583edc8e7f8f6a1666cbb48c"
+license_code = "MIT OR Apache-2.0"
+license_weights = "MIT OR Apache-2.0"
+training_data = ["VCTK 0.92 (CC-BY-4.0)", "HiFiTTS-2 (CC-BY-4.0 metadata, PD LibriVox audio)", "FSD50K CC0/CC-BY subset", "FMA CC0/CC-BY subset", "pyroomacoustics synthetic RIRs (MIT)"]
+sample_rate = 48000
+frame_samples = 512
+latency_samples = 512
+runtime = "oto-dsp oto1 kernel (pure Rust, no dependencies)"
+placement = "inline"               # allocation-free process_frame: runs inside the audio callback
+architectures = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+
+[models.oto1_isolate]
+display_name = "Oto-1 Isolate (Voice Isolation)"
+engine_name = "Oto-1 Isolate"
+status = "shipping"
+ship_in_release = true
+cli_model = "oto1-isolate"
+cli_tier = "isolate"
+cargo_feature = "oto1"             # weights compiled in on non-wasm32 targets only (build.rs)
+source = "first-party"
+code = "crates/oto-dsp/src/oto1"
+arch = "B"                         # .otow arch_id 2, header flag FLAG_ISOLATE
+format = "otow-v1-f16"
+channels = 24
+gru_hidden = 128
+path = "crates/oto-dsp/models/oto1_isolate.otow"
+sha256 = "171d1cd2f66a5d267a13979ee3996ceb6ac971c6d74b7f2d0c68aac1dd924023"
+license_code = "MIT OR Apache-2.0"
+license_weights = "MIT OR Apache-2.0"
+training_data = ["VCTK 0.92 (CC-BY-4.0)", "HiFiTTS-2 (CC-BY-4.0 metadata, PD LibriVox audio)", "FSD50K CC0/CC-BY subset", "FMA CC0/CC-BY subset", "pyroomacoustics synthetic RIRs (MIT)"]
+sample_rate = 48000
+frame_samples = 512
+latency_samples = 512
+runtime = "oto-dsp oto1 kernel (pure Rust, no dependencies)"
+placement = "inline"
+fail_closed = true                 # Voice Isolation: silence, never the raw mic or another model
+architectures = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+
 [models.rnnoise]
 display_name = "RNNoise (2018 weights)"
 engine_name = "RNNoise"
@@ -38,7 +91,7 @@ architectures = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-
 [models.dfn3]
 display_name = "DeepFilterNet3"
 engine_name = "DeepFilterNet3"
-status = "shipping-default"
+status = "shipping"                 # the default before Oto-1 Clean (Phase 4)
 ship_in_release = true
 cli_model = "dfn3"
 cli_tier = "standard"

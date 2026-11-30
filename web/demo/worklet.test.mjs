@@ -28,6 +28,10 @@ function loadWorklet({ sampleRate = 48000, hasPerf = true, hopCostMs = 0.5, wasm
   let processCalls = 0;
   let resetCalls = 0;
   const seenHops = [];
+  // Mock Voice Enhancer: a non-Off preset adds 10000 * preset to each wet sample, so tests can
+  // see exactly which hops it shaped. calls logs the order of preset/process calls.
+  let preset = 0;
+  const calls = [];
 
   class FakeModule {
     constructor(bytes) {
@@ -55,13 +59,19 @@ function loadWorklet({ sampleRate = 48000, hasPerf = true, hopCostMs = 0.5, wasm
           const inp = inView();
           const out = outView();
           seenHops.push(Float32Array.from(inp));
+          calls.push("hop");
           // Tag wet samples as 1000 + delayed sample so tests distinguish wet from dry unambiguously.
           for (let i = 0; i < HOP; i++) {
-            out[i] = prevHop[i] === 0 ? 0 : prevHop[i] + 1000;
+            out[i] = prevHop[i] === 0 ? 0 : prevHop[i] + 1000 + 10000 * preset;
             prevHop[i] = inp[i];
           }
           return 0;
         },
+        oto_set_voice_preset: (p) => {
+          calls.push(`preset ${p}`);
+          preset = p >>> 0 <= 3 ? p >>> 0 : 0;
+        },
+        oto_voice_preset: () => preset,
         oto_reset: () => {
           resetCalls++;
           prevHop.fill(0);
@@ -123,7 +133,7 @@ function loadWorklet({ sampleRate = 48000, hasPerf = true, hopCostMs = 0.5, wasm
     advanceTime: (s) => {
       currentTime += s;
     },
-    stats: () => ({ processCalls, resetCalls, seenHops }),
+    stats: () => ({ processCalls, resetCalls, seenHops, preset, calls }),
   };
 }
 
@@ -308,4 +318,154 @@ test("zero-alloc heapsort percentiles match reference sort and leave hist untouc
   assert.equal(stats.p95Ms, sorted[Math.floor((n - 1) * 0.95)]);
   assert.equal(stats.p99Ms, sorted[Math.floor((n - 1) * 0.99)]);
   assert.deepEqual(proc.hist.subarray(0, n), histBefore);
+});
+
+test("processorOptions.voicePreset is applied before the warm-up and reported in ready and stats", () => {
+  for (const [given, want] of [[2, 2], ["broadcast", 3], [" Natural ", 1], ["3", 3], [undefined, 0], [7, 0], [-1, 0], [1.5, 0], ["loud", 0], [null, 0]]) {
+    const env = loadWorklet();
+    const proc = new env.Processor({ processorOptions: { bytes: new ArrayBuffer(8), warmup: 3, voicePreset: given } });
+    const { calls, preset } = env.stats();
+    assert.deepEqual(calls.slice(0, 4), [`preset ${want}`, "hop", "hop", "hop"], `voicePreset ${JSON.stringify(given)}`);
+    assert.equal(preset, want);
+    const ready = proc.port._messages.find((m) => m.type === "ready");
+    assert.equal(ready.voicePreset, want);
+    assert.equal(proc.voicePreset, want);
+  }
+
+  const env = loadWorklet();
+  const proc = new env.Processor({ processorOptions: { bytes: new ArrayBuffer(8), warmup: 0, voicePreset: "warm" } });
+  const input = new Float32Array(128);
+  const out = new Float32Array(128);
+  for (let q = 0; q < 8; q++) {
+    if (q === 7) env.advanceTime(1.1);
+    proc.process([[input]], [[out]]);
+  }
+  const stats = proc.port._messages.filter((m) => m.type === "stats").at(-1);
+  assert.equal(stats.voicePreset, 2);
+});
+
+test("live voicePreset messages switch at the next hop, ack the code in effect, and leave timing alone", () => {
+  const env = loadWorklet();
+  const proc = new env.Processor({ processorOptions: { bytes: new ArrayBuffer(8), warmup: 0 } });
+  const msgs = proc.port._messages;
+  assert.equal(msgs.find((m) => m.type === "ready").voicePreset, 0);
+
+  let v = 1;
+  const push = (n) => {
+    const inBuf = new Float32Array(n);
+    for (let i = 0; i < n; i++) inBuf[i] = v++;
+    const outBuf = new Float32Array(n);
+    proc.process([[inBuf]], [[outBuf]]);
+    return outBuf;
+  };
+  // Expected wet sample for input index t (1-based value t+1 → output 1024 later) under a preset.
+  const wet = (val, p) => val - DELAY + 1000 + 10000 * p;
+
+  push(3 * HOP); // pre-roll and the first wet hop at Off
+  const off = push(128); // samples 1536..1663: computed at the Off boundary
+  for (let i = 0; i < 128; i++) assert.equal(off[i], wet(3 * HOP + 1 + i, 0));
+
+  // Mid-hop switch (pos = 128): the hop already computed keeps playing unshaped; the next hop
+  // the wasm runs is shaped.
+  proc.port.onmessage({ data: { type: "voicePreset", preset: 3 } });
+  assert.deepEqual({ ...msgs.at(-1) }, { type: "voicePreset", preset: 3 });
+  assert.equal(env.stats().preset, 3);
+  const rest = push(384);
+  for (let i = 0; i < 384; i++) assert.equal(rest[i], wet(3 * HOP + 129 + i, 0), `sample ${i} shaped too early`);
+  const shaped = push(HOP);
+  for (let i = 0; i < HOP; i++) assert.equal(shaped[i], wet(4 * HOP + 1 + i, 3), `sample ${i} not shaped`);
+
+  // By name, then back to Off, then an unknown code (Off); each acked with the effective code.
+  for (const [given, want] of [["warm", 2], [0, 0], [2, 2], [99, 0]]) {
+    proc.port.onmessage({ data: { type: "voicePreset", preset: given } });
+    assert.deepEqual({ ...msgs.at(-1) }, { type: "voicePreset", preset: want });
+    const hop = push(HOP); // computed under the previous preset
+    const next = push(HOP);
+    assert.equal(next[0], wet(v - HOP, want), `preset ${JSON.stringify(given)}`);
+    assert.ok(hop.every((x) => Number.isFinite(x)));
+  }
+
+  // Switching never adds or drops hops: one model hop per 512 samples throughout.
+  assert.equal(env.stats().processCalls, (v - 1) / HOP);
+  // reset keeps the preset (it lives in the wasm, which oto_reset leaves alone).
+  proc.port.onmessage({ data: { type: "voicePreset", preset: 1 } });
+  proc.port.onmessage({ data: { type: "reset" } });
+  assert.equal(env.stats().preset, 1);
+});
+
+test("voicePreset without the exports (old wasm) or without a model stays safe", () => {
+  // Old binary: no preset exports → always Off, no throw, ready still sent.
+  const oldEnv = loadWorklet({ wasmOverrides: { exports: { oto_set_voice_preset: undefined, oto_voice_preset: undefined } } });
+  const oldProc = new oldEnv.Processor({ processorOptions: { bytes: new ArrayBuffer(8), warmup: 0, voicePreset: 3 } });
+  assert.equal(oldProc.bypass, false);
+  assert.equal(oldProc.port._messages.find((m) => m.type === "ready").voicePreset, 0);
+  oldProc.port.onmessage({ data: { type: "voicePreset", preset: 2 } });
+  assert.deepEqual({ ...oldProc.port._messages.at(-1) }, { type: "voicePreset", preset: 0 });
+
+  // Init failure (bypass, no wasm): the message is remembered and acked, process() stays dry.
+  const badEnv = loadWorklet({ sampleRate: 44100 });
+  const badProc = new badEnv.Processor({ processorOptions: { bytes: new ArrayBuffer(8), warmup: 0, voicePreset: 1 } });
+  assert.equal(badProc.bypass, true);
+  badProc.port.onmessage({ data: { type: "voicePreset", preset: "broadcast" } });
+  assert.deepEqual({ ...badProc.port._messages.at(-1) }, { type: "voicePreset", preset: 3 });
+  const input = new Float32Array(2048).map((_, i) => i + 1);
+  const out = runStream(badProc, input, [128]);
+  for (let i = DELAY; i < input.length; i++) assert.equal(out[i], input[i - DELAY]);
+  assert.equal(badEnv.stats().calls.length, 0);
+});
+
+test("isolating model fails closed to silence on wrong sampleRate, init error, overload, and refill, while explicit bypass stays dry", () => {
+  // Minimal .otow header with FLAG_ISOLATE (bit 0 at byte offset 16).
+  const isoHeader = new ArrayBuffer(20);
+  const dv = new DataView(isoHeader);
+  dv.setUint8(0, 0x4f);
+  dv.setUint8(1, 0x54);
+  dv.setUint8(2, 0x4f);
+  dv.setUint8(3, 0x57);
+  dv.setUint32(16, 1, true);
+
+  const input = new Float32Array(2048).map((_, i) => (i + 1) * 0.001);
+
+  // 1. Unsupported sample rate (44.1 kHz) with Isolate .otow header -> silence, never dry.
+  const rateEnv = loadWorklet({ sampleRate: 44100 });
+  const rateProc = new rateEnv.Processor({ processorOptions: { bytes: new ArrayBuffer(8), weights: isoHeader, warmup: 0 } });
+  assert.equal(rateProc.bypass, true);
+  assert.equal(rateProc.isolating, true);
+  const rateOut = runStream(rateProc, input, [128]);
+  assert.ok(rateOut.every((v) => v === 0), "expected silence at 44.1 kHz for Isolate");
+
+  // Explicit user bypass still passes dry audio.
+  rateProc.port.onmessage({ data: { type: "bypass", value: true } });
+  const dryOut = runStream(rateProc, input, [128]);
+  assert.ok(dryOut.some((v) => v !== 0), "explicit bypass should pass dry audio");
+
+  // 2. Init failure with isolating: true flag (even without a valid .otow header) -> silence.
+  const errEnv = loadWorklet({ wasmOverrides: { exports: { oto_init_random: () => 1 } } });
+  const errProc = new errEnv.Processor({ processorOptions: { bytes: new ArrayBuffer(8), isolating: true, warmup: 0 } });
+  assert.equal(errProc.bypass, true);
+  const errOut = runStream(errProc, input, [128]);
+  assert.ok(errOut.every((v) => v === 0), "expected silence on init failure for Isolate");
+
+  // 3. Overload and unoverload recovery refill -> silence, never dry.
+  const ovEnv = loadWorklet({ hopCostMs: 3.0, wasmOverrides: { exports: { oto_is_isolating: () => 1 } } });
+  const ovProc = new ovEnv.Processor({ processorOptions: { bytes: new ArrayBuffer(8), weights: isoHeader, warmup: 0 } });
+  const block = new Float32Array(128).fill(0.5);
+  const out = new Float32Array(128);
+  // Trip overload after 1 second of slow hops.
+  for (let q = 0; q < 8; q++) {
+    if (q === 7) ovEnv.advanceTime(1.1);
+    ovProc.process([[block]], [[out]]);
+  }
+  assert.equal(ovProc.overloaded, true);
+  for (let q = 0; q < 8; q++) {
+    ovProc.process([[block]], [[out]]);
+    assert.ok(out.every((v) => v === 0), `expected silence while overloaded (q=${q})`);
+  }
+  // Recovery refill (2 hops = 8 quanta) must also stay silent, not dry.
+  ovProc.port.onmessage({ data: { type: "unoverload" } });
+  assert.equal(ovProc.refillHops, 2);
+  for (let q = 0; q < 8; q++) {
+    ovProc.process([[block]], [[out]]);
+    assert.ok(out.every((v) => v === 0), `expected silence during refill (q=${q})`);
+  }
 });
