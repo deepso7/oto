@@ -2,7 +2,7 @@
   "name": "oto-web",
   "private": true,
   "type": "module",
-  "packageManager": "pnpm@12.15.0",
+  "packageManager": "pnpm@12.23.0",
   "scripts": {
     "predev": "node scripts/sync-demo-models.mjs",
     "dev": "blume dev",
