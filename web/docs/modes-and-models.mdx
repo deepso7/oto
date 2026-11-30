@@ -19,7 +19,7 @@ Removes steady and transient background noise (fans, air conditioning, mechanica
 Removes both background noise **and** background speech—coworkers in an open office, a TV in the next room, or café chatter. Runs **Oto-1 Isolate**.
 
 :::important[Fail-closed by design]
-Voice Isolation never falls back to your raw microphone. If the engine hits a sample-rate mismatch, an inference error, or a realtime deadline overload, **Oto-1 Isolate outputs silence** until processing recovers (unless you explicitly turn Oto off). You can verify every fault path yourself with `oto fault-check`.
+Voice Isolation never falls back to your raw microphone or another model. If model loading or inference fails—or if the browser WASM demo hits a sample-rate mismatch or hop-time overload—**Oto-1 Isolate outputs silence** rather than leaking unisolated audio (unless you explicitly turn Oto off). You can verify every engine fault path yourself with `oto fault-check`.
 :::
 
 ## Strength
