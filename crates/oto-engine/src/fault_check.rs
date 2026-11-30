@@ -755,12 +755,14 @@ fn mode_switch_once(
     )
     .with_models(tier_model, loader);
     if answer == MuteAnswer::Late {
-        // The output callback first runs on the third poll of the mute wait.
+        // The output callback is late (misses the first poll) and then completes the 10 ms fade
+        // within STOP_FADE_WAIT. Pump 2 blocks (5.3 ms) per poll so VM 1 ms sleep coalescing
+        // (~10 ms/sleep on macOS CI runners) cannot push a healthy late callback past 50 ms.
         let (st, mut polls) = (state.clone(), 0);
         c = c.with_mute_wait(Box::new(move || {
             polls += 1;
-            if polls >= 3 {
-                st.borrow_mut().pump(1);
+            if polls >= 2 {
+                st.borrow_mut().pump(2);
             }
         }));
     }

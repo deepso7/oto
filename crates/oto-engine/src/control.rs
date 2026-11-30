@@ -439,6 +439,9 @@ impl<P: Platform> Control<P> {
         while !s.mute_silent.load(Acquire) && Instant::now() < deadline {
             if let Some(f) = &mut self.mute_wait {
                 f();
+                if s.mute_silent.load(Acquire) {
+                    break;
+                }
             }
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -1967,7 +1970,13 @@ mod tests {
         c.reconcile();
         assert_eq!(running_model(&c), Some(Model::Nearfield));
         let play = Duration::from_millis(400);
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
         std::thread::sleep(play);
+        // On loaded CI VMs the initial worker priming + bypass ramp can take longer; wait until
+        // enough bypassed blocks have been recorded so the `before` sanity check has a full window.
+        while c.p.rec.lock().unwrap().len() < 160 && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         // Every block rendered from here on comes after the command.
         let at = c.p.rec.lock().unwrap().len();
         c.handle(Msg::Cmd(Command::SetEnabled(true)));
