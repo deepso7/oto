@@ -390,7 +390,7 @@ impl OtowWriter {
 
     /// Adds a tensor stored as `dtype`. q8 entries are only allowed in a q8 file (the parser
     /// enforces the same), and every q8 row must dequantize to finite values.
-    pub fn add_as(&mut self, name: &str, shape: &[usize], dtype: u32, data: Vec<f32>) {
+    fn add_as(&mut self, name: &str, shape: &[usize], dtype: u32, data: Vec<f32>) {
         assert!(name.len() < NAME_LEN && !name.is_empty());
         assert!((1..=4).contains(&shape.len()));
         assert!(

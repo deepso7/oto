@@ -26,11 +26,11 @@ def test_highpass_fft_response():
     x = (sine(40, t) + sine(200, t) + sine(1_000, t))[None].repeat(2, 1)
     y = highpass_fft(x, torch.tensor([200.0, 300.0]))
     ratio = band_amp(y, 1_000) / band_amp(x, 1_000)
-    assert torch.allclose(ratio, torch.ones(2, dtype=torch.float64), atol=1e-4)
-    assert (band_amp(y, 40) / band_amp(x, 40) < 1e-4).all()
+    assert torch.allclose(ratio, torch.ones(2, dtype=torch.float64), atol=1e-3)
+    assert (band_amp(y, 40) / band_amp(x, 40) < 1e-3).all()
     # Cosine roll-off is centred on the cutoff: half amplitude at 200 Hz for item 0, ~0 for item 1.
     r200 = band_amp(y, 200) / band_amp(x, 200)
-    assert abs(float(r200[0]) - 0.5) < 0.02 and float(r200[1]) < 1e-4
+    assert abs(float(r200[0]) - 0.5) < 0.02 and float(r200[1]) < 1e-3
     assert torch.isfinite(highpass_fft(torch.zeros(1, 4_096), torch.tensor([150.0]))).all()
 
 
@@ -121,3 +121,15 @@ def test_path_a_plus_mixer_nan_safe_on_silence(b):
     loss, parts = OtoLoss(LossWeights(silent=0.25))(torch.zeros(b, t), out["target"], out["mix"], torch.zeros(b, t // 512),
                                                    out["f_max"])  # fmt: skip
     assert torch.isfinite(loss) and all(torch.isfinite(v) for v in parts.values())
+
+
+def test_highpass_does_not_wrap_end_speech_into_leading_silence():
+    from oto_train.losses import presence_labels
+
+    t = 4 * SR
+    x = sine(180, t)[None].clone()
+    x[:, :SR] = 0.0  # background-first: 1 s of exact leading silence, loud low speech at end
+    y = highpass_fft(x, torch.tensor([200.0]))
+    labels = presence_labels(y)
+    assert labels[0, 0].item() == 0.0, f"leading hop leaked from clip end: peak={y[0, :512].abs().max():.6f}"
+    assert labels[0, :10].sum().item() == 0.0

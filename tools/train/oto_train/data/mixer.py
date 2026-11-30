@@ -133,14 +133,20 @@ def lowpass_fft(x: Tensor, cutoff: Tensor) -> Tensor:
 
 
 def highpass_fft(x: Tensor, cutoff: Tensor, rolloff: float = 100.0) -> Tensor:
-    """Smooth high-pass (cosine roll-off over ``rolloff`` Hz centred on ``cutoff``) per batch item."""
+    """Smooth high-pass (cosine roll-off over ``rolloff`` Hz centred on ``cutoff``) per batch item.
+
+    Zero-pads before the FFT so end-of-clip speech never wraps into leading silence (e.g.
+    background-first clips).
+    """
     n = x.shape[-1]
-    X = torch.fft.rfft(x.float(), dim=-1)
-    f = torch.fft.rfftfreq(n, 1.0 / SR).to(x.device)[None, :]
+    pad = max(8_192, int(8 * SR / max(rolloff, 1.0)))
+    n_fft = ((n + pad + 255) // 256) * 256
+    X = torch.fft.rfft(x.float(), n=n_fft, dim=-1)
+    f = torch.fft.rfftfreq(n_fft, 1.0 / SR).to(x.device)[None, :]
     c = cutoff.to(x.device).float()[:, None]
     g = torch.clamp((f - c + rolloff / 2) / rolloff, 0, 1)
     g = 0.5 - 0.5 * torch.cos(math.pi * g)
-    return torch.fft.irfft(X * g, n=n, dim=-1)
+    return torch.fft.irfft(X * g, n=n_fft, dim=-1)[..., :n]
 
 
 def random_eq(x: Tensor, max_db: float, gen: torch.Generator | None = None) -> Tensor:

@@ -202,6 +202,8 @@ def read_otow(path_or_bytes: str | Path | bytes) -> Otow:
     config = json.loads(blob[HEADER_LEN : HEADER_LEN + config_len].decode())
     if canonical_json(config) != blob[HEADER_LEN : HEADER_LEN + config_len]:
         raise OtowError("config JSON is not canonical")
+    dir_end = align(table_offset + n * ENTRY_LEN)
+    ranges: list[tuple[int, int]] = []
     tensors: dict[str, np.ndarray] = {}
     for i in range(n):
         e = table_offset + i * ENTRY_LEN
@@ -211,13 +213,14 @@ def read_otow(path_or_bytes: str | Path | bytes) -> Otow:
         q8 = tdtype == DTYPE_Q8 and dtype == DTYPE_Q8
         if not 1 <= ndim <= 4 or any(shape[ndim:]) or 0 in shape[:ndim] or not (q8 or tdtype in _NP_DTYPE):
             raise OtowError(f"bad entry {name!r}")
-        if off % ALIGN:
-            raise OtowError(f"{name}: misaligned payload")
+        if off % ALIGN or off < dir_end:
+            raise OtowError(f"{name}: misaligned or overlapping payload")
         count = math.prod(shape[:ndim])  # Python ints: no overflow
         rows = shape[0]
         nbytes = 4 * rows + count if q8 else count * _NP_DTYPE[tdtype].itemsize
         if off + nbytes > len(blob):
             raise OtowError(f"{name}: payload out of bounds")
+        ranges.append((off, off + nbytes))
         if name in tensors:
             raise OtowError(f"duplicate tensor {name}")
         if q8:
@@ -235,6 +238,10 @@ def read_otow(path_or_bytes: str | Path | bytes) -> Otow:
             continue
         arr = np.frombuffer(blob, dtype=_NP_DTYPE[tdtype], count=count, offset=off).reshape(shape[:ndim])
         tensors[name] = arr.astype(np.float32)
+    ranges.sort()
+    for (_, prev_end), (start, _) in zip(ranges, ranges[1:]):
+        if start < prev_end:
+            raise OtowError("overlapping tensor payloads")
     return Otow(arch_id, dtype, flags, config, tensors, digest)
 
 

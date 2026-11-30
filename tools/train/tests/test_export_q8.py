@@ -196,3 +196,22 @@ def test_q8_export_in_rust(cfg, tmp_path):
     export(m, path, DTYPE_Q8)
     # PyTorch runs on the dequantized weights; the kernel must reproduce it to -90 dB.
     _check_pytorch_to_rust(path, tmp_path, f"B q8 {cfg or 'default'}")
+
+
+def test_read_otow_rejects_overlapping_payloads(tmp_path):
+    import hashlib
+    import struct
+
+    from oto_train.export_otow import ENTRY_LEN, NAME_LEN, OtowError, read_otow, write_otow
+
+    p = tmp_path / "two.otow"
+    write_otow(p, {"a": np.ones((2, 4), np.float32), "b": np.ones((2, 4), np.float32)}, {"channels": 2}, 2, DTYPE_Q8)
+    blob = bytearray(p.read_bytes())
+    table_offset = struct.unpack_from("<I", blob, 28)[0]
+    off0 = struct.unpack_from("<Q", blob, table_offset + NAME_LEN + 24)[0]
+    # Point entry 1 at entry 0's payload and recompute SHA-256.
+    struct.pack_into("<Q", blob, table_offset + ENTRY_LEN + NAME_LEN + 24, off0)
+    blob[32:64] = hashlib.sha256(blob[64:]).digest()
+    p.write_bytes(blob)
+    with pytest.raises(OtowError, match="overlapping"):
+        read_otow(p)
