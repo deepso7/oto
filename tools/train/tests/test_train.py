@@ -298,11 +298,13 @@ def test_smoke_path_a_plus_c40_h224_isolate(tmp_path):
     assert [p.name for p in sorted(tmp_path.glob("step-*.pt"))] == ["step-000001.pt", "step-000002.pt"]
 
 
-def test_export_dtype_q8_fails_fast_without_q8_support(tmp_path):
-    from oto_train import export_otow as E
+def test_smoke_export_dtype_q8(tmp_path):
+    from oto_train.export_otow import DTYPE_Q8
 
-    if hasattr(E, "DTYPE_Q8"):
-        pytest.skip(".otow Q8 packing available")
-    with pytest.raises(ValueError, match="Q8"):
-        main(["--smoke", "--arch", "b", "--steps", "1", "--export-dtype", "q8", "--ckpt-dir", str(tmp_path)])
-    assert not (tmp_path / "latest.pt").exists()
+    res = main(["--smoke", "--arch", "b", "--set", "channels=40", "--set", "gru_hidden=224",
+                "--steps", "1", "--export-dtype", "q8", "--ckpt-dir", str(tmp_path)])  # fmt: skip
+    assert res["step"] == 1 and math.isfinite(res["loss"])
+    otow_path = tmp_path / "best.otow"
+    o = read_otow(otow_path)
+    assert o.dtype == DTYPE_Q8 and o.config["channels"] == 40 and o.config["gru_hidden"] == 224
+    assert otow_path.stat().st_size < 1_200_000

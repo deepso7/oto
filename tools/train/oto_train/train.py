@@ -505,12 +505,9 @@ def main(argv=None) -> dict:
 
 
 def _export_dtype(name: str) -> int:
-    from . import export_otow as E
+    from .export_otow import DTYPE_NAMES
 
-    code = {"f16": "DTYPE_F16", "f32": "DTYPE_F32", "q8": "DTYPE_Q8"}[name]
-    if not hasattr(E, code):
-        raise ValueError(f"--export-dtype {name} needs .otow Q8 support in oto_train.export_otow")
-    return getattr(E, code)
+    return DTYPE_NAMES[name]
 
 
 def _export_best(ema_model, ckpt_dir: Path, args, step: int, val: float) -> None:
