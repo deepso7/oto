@@ -426,18 +426,52 @@ impl VoiceEnhancer {
     }
 
     /// Retune the EQ to `p` (keeping filter state, so small steps are seamless).
+    /// Any band at or above 45% of the sample rate is forced to 0 dB (identity) so standalone
+    /// callers at lower sample rates (e.g. 16 kHz) never build an unstable above-Nyquist biquad.
     fn apply(&mut self, p: Params) {
         let sr = self.sample_rate as f64;
+        let max_hz = 0.45 * sr;
         let bands = [
             Biquad::low_shelf(
                 sr,
-                p.low_shelf_hz as f64,
-                p.low_shelf_db as f64,
+                (p.low_shelf_hz as f64).min(max_hz),
+                if (p.low_shelf_hz as f64) < max_hz {
+                    p.low_shelf_db as f64
+                } else {
+                    0.0
+                },
                 SHELF_SLOPE,
             ),
-            Biquad::peaking_eq(sr, MUD_HZ, p.mud_db as f64, MUD_Q),
-            Biquad::peaking_eq(sr, PRESENCE_HZ, p.presence_db as f64, PRESENCE_Q),
-            Biquad::high_shelf(sr, AIR_HZ, p.air_db as f64, SHELF_SLOPE),
+            Biquad::peaking_eq(
+                sr,
+                MUD_HZ.min(max_hz),
+                if MUD_HZ < max_hz {
+                    p.mud_db as f64
+                } else {
+                    0.0
+                },
+                MUD_Q,
+            ),
+            Biquad::peaking_eq(
+                sr,
+                PRESENCE_HZ.min(max_hz),
+                if PRESENCE_HZ < max_hz {
+                    p.presence_db as f64
+                } else {
+                    0.0
+                },
+                PRESENCE_Q,
+            ),
+            Biquad::high_shelf(
+                sr,
+                AIR_HZ.min(max_hz),
+                if AIR_HZ < max_hz {
+                    p.air_db as f64
+                } else {
+                    0.0
+                },
+                SHELF_SLOPE,
+            ),
         ];
         for (band, new) in self.eq.iter_mut().zip(&bands) {
             band.retune(new);
@@ -477,14 +511,14 @@ impl VoiceEnhancer {
         });
         if speech {
             self.loudness_ms += (self.gate_ms - self.loudness_ms) * self.a_loudness;
+            let want = (AGC_TARGET_DB - to_db_ms(self.loudness_ms)).clamp(AGC_MIN_DB, AGC_MAX_DB);
+            let a = if want < self.agc_db {
+                self.a_agc_attack
+            } else {
+                self.a_agc_release
+            };
+            self.agc_db += (want - self.agc_db) * a;
         }
-        let want = (AGC_TARGET_DB - to_db_ms(self.loudness_ms)).clamp(AGC_MIN_DB, AGC_MAX_DB);
-        let a = if want < self.agc_db {
-            self.a_agc_attack
-        } else {
-            self.a_agc_release
-        };
-        self.agc_db += (want - self.agc_db) * a;
         self.agc_step = (from_db(self.agc_db) - self.agc_gain) / CTRL as f32;
 
         // Compressor on the auto-gained signal.
@@ -765,5 +799,49 @@ mod tests {
         run(&mut e, &scaled(&speech_like(SR, 13), -30.0), 480, None);
         let y = run(&mut e, &vec![0.0; SR], 480, None);
         assert!(y[SR / 2..].iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn agc_freezes_gain_during_pause_after_short_quiet_utterance() {
+        let mut e = VoiceEnhancer::new(SR as f32);
+        e.set_preset(VoicePreset::Natural);
+        // Short (0.25 s) quiet utterance: loudness_ms drops well below target, but agc_db has
+        // not yet caught up.
+        let short = scaled(&speech_like(SR / 4, 14), -34.0);
+        run(&mut e, &short, 512, Some(0.95));
+        let agc_at_pause_start = e.agc_db;
+        // 2 s pause with low-level background noise and presence below gate: agc_db must stay
+        // frozen rather than continuing to climb during the pause.
+        let noise = pink_noise(from_db(-48.0), 2 * SR, 15);
+        let y = run(&mut e, &noise, 512, Some(0.05));
+        assert!(
+            (e.agc_db - agc_at_pause_start).abs() < 1e-4,
+            "agc_db drifted during pause: {agc_at_pause_start} -> {}",
+            e.agc_db
+        );
+        // Output noise floor must not rise from the first half of the pause to the second half.
+        let first_half = db(rms(&y[SR / 4..SR]));
+        let second_half = db(rms(&y[SR..2 * SR]));
+        assert!(
+            (second_half - first_half).abs() < 0.5,
+            "noise rose during pause: {first_half:.2} -> {second_half:.2} dBFS"
+        );
+    }
+
+    #[test]
+    fn low_sample_rate_broadcast_stays_stable() {
+        let sr16 = 16_000usize;
+        let mut e = VoiceEnhancer::new(sr16 as f32);
+        e.set_preset(VoicePreset::Broadcast);
+        let x: Vec<f32> = (0..2 * sr16)
+            .map(|i| 0.1 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / sr16 as f32).sin())
+            .collect();
+        let y = run(&mut e, &x, 320, Some(0.95));
+        assert!(
+            y.iter().all(|s| s.is_finite()),
+            "non-finite output at 16 kHz"
+        );
+        let peak = y.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert!(peak < 2.0, "unstable filter growth at 16 kHz: peak={peak}");
     }
 }

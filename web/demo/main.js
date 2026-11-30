@@ -70,37 +70,40 @@ async function fetchTrained(id) {
   );
 }
 
-// The weights for the selected model: an ArrayBuffer, or null for random weights (opts().arch).
-async function weights() {
+// Snapshot the UI's model selection once before any async fetch so changing the dropdown while
+// weights download can never pair one model's weights with another model's label or isolating flag.
+function snapshotModel() {
   const model = $("model").value;
-  if (model in TRAINED) return fetchTrained(model);
-  if (model === "file") {
-    const file = $("weights").files[0];
-    if (!file) throw new Error("Model is set to .otow file but no file is picked");
-    return file.arrayBuffer();
+  const file = model === "file" ? $("weights").files[0] || null : null;
+  let label;
+  if (model in TRAINED) label = TRAINED[model];
+  else if (model === "file") label = `.otow file ${file ? file.name : "(none)"}`;
+  else label = `random Candidate ${model === "random-2" ? "B" : "A"}`;
+  return {
+    model,
+    file,
+    label,
+    opts: {
+      arch: model === "random-2" ? 2 : 1,
+      seed: 1,
+      voicePreset: voicePreset(),
+      isolating: model === "oto1_isolate",
+    },
+  };
+}
+
+// The weights for a snapshotted model selection: an ArrayBuffer, or null for random weights.
+async function weights(snap) {
+  if (snap.model in TRAINED) return fetchTrained(snap.model);
+  if (snap.model === "file") {
+    if (!snap.file) throw new Error("Model is set to .otow file but no file is picked");
+    return snap.file.arrayBuffer();
   }
   return null;
 }
 
-function modelLabel() {
-  const model = $("model").value;
-  if (model in TRAINED) return TRAINED[model];
-  if (model === "file") return `.otow file ${$("weights").files[0] ? $("weights").files[0].name : "(none)"}`;
-  return `random Candidate ${model === "random-2" ? "B" : "A"}`;
-}
-
 function voicePreset() {
   return Number($("voice").value);
-}
-
-function opts() {
-  const model = $("model").value;
-  return {
-    arch: model === "random-2" ? 2 : 1,
-    seed: 1,
-    voicePreset: voicePreset(),
-    isolating: model === "oto1_isolate",
-  };
 }
 
 function fmt(name, s) {
@@ -109,10 +112,11 @@ function fmt(name, s) {
 
 async function benchWorker() {
   const name = buildName();
+  const snap = snapshotModel();
   const { bytes } = await loadWasm(name);
-  const w = await weights();
+  const w = await weights(snap);
   const pacedSeconds = Number($("paced").value);
-  log(`\n== Worker kernel benchmark (not AudioWorklet): ${name} build, ${modelLabel()}, Voice Enhancer ${PRESET_NAMES[voicePreset()]}, ${pacedSeconds} s paced`);
+  log(`\n== Worker kernel benchmark (not AudioWorklet): ${name} build, ${snap.label}, Voice Enhancer ${PRESET_NAMES[snap.opts.voicePreset]}, ${pacedSeconds} s paced`);
   log(`   hop = 512 samples = ${f(HOP_MS)} ms; quantum ceiling 2.667 ms; Worker kernel reference: racing mean <= 0.5 ms, paced p99 <= 2.0 ms`);
   log(`   performance.now() resolution here is coarsened unless cross-origin isolated (Chrome ~0.1 ms, Firefox 1 ms); racing mean uses total wall time`);
   const worker = new Worker("bench-worker.js");
@@ -122,7 +126,7 @@ async function benchWorker() {
       if (e.data.type === "result") resolve(e.data.result);
       if (e.data.type === "error") reject(new Error(e.data.message));
     };
-    worker.postMessage({ bytes, weights: w, ...opts(), racingHops: 3000, pacedSeconds });
+    worker.postMessage({ bytes, weights: w, ...snap.opts, racingHops: 3000, pacedSeconds });
   });
   worker.terminate();
   const r = result;
@@ -136,6 +140,7 @@ async function benchWorker() {
 // the JS ring buffer and render-quantum plumbing.
 async function benchOffline() {
   const name = buildName();
+  const snap = snapshotModel();
   const wasm = await loadWasm(name);
   const seconds = 20;
   const ctx = new OfflineAudioContext(1, 48000 * seconds, 48000);
@@ -145,7 +150,7 @@ async function benchOffline() {
   for (let i = 0; i < d.length; i++) d[i] = 0.1 * (Math.random() - 0.5) + 0.2 * Math.sin((2 * Math.PI * 220 * i) / 48000);
   const src = ctx.createBufferSource();
   src.buffer = buf;
-  const node = makeNode(ctx, wasm, await weights(), { disableOverload: true });
+  const node = makeNode(ctx, wasm, snap, await weights(snap), { disableOverload: true });
   const ready = new Promise((res) => (node.port.onmessage = (e) => { if (e.data.type === "ready" || e.data.type === "error") res(e.data); }));
   src.connect(node).connect(ctx.destination);
   src.start();
@@ -155,15 +160,15 @@ async function benchOffline() {
   const r = await ready;
   if (r.type === "error") return log("worklet error: " + r.message);
   const hops = (48000 * seconds) / 512;
-  log(`\n== OfflineAudioContext throughput (unpaced) through worklet.js: ${name} build, ${modelLabel()}, Voice Enhancer ${PRESET_NAMES[r.voicePreset]}`);
+  log(`\n== OfflineAudioContext throughput (unpaced) through worklet.js: ${name} build, ${snap.label}, Voice Enhancer ${PRESET_NAMES[r.voicePreset]}`);
   log(`   ${seconds} s of audio in ${f(ms)} ms (incl. ${r.warmup} warm-up hops = ${f(r.warmupMs)} ms): ${f((ms - r.warmupMs) / hops)} ms per hop all-in, ${f((48000 * seconds) / 48 / (ms - r.warmupMs))}x realtime`);
   let e = 0;
   for (const v of rendered.getChannelData(0)) e += v * v;
   log(`   output energy ${e.toExponential(3)} (non-zero = model ran)`);
 }
 
-function makeNode(ctx, wasm, w, extra = {}) {
-  const base = { ...opts(), weights: w, warmup: 300, ...extra };
+function makeNode(ctx, wasm, snap, w, extra = {}) {
+  const base = { ...snap.opts, weights: w, warmup: 300, ...extra };
   const prefer = $("transfer").value;
   if (prefer === "module") {
     try {
@@ -210,6 +215,7 @@ async function startLive() {
   pending = session;
   try {
     const name = buildName();
+    const snap = snapshotModel();
     const wasm = await loadWasm(name);
     if (gen !== liveGen) return;
     // getUserMedia before the context: Safari may change the hardware rate when capture starts.
@@ -222,10 +228,10 @@ async function startLive() {
     if (rateBypass) log(`!! context runs at ${session.ctx.sampleRate} Hz, not 48000: Oto-1 cannot run (resampling is not implemented in the demo; Isolate outputs silence unless Bypass is checked)`);
     await session.ctx.audioWorklet.addModule("worklet.js");
     if (gen !== liveGen) return;
-    const w = await weights();
+    const w = await weights(snap);
     if (gen !== liveGen) return;
     const preset0 = voicePreset();
-    const node = makeNode(session.ctx, wasm, w, { forcedBypass: $("bypass").checked, voicePreset: preset0 });
+    const node = makeNode(session.ctx, wasm, snap, w, { forcedBypass: $("bypass").checked, voicePreset: preset0 });
     session.node = node;
     let initReady = false;
     let initError = false;
@@ -234,7 +240,7 @@ async function startLive() {
       const d = e.data;
       if (d.type === "ready") {
         initReady = true;
-        log(`live: ${name} build ready, ${modelLabel()}${d.isolating ? " (Isolate: fails closed to silence on overload/error; explicit bypass passes dry audio)" : ""}, simd=${d.simd}, ${d.params} params, Voice Enhancer ${PRESET_NAMES[d.voicePreset]}, warm-up ${d.warmup} hops in ${f(d.warmupMs)} ms, chain delay ${d.latencySamples} samples (21.33 ms) + context/device latency`);
+        log(`live: ${name} build ready, ${snap.label}${d.isolating ? " (Isolate: fails closed to silence on overload/error; explicit bypass passes dry audio)" : ""}, simd=${d.simd}, ${d.params} params, Voice Enhancer ${PRESET_NAMES[d.voicePreset]}, warm-up ${d.warmup} hops in ${f(d.warmupMs)} ms, chain delay ${d.latencySamples} samples (21.33 ms) + context/device latency`);
       }
       if (d.type === "error") {
         initError = true;
