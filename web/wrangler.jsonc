@@ -1,6 +1,6 @@
 {
   "name": "oto-web",
-  "compatibility_date": "2026-12-01"
+  "compatibility_date": "2026-11-30"
   // Once tryo.to is a zone in your Cloudflare account, attach it in the dashboard
   // or uncomment:
   // "routes": [{ "pattern": "tryo.to", "custom_domain": true }]
