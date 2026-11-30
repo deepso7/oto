@@ -48,3 +48,15 @@ git_tag_name = "oto-sign-v{{ version }}"
 git_tag_enable = false
 git_release_enable = false
 changelog_update = false
+
+# The browser AudioWorklet kernel: shares the workspace version but ships with nothing yet.
+# Added after v0.0.6, so like oto-sign it needs its own tag pattern; otherwise git_only mode
+# matches `v0.0.6`, diffs it in a worktree of that tag, and fails with
+# `cannot find package "oto-wasm" in workspace`.
+[[package]]
+name = "oto-wasm"
+release = false
+git_tag_name = "oto-wasm-v{{ version }}"
+git_tag_enable = false
+git_release_enable = false
+changelog_update = false
