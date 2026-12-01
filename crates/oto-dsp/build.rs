@@ -1,8 +1,8 @@
 //! Two jobs:
 //!
 //! - Emits `cfg(oto1_embedded)` when the `oto1` feature is on and the target is not wasm32: the
-//!   shipped Oto-1 weights (~1.5 MB) are compiled into native builds only, so `oto-wasm` (which
-//!   loads its `.otow` at runtime) never carries them in its `.wasm`.
+//!   shipped Oto-1 and Oto-1 Lite weights (~3.7 MB) are compiled into native builds only, so
+//!   `oto-wasm` (which loads its `.otow` at runtime) never carries them in its `.wasm`.
 //! - Links clang's runtime when the `onnx` feature pulls in ONNX Runtime on macOS: pyke's
 //!   prebuilt static library calls `__isPlatformVersionAtLeast` (from `@available` checks in its
 //!   CoreML code), which lives in `libclang_rt.osx.a` and rustc does not link by default.

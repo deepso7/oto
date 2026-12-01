@@ -320,8 +320,12 @@ class GateTests(unittest.TestCase):
         self.assertEqual(harness.ci_gates(self.gates, "oto1_clean", "balanced", fail_closed=False)["max_noise_only_model_attenuation_db"], 24.5)
         models = harness.load_models(REPO / "MODELS.toml")
         self.assertTrue(models["oto1_isolate"].fail_closed)
+        self.assertTrue(models["oto1_lite_isolate"].fail_closed)
+        self.assertIsNone(models["oto1_lite_isolate"].cli_tier)
+        self.assertEqual(models["oto1_lite_clean"].cli_tier, "lite")
         self.assertTrue(models["nearfield_v2_3_fast"].fail_closed)
         self.assertFalse(models["oto1_clean"].fail_closed)
+        self.assertFalse(models["oto1_lite_clean"].fail_closed)
         self.assertIn("oto1_clean", harness.DEFAULT_MODELS)
         self.assertNotIn("dfn3", harness.DEFAULT_MODELS)
 
@@ -330,7 +334,7 @@ class GateTests(unittest.TestCase):
         self.assertTrue(g["meta"]["provisional_latency"])
         self.assertIn("before freezing", g["meta"]["note"])
         models = harness.load_toml(REPO / "MODELS.toml")["models"]
-        for key in ("oto1_clean", "oto1_isolate", "rnnoise", "dfn3", "dpdfnet2_48khz_hr", "fastenhancer_s_48khz", "nearfield_v2_3_fast"):
+        for key in ("oto1_clean", "oto1_isolate", "oto1_lite_clean", "oto1_lite_isolate", "rnnoise", "dfn3", "dpdfnet2_48khz_hr", "fastenhancer_s_48khz", "nearfield_v2_3_fast"):
             self.assertIn(key, models)
             m = g["models"][key]
             for k in ("chain_latency_ms", "max_macos_e2e_latency_ms", "max_linux_e2e_latency_ms", "max_bench_cpu_percent"):
@@ -340,7 +344,7 @@ class GateTests(unittest.TestCase):
         self.assertEqual(g["models"]["dpdfnet2_48khz_hr"]["max_macos_e2e_latency_ms"], 85.0)
         # Every model in MODELS.toml has per-model gates, and Oto-1's match its [oto1.*] bars.
         self.assertEqual(set(models), set(g["models"]))
-        for key, profile in (("oto1_clean", "clean"), ("oto1_isolate", "isolate")):
+        for key, profile in (("oto1_clean", "clean"), ("oto1_isolate", "isolate"), ("oto1_lite_clean", "clean"), ("oto1_lite_isolate", "isolate")):
             m, bars = g["models"][key], g["oto1"][profile]
             self.assertEqual(m["chain_latency_ms"], bars["max_chain_latency_ms"], key)
             self.assertEqual(m["max_macos_e2e_latency_ms"], bars["max_macos_e2e_latency_ms"], key)
@@ -428,7 +432,7 @@ class ModelsManifestTests(unittest.TestCase):
         # Every model with a vendored file is hashed: the ONNX models and Oto-1's .otow weights.
         expected = {k for k, m in self.models.items() if m.path}
         self.assertEqual({r["model"] for r in rows if r["status"] == "ok"}, expected)
-        self.assertLessEqual({"oto1_clean", "oto1_isolate", "dpdfnet2_48khz_hr", "fastenhancer_s_48khz", "nearfield_v2_3_fast"}, expected)
+        self.assertLessEqual({"oto1_clean", "oto1_isolate", "oto1_lite_clean", "oto1_lite_isolate", "dpdfnet2_48khz_hr", "fastenhancer_s_48khz", "nearfield_v2_3_fast"}, expected)
 
     def test_hash_mismatch_and_missing_file_fail(self):
         with tempfile.TemporaryDirectory() as d:

@@ -17,7 +17,7 @@ You don't need to install anything to hear Oto-1 on your own microphone. The liv
 
 ## What you can test at `/demo`
 
-1. **Live microphone** — Pick **Oto-1 Clean** or **Oto-1 Isolate**, click **Start live mic**, toggle **bypass (matched delay)** to hear raw vs cleaned audio at identical alignment, and switch **Voice Enhancer** presets (`Off`, `Natural`, `Warm`, `Broadcast`) live.
+1. **Live microphone** — Pick **Oto-1 Lite Clean** or **Oto-1 Lite Isolate** (recommended for live browser AudioWorklet use within the 2 ms single-quantum budget) or test the full-size **Oto-1 Clean / Isolate** (1.1M Q8) desktop models, click **Start live mic**, toggle **bypass (matched delay)** to hear raw vs cleaned audio at identical alignment, and switch **Voice Enhancer** presets (`Off`, `Natural`, `Warm`, `Broadcast`) live.
 2. **Custom `.otow` weights** — Load any local `.otow` model file directly via the file picker.
 3. **Worker benchmark** — Measure racing (back-to-back) and paced (1 hop per 10.67 ms) kernel timings in a Web Worker.
 4. **OfflineAudioContext throughput** — Run 20 seconds of audio through the real `worklet.js` processor to measure all-in hop cost including ring-buffer plumbing.

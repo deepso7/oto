@@ -8,14 +8,19 @@ next to this file.
 A machine-readable list of the models, with pinned versions, SHA-256 hashes and whether each
 may ship in a release, is in `MODELS.toml` at the root of the source repository.
 
-## Oto-1 (Clean & Isolate model weights)
+## Oto-1 & Oto-1 Lite (Clean & Isolate model weights)
 
-- Source: first-party. Oto-1 Clean (`crates/oto-dsp/models/oto1_clean.otow`, SHA-256
-  `6fc273b85e00e44d291dcf5a7ad8e4c6b10413e2583edc8e7f8f6a1666cbb48c`) and Oto-1 Isolate
-  (`crates/oto-dsp/models/oto1_isolate.otow`, SHA-256
-  `171d1cd2f66a5d267a13979ee3996ceb6ac971c6d74b7f2d0c68aac1dd924023`) were trained by the Oto
-  project and run on Oto's own pure-Rust kernel (`crates/oto-dsp/src/oto1`).
-- Used: both weight files, compiled into native builds with the `oto1` feature, which is on by
+- Source: first-party. Trained by the Oto project and run on Oto's own pure-Rust kernel
+  (`crates/oto-dsp/src/oto1`):
+  - Oto-1 Clean (`crates/oto-dsp/models/oto1_clean.otow`, SHA-256
+    `077646ecfccffb9a72112924edf53169447d16ffaa3a84ac2e57ce137383a5ce`)
+  - Oto-1 Isolate (`crates/oto-dsp/models/oto1_isolate.otow`, SHA-256
+    `d13173ea0455cc7439f986995fe7dcf804faa88ce460afc545ad0d87243e2bfb`)
+  - Oto-1 Lite Clean (`crates/oto-dsp/models/oto1_lite_clean.otow`, SHA-256
+    `6fc273b85e00e44d291dcf5a7ad8e4c6b10413e2583edc8e7f8f6a1666cbb48c`)
+  - Oto-1 Lite Isolate (`crates/oto-dsp/models/oto1_lite_isolate.otow`, SHA-256
+    `171d1cd2f66a5d267a13979ee3996ceb6ac971c6d74b7f2d0c68aac1dd924023`)
+- Used: all four weight files, compiled into native builds with the `oto1` feature, which is on by
   default (the browser build loads its weights at runtime instead).
 - License: MIT OR Apache-2.0, like the rest of Oto (code and weights).
 - Training data: only permissively licensed corpora (`docs/training-data-audit.md`). The weights

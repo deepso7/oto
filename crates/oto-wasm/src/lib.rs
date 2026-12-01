@@ -498,7 +498,12 @@ mod tests {
 
     #[test]
     fn presets_are_finite_and_under_minus_1_dbfs() {
-        for name in ["oto1_clean.otow", "oto1_isolate.otow"] {
+        for name in [
+            "oto1_clean.otow",
+            "oto1_isolate.otow",
+            "oto1_lite_clean.otow",
+            "oto1_lite_isolate.otow",
+        ] {
             let bytes = trained(name);
             let raw = reference(&bytes, 0..60);
             for p in [

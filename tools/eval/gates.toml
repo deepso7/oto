@@ -93,6 +93,30 @@ max_bench_p999_us = 2000.0
 max_live_deadline_misses = 0
 max_live_starvations = 0
 
+[models.oto1_lite_clean]
+# Oto-1 Lite Clean (compact 374K-param model, Lite tier). Inline in the capture callback, 0 heap
+# allocations per frame. 512 adapter + 512 STFT = 1024 samples.
+chain_latency_ms = 21.33
+max_macos_e2e_latency_ms = 40.0        # provisional until measured with `oto latency`
+max_linux_e2e_latency_ms = 35.0        # provisional
+max_bench_cpu_percent = 5.0
+min_bench_realtime_factor = 20.0
+max_bench_p999_us = 2000.0
+max_live_deadline_misses = 0
+max_live_starvations = 0
+
+[models.oto1_lite_isolate]
+# Oto-1 Lite Isolate (compact 374K-param Voice Isolation, fail-closed). Inline, same kernel and
+# delay as Clean.
+chain_latency_ms = 21.33
+max_macos_e2e_latency_ms = 40.0        # provisional until measured with `oto latency`
+max_linux_e2e_latency_ms = 35.0        # provisional
+max_bench_cpu_percent = 5.0
+min_bench_realtime_factor = 20.0
+max_bench_p999_us = 2000.0
+max_live_deadline_misses = 0
+max_live_starvations = 0
+
 [models.rnnoise]
 chain_latency_ms = 20.0
 max_macos_e2e_latency_ms = 40.0        # measured 34–35 ms

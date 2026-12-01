@@ -567,12 +567,19 @@ fn silencer_chain(model: Model) -> Chain {
 /// or the enable ramp. Only an explicit bypass plays the input.
 #[test]
 fn isolating_chain_never_mixes_in_the_dry_signal_while_enabled() {
-    assert!(Model::Nearfield.is_isolating() && Model::Oto1Isolate.is_isolating());
+    assert!(
+        Model::Nearfield.is_isolating()
+            && Model::Oto1Isolate.is_isolating()
+            && Model::Oto1LiteIsolate.is_isolating()
+    );
     let isolating: Vec<Model> = Model::ALL
         .into_iter()
         .filter(|m| m.is_isolating())
         .collect();
-    assert_eq!(isolating, [Model::Nearfield, Model::Oto1Isolate]);
+    assert_eq!(
+        isolating,
+        [Model::Nearfield, Model::Oto1Isolate, Model::Oto1LiteIsolate]
+    );
     let loud: Vec<f32> = speech_like(SR * 3, 11).iter().map(|s| s * 0.5).collect();
     for (model, db) in isolating
         .iter()
@@ -730,12 +737,19 @@ fn default_model_follows_features() {
     assert_eq!(Chain::new().model(), want);
     assert_eq!(Model::Oto1Clean.available(), cfg!(oto1_embedded));
     assert_eq!(Model::Oto1Isolate.available(), cfg!(oto1_embedded));
+    assert_eq!(Model::Oto1LiteClean.available(), cfg!(oto1_embedded));
+    assert_eq!(Model::Oto1LiteIsolate.available(), cfg!(oto1_embedded));
     assert_eq!(Model::Oto1Clean.name(), "Oto-1 Clean");
     assert_eq!(Model::Oto1Isolate.name(), "Oto-1 Isolate");
+    assert_eq!(Model::Oto1LiteClean.name(), "Oto-1 Lite Clean");
+    assert_eq!(Model::Oto1LiteIsolate.name(), "Oto-1 Lite Isolate");
     assert!(!Model::Oto1Clean.is_isolating());
+    assert!(!Model::Oto1LiteClean.is_isolating());
     if !cfg!(oto1_embedded) {
         assert!(Chain::with_model(Model::Oto1Clean).is_err());
         assert!(Chain::with_model(Model::Oto1Isolate).is_err());
+        assert!(Chain::with_model(Model::Oto1LiteClean).is_err());
+        assert!(Chain::with_model(Model::Oto1LiteIsolate).is_err());
     }
 }
 
@@ -743,12 +757,16 @@ fn default_model_follows_features() {
 #[cfg(oto1_embedded)]
 #[test]
 fn oto1_embedded_weights_match_the_manifest() {
-    use crate::oto1::{Arch, EMBEDDED_CLEAN, EMBEDDED_ISOLATE, sha256};
+    use crate::oto1::{
+        Arch, EMBEDDED_CLEAN, EMBEDDED_ISOLATE, EMBEDDED_LITE_CLEAN, EMBEDDED_LITE_ISOLATE, sha256,
+    };
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     let manifest = include_str!("../../../MODELS.toml");
     for (key, bytes) in [
         ("oto1_clean", EMBEDDED_CLEAN),
         ("oto1_isolate", EMBEDDED_ISOLATE),
+        ("oto1_lite_clean", EMBEDDED_LITE_CLEAN),
+        ("oto1_lite_isolate", EMBEDDED_LITE_ISOLATE),
     ] {
         let table = manifest
             .split(&format!("[models.{key}]"))
@@ -760,8 +778,19 @@ fn oto1_embedded_weights_match_the_manifest() {
     }
     let clean = Oto1::embedded_clean().unwrap();
     let isolate = Oto1::embedded_isolate().unwrap();
-    assert_eq!((clean.arch(), isolate.arch()), (Arch::B, Arch::B));
+    let lite_clean = Oto1::embedded_lite_clean().unwrap();
+    let lite_isolate = Oto1::embedded_lite_isolate().unwrap();
+    assert_eq!(
+        (
+            clean.arch(),
+            isolate.arch(),
+            lite_clean.arch(),
+            lite_isolate.arch()
+        ),
+        (Arch::B, Arch::B, Arch::B, Arch::B)
+    );
     assert!(!clean.is_isolating() && isolate.is_isolating());
+    assert!(!lite_clean.is_isolating() && lite_isolate.is_isolating());
     // The constructors refuse weights with the wrong role.
     assert!(Oto1::from_otow(EMBEDDED_ISOLATE).unwrap().is_isolating());
     assert!(!Oto1::from_otow(EMBEDDED_CLEAN).unwrap().is_isolating());
@@ -772,10 +801,15 @@ fn oto1_embedded_weights_match_the_manifest() {
 #[cfg(oto1_embedded)]
 #[test]
 fn oto1_chains_run_and_report_presence() {
-    for model in [Model::Oto1Clean, Model::Oto1Isolate] {
+    for model in [
+        Model::Oto1Clean,
+        Model::Oto1Isolate,
+        Model::Oto1LiteClean,
+        Model::Oto1LiteIsolate,
+    ] {
         let mut chain = Chain::with_model(model).unwrap();
         assert_eq!(chain.latency(), 1024, "{model:?}");
-        assert_eq!(chain.is_fail_closed(), model == Model::Oto1Isolate);
+        assert_eq!(chain.is_fail_closed(), model.is_isolating());
         assert_eq!(chain.target_presence(), None, "{model:?}: no frame yet");
         let x = noisy_speech(SR * 2, 5);
         let y = run_chain(&mut chain, &x, 480);

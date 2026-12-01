@@ -53,10 +53,12 @@ pub fn decide(enabled: bool, clients_active: bool, driver_installed: bool) -> Mo
 
 /// The model this build runs for a tier.
 ///
-/// [`Tier::Light`] ("Low CPU mode") is RNNoise. [`Tier::Standard`] is Oto-1 Clean with the
-/// `oto1` cargo feature, else DeepFilterNet3 with `dfn3`, else RNNoise. [`Tier::Max`] is
-/// DPDFNet-2 with the `onnx` feature and [`Tier::Fast`] FastEnhancer-S with `fastenhancer`;
-/// without them they resolve to Standard's model (and [`available_tiers`] does not offer them).
+/// [`Tier::Light`] ("Low CPU mode") is RNNoise. [`Tier::Lite`] is Oto-1 Lite Clean with the
+/// `oto1` cargo feature, else Standard's model (and [`available_tiers`] does not offer it then).
+/// [`Tier::Standard`] is Oto-1 Clean with the `oto1` cargo feature, else DeepFilterNet3 with
+/// `dfn3`, else RNNoise. [`Tier::Max`] is DPDFNet-2 with the `onnx` feature and [`Tier::Fast`]
+/// FastEnhancer-S with `fastenhancer`; without them they resolve to Standard's model (and
+/// [`available_tiers`] does not offer them).
 /// [`Tier::Isolate`] (Voice Isolation) is Oto-1 Isolate with `oto1`, else Nearfield: without
 /// the `nearfield` feature either, it fails to load, and the engine fails closed (silence,
 /// [`crate::Event::Degraded`]) instead of quietly running another model; [`available_tiers`]
@@ -73,17 +75,19 @@ pub fn model_for(tier: Tier) -> Model {
     };
     match tier {
         Tier::Light => Model::RNNoise,
+        Tier::Lite if cfg!(feature = "oto1") => Model::Oto1LiteClean,
         Tier::Standard => standard,
         Tier::Max if cfg!(feature = "onnx") => Model::DpdfNet,
         Tier::Fast if cfg!(feature = "fastenhancer") => Model::FastEnhancer,
         Tier::Isolate if cfg!(feature = "oto1") => Model::Oto1Isolate,
         Tier::Isolate => Model::Nearfield,
-        Tier::Max | Tier::Fast => standard,
+        Tier::Lite | Tier::Max | Tier::Fast => standard,
     }
 }
 
-const ALL_TIERS: [Tier; 5] = [
+const ALL_TIERS: [Tier; 6] = [
     Tier::Light,
+    Tier::Lite,
     Tier::Standard,
     Tier::Max,
     Tier::Fast,
@@ -1118,7 +1122,13 @@ mod tests {
         // Each tier change restarts audio only if it resolves to another model.
         let mut starts = 1;
         let mut last = model_for(Tier::Standard);
-        for t in [Tier::Max, Tier::Fast, Tier::Light, Tier::Standard] {
+        for t in [
+            Tier::Lite,
+            Tier::Max,
+            Tier::Fast,
+            Tier::Light,
+            Tier::Standard,
+        ] {
             c.handle(Msg::Cmd(Command::SetTier(t)));
             c.reconcile();
             if model_for(t) != last {
@@ -1151,6 +1161,7 @@ mod tests {
         assert_eq!(model_for(Tier::Isolate), isolate, "never folded");
         assert!(isolate.is_isolating());
         let expected = 1
+            + cfg!(feature = "oto1") as usize
             + (cfg!(feature = "oto1") || cfg!(feature = "dfn3")) as usize
             + cfg!(feature = "onnx") as usize
             + cfg!(feature = "fastenhancer") as usize
@@ -1378,7 +1389,9 @@ mod tests {
     fn dfn3_fails(c: &mut Control<Fake>) -> std::rc::Rc<std::cell::RefCell<Vec<Model>>> {
         c.tier_model = |t| match t {
             Tier::Light => Model::RNNoise,
-            Tier::Standard | Tier::Max | Tier::Fast | Tier::Isolate => Model::DeepFilterNet3,
+            Tier::Lite | Tier::Standard | Tier::Max | Tier::Fast | Tier::Isolate => {
+                Model::DeepFilterNet3
+            }
         };
         let loads = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let l = loads.clone();
@@ -2061,7 +2074,9 @@ mod tests {
         let mut c = Control::new(Sim::default(), s, true, Arc::new(sh), tx);
         c.tier_model = |t| match t {
             Tier::Light => Model::RNNoise,
-            Tier::Standard | Tier::Max | Tier::Fast | Tier::Isolate => Model::DeepFilterNet3,
+            Tier::Lite | Tier::Standard | Tier::Max | Tier::Fast | Tier::Isolate => {
+                Model::DeepFilterNet3
+            }
         };
         if !cfg!(feature = "dfn3") {
             // No DeepFilterNet3 in this build: an RNNoise chain stands in, on the worker.

@@ -393,6 +393,8 @@ pub fn encode_model(m: Option<Model>) -> u8 {
         Some(Model::Nearfield) => 5,
         Some(Model::Oto1Clean) => 6,
         Some(Model::Oto1Isolate) => 7,
+        Some(Model::Oto1LiteClean) => 8,
+        Some(Model::Oto1LiteIsolate) => 9,
     }
 }
 
@@ -405,6 +407,8 @@ pub fn decode_model(v: u8) -> Option<Model> {
         5 => Some(Model::Nearfield),
         6 => Some(Model::Oto1Clean),
         7 => Some(Model::Oto1Isolate),
+        8 => Some(Model::Oto1LiteClean),
+        9 => Some(Model::Oto1LiteIsolate),
         _ => None,
     }
 }
@@ -675,7 +679,11 @@ pub enum Placement {
 /// inline, the other neural models on the DSP worker.
 pub fn placement_for(model: Model) -> Placement {
     match model {
-        Model::RNNoise | Model::Oto1Clean | Model::Oto1Isolate => Placement::Inline,
+        Model::RNNoise
+        | Model::Oto1Clean
+        | Model::Oto1Isolate
+        | Model::Oto1LiteClean
+        | Model::Oto1LiteIsolate => Placement::Inline,
         Model::DeepFilterNet3 | Model::DpdfNet | Model::FastEnhancer | Model::Nearfield => {
             Placement::Worker
         }
@@ -1860,7 +1868,11 @@ mod tests {
     fn rnnoise_and_oto1_run_inline_the_rest_on_the_worker() {
         for m in Model::ALL {
             let want = match m {
-                Model::RNNoise | Model::Oto1Clean | Model::Oto1Isolate => Placement::Inline,
+                Model::RNNoise
+                | Model::Oto1Clean
+                | Model::Oto1Isolate
+                | Model::Oto1LiteClean
+                | Model::Oto1LiteIsolate => Placement::Inline,
                 _ => Placement::Worker,
             };
             assert_eq!(placement_for(m), want, "{m:?}");

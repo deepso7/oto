@@ -254,10 +254,16 @@ pub enum Model {
     /// Oto-1 Isolate: the same network trained to also remove background voices. Fails closed
     /// (see [`Model::is_isolating`]). Needs the `oto1` feature on a non-wasm32 target.
     Oto1Isolate,
+    /// Oto-1 Lite Clean: smaller, faster 374K-param Oto-1 Clean model for lower CPU usage.
+    /// Needs the `oto1` feature on a non-wasm32 target.
+    Oto1LiteClean,
+    /// Oto-1 Lite Isolate: smaller, faster 374K-param Oto-1 Isolate model. Fails closed
+    /// (see [`Model::is_isolating`]). Needs the `oto1` feature on a non-wasm32 target.
+    Oto1LiteIsolate,
 }
 
 impl Model {
-    pub const ALL: [Model; 7] = [
+    pub const ALL: [Model; 9] = [
         Model::RNNoise,
         Model::DeepFilterNet3,
         Model::DpdfNet,
@@ -265,6 +271,8 @@ impl Model {
         Model::Nearfield,
         Model::Oto1Clean,
         Model::Oto1Isolate,
+        Model::Oto1LiteClean,
+        Model::Oto1LiteIsolate,
     ];
 
     /// Whether the model removes background *voices* (Voice Isolation), not just noise.
@@ -273,7 +281,10 @@ impl Model {
     /// not as a strength floor, not during warm-up and (in the engine) not when the worker
     /// starves or restarts. Silence is output instead. Explicit bypass still passes the mic.
     pub fn is_isolating(self) -> bool {
-        matches!(self, Model::Nearfield | Model::Oto1Isolate)
+        matches!(
+            self,
+            Model::Nearfield | Model::Oto1Isolate | Model::Oto1LiteIsolate
+        )
     }
 
     /// Whether this build can run the model.
@@ -285,7 +296,10 @@ impl Model {
             Model::FastEnhancer => cfg!(feature = "fastenhancer"),
             Model::Nearfield => cfg!(feature = "nearfield"),
             // The weights are only compiled in off wasm32 (build.rs): `oto-wasm` loads its own.
-            Model::Oto1Clean | Model::Oto1Isolate => cfg!(oto1_embedded),
+            Model::Oto1Clean
+            | Model::Oto1Isolate
+            | Model::Oto1LiteClean
+            | Model::Oto1LiteIsolate => cfg!(oto1_embedded),
         }
     }
 
@@ -298,6 +312,8 @@ impl Model {
             Model::Nearfield => "Nearfield",
             Model::Oto1Clean => "Oto-1 Clean",
             Model::Oto1Isolate => "Oto-1 Isolate",
+            Model::Oto1LiteClean => "Oto-1 Lite Clean",
+            Model::Oto1LiteIsolate => "Oto-1 Lite Isolate",
         }
     }
 
@@ -332,8 +348,15 @@ impl Model {
             Model::Oto1Clean => Ok(Box::new(Oto1::embedded_clean()?)),
             #[cfg(oto1_embedded)]
             Model::Oto1Isolate => Ok(Box::new(Oto1::embedded_isolate()?)),
+            #[cfg(oto1_embedded)]
+            Model::Oto1LiteClean => Ok(Box::new(Oto1::embedded_lite_clean()?)),
+            #[cfg(oto1_embedded)]
+            Model::Oto1LiteIsolate => Ok(Box::new(Oto1::embedded_lite_isolate()?)),
             #[cfg(not(oto1_embedded))]
-            Model::Oto1Clean | Model::Oto1Isolate => Err(format!(
+            Model::Oto1Clean
+            | Model::Oto1Isolate
+            | Model::Oto1LiteClean
+            | Model::Oto1LiteIsolate => Err(format!(
                 "{} is not in this build (enable the `oto1` feature; its weights are not \
                  embedded on wasm32)",
                 self.name()

@@ -60,6 +60,8 @@ use crate::{Command, Event, InputDevice, Levels, Settings, Strength, Tier};
 pub const MODEL_KEY: &str = "nearfield_v2_3_fast";
 /// The `MODELS.toml` key of Oto-1 Isolate's report.
 pub const OTO1_ISOLATE_KEY: &str = "oto1_isolate";
+/// The `MODELS.toml` key of Oto-1 Lite Isolate's report.
+pub const OTO1_LITE_ISOLATE_KEY: &str = "oto1_lite_isolate";
 
 /// The isolating model a check runs for, and its stand-in's shape.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -88,6 +90,13 @@ impl Target {
                 model,
                 key: OTO1_ISOLATE_KEY,
                 isolator: OTO1_ISOLATE_KEY,
+                frame: 512,
+                latency: 512,
+            },
+            Model::Oto1LiteIsolate => Target {
+                model,
+                key: OTO1_LITE_ISOLATE_KEY,
+                isolator: OTO1_LITE_ISOLATE_KEY,
                 frame: 512,
                 latency: 512,
             },
@@ -362,6 +371,16 @@ fn real_chain(t: Target) -> Result<(Chain, &'static str), String> {
         #[cfg(feature = "oto1")]
         Model::Oto1Isolate => {
             let inner = oto_dsp::Oto1::embedded_isolate()?;
+            let model = Faulty {
+                inner,
+                fail: 0,
+                failed: false,
+            };
+            Ok((Chain::with_denoiser(t.model, Box::new(model)), t.isolator))
+        }
+        #[cfg(feature = "oto1")]
+        Model::Oto1LiteIsolate => {
+            let inner = oto_dsp::Oto1::embedded_lite_isolate()?;
             let model = Faulty {
                 inner,
                 fail: 0,
@@ -731,6 +750,10 @@ fn mode_switch_once(
             Tier::Isolate => Model::Oto1Isolate,
             _ => Model::RNNoise,
         },
+        Model::Oto1LiteIsolate => |tier| match tier {
+            Tier::Isolate => Model::Oto1LiteIsolate,
+            _ => Model::RNNoise,
+        },
         _ => |tier| match tier {
             Tier::Isolate => Model::Nearfield,
             _ => Model::RNNoise,
@@ -878,6 +901,29 @@ mod tests {
         let real = cfg!(feature = "oto1");
         for c in report.cases.iter().filter(|c| c.case == "inference_error") {
             assert_eq!(c.isolator, if real { "oto1_isolate" } else { "silencer" });
+        }
+    }
+
+    /// Oto-1 Lite Isolate: same inline fail-closed guarantees for the compact 374K model.
+    #[test]
+    fn every_fault_case_fails_closed_oto1_lite_isolate() {
+        assert_eq!(placement_for(Model::Oto1LiteIsolate), Placement::Inline);
+        let report = assert_fails_closed(Model::Oto1LiteIsolate);
+        assert!(
+            report
+                .to_json()
+                .starts_with("{\"model\":\"oto1_lite_isolate\"")
+        );
+        let real = cfg!(feature = "oto1");
+        for c in report.cases.iter().filter(|c| c.case == "inference_error") {
+            assert_eq!(
+                c.isolator,
+                if real {
+                    "oto1_lite_isolate"
+                } else {
+                    "silencer"
+                }
+            );
         }
     }
 

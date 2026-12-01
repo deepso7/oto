@@ -57,10 +57,12 @@ USAGE:
     oto --version | --help
 
 --tier takes standard (Oto-1 Clean, the default; DeepFilterNet3 in builds without Oto-1),
-light (RNNoise, the app's Low CPU mode), max (DPDFNet-2), fast (FastEnhancer-S) or isolate
-(Voice Isolation: Oto-1 Isolate, or Nearfield in builds without Oto-1; also removes background
-voices, and fails closed to silence), limited to the tiers this build has a distinct model for.
---model takes oto1-clean, oto1-isolate, rnnoise, dfn3, dpdfnet, fastenhancer or nearfield.
+lite (Oto-1 Lite Clean, compact 374K inline model), light (RNNoise, the app's Low CPU mode),
+max (DPDFNet-2), fast (FastEnhancer-S) or isolate (Voice Isolation: Oto-1 Isolate, or Nearfield
+in builds without Oto-1; also removes background voices, and fails closed to silence), limited to
+the tiers this build has a distinct model for.
+--model takes oto1-clean, oto1-isolate, oto1-lite-clean, oto1-lite-isolate, rnnoise, dfn3,
+dpdfnet, fastenhancer or nearfield.
 --enhance takes off (the default), natural, warm or broadcast: voice shaping (EQ, auto-gain,
 compression) after the denoiser, adding no delay.
 --seconds takes a number above 0, up to 86400.
@@ -229,6 +231,7 @@ enum Invocation {
 fn tier_name(t: Tier) -> &'static str {
     match t {
         Tier::Light => "light",
+        Tier::Lite => "lite",
         Tier::Standard => "standard",
         Tier::Max => "max",
         Tier::Fast => "fast",
@@ -241,6 +244,8 @@ fn parse_model(s: &str) -> Result<dsp::Model, String> {
     Ok(match s {
         "oto1-clean" => dsp::Model::Oto1Clean,
         "oto1-isolate" => dsp::Model::Oto1Isolate,
+        "oto1-lite-clean" => dsp::Model::Oto1LiteClean,
+        "oto1-lite-isolate" => dsp::Model::Oto1LiteIsolate,
         "rnnoise" => dsp::Model::RNNoise,
         "dfn3" => dsp::Model::DeepFilterNet3,
         "dpdfnet" => dsp::Model::DpdfNet,
@@ -248,8 +253,8 @@ fn parse_model(s: &str) -> Result<dsp::Model, String> {
         "nearfield" => dsp::Model::Nearfield,
         _ => {
             return Err(format!(
-                "unknown model {s:?} (oto1-clean, oto1-isolate, rnnoise, dfn3, dpdfnet, \
-                 fastenhancer or nearfield)"
+                "unknown model {s:?} (oto1-clean, oto1-isolate, oto1-lite-clean, \
+                 oto1-lite-isolate, rnnoise, dfn3, dpdfnet, fastenhancer or nearfield)"
             ));
         }
     })
@@ -268,13 +273,14 @@ fn parse_enhance(s: &str) -> Result<VoicePreset, String> {
 fn parse_tier(s: &str, available: &[Tier]) -> Result<Tier, String> {
     let tier = match s {
         "light" => Tier::Light,
+        "lite" => Tier::Lite,
         "standard" => Tier::Standard,
         "max" => Tier::Max,
         "fast" => Tier::Fast,
         "isolate" => Tier::Isolate,
         _ => {
             return Err(format!(
-                "unknown tier {s:?} (light, standard, max, fast or isolate)"
+                "unknown tier {s:?} (light, lite, standard, max, fast or isolate)"
             ));
         }
     };
@@ -1433,17 +1439,27 @@ mod tests {
         assert_eq!(a.model, Some(dsp::Model::Oto1Clean));
         let (_, a) = args("process in.wav out.wav --model oto1-isolate").unwrap();
         assert_eq!(process_options(&a).model, dsp::Model::Oto1Isolate);
+        let (_, a) = args("bench --model oto1-lite-clean --seconds 1").unwrap();
+        assert_eq!(a.model, Some(dsp::Model::Oto1LiteClean));
+        let (_, a) = args("process in.wav out.wav --model oto1-lite-isolate").unwrap();
+        assert_eq!(process_options(&a).model, dsp::Model::Oto1LiteIsolate);
         assert!(error("run --model oto1-clean").contains("does not apply"));
         let e = error("bench --model oto1");
         assert!(
-            e.contains("unknown model") && e.contains("oto1-clean"),
+            e.contains("unknown model")
+                && e.contains("oto1-clean")
+                && e.contains("oto1-lite-clean"),
             "{e}"
         );
-        // The default tier runs Oto-1 Clean when it is in the build.
+        // The default tier runs Oto-1 Clean when it is in the build; lite runs Oto-1 Lite Clean.
         if cfg!(feature = "oto1") {
             assert_eq!(
                 oto_engine::model_for(args("bench").unwrap().1.tier),
                 dsp::Model::Oto1Clean
+            );
+            assert_eq!(
+                oto_engine::model_for(args("bench --tier lite").unwrap().1.tier),
+                dsp::Model::Oto1LiteClean
             );
         }
     }

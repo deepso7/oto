@@ -286,7 +286,7 @@ def mix_config(args) -> MixConfig:
             p_bandlimit=0.35,  # cover narrowband car/HFP Bluetooth so lowpass is never an interferer shortcut
             p_hpf=0.30,  # telephone / Bluetooth / laptop-mic low-cut
             p_interferer=0.75,
-            sir_db=(-8.0, 15.0),  # louder nearby coworkers during user pauses
+            sir_db=(-5.0, 15.0) if args.long_seq else (-8.0, 15.0),  # -8 dB in 16s Stage 2; -5 dB in long-seq polish avoids GRU fade/flip
             p_second_interferer=0.20,  # two overlapping background talkers
             p_interferer_pause=0.30,  # bursty background talkers that start and stop mid-call
             p_user_far=0.20,  # isolate-b-002 knee: lone-speaker only; 0.35 (v3) doubled leak, 0.15 (v4) inconclusive

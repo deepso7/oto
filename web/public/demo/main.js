@@ -10,7 +10,12 @@ const PRESET_NAMES = ["Off", "Natural", "Warm", "Broadcast"];
 // Every URL is absolute: the page is served at /demo (no trailing slash), where relative URLs would
 // resolve against / instead of /demo/.
 const BASE = "/demo";
-const TRAINED = { oto1_clean: "Oto-1 Clean", oto1_isolate: "Oto-1 Isolate" };
+const TRAINED = {
+  oto1_clean: "Oto-1 Clean",
+  oto1_isolate: "Oto-1 Isolate",
+  oto1_lite_clean: "Oto-1 Lite Clean",
+  oto1_lite_isolate: "Oto-1 Lite Isolate",
+};
 
 const $ = (id) => document.getElementById(id);
 function log(...a) {
@@ -83,7 +88,7 @@ function snapshotModel() {
       arch: model === "random-2" ? 2 : 1,
       seed: 1,
       voicePreset: voicePreset(),
-      isolating: model === "oto1_isolate",
+      isolating: model === "oto1_isolate" || model === "oto1_lite_isolate",
     },
   };
 }

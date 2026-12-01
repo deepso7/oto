@@ -297,7 +297,12 @@ fn oto1_chains_with_voice_enhancer_never_allocate() {
     audio.extend(std::iter::repeat_n(0.0, sr)); // digital silence: the skip path
     audio.extend(signal::noisy_speech(sr, 2));
     let blocks = [1usize, 64, 128, 333, 480, 512, 1024, 2048];
-    for model in [Model::Oto1Clean, Model::Oto1Isolate] {
+    for model in [
+        Model::Oto1Clean,
+        Model::Oto1Isolate,
+        Model::Oto1LiteClean,
+        Model::Oto1LiteIsolate,
+    ] {
         let mut chain = Chain::with_model(model).unwrap();
         chain.set_voice_preset(VoicePreset::Broadcast);
         chain.prime();

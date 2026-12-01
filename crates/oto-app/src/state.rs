@@ -63,7 +63,13 @@ pub const VOICE_PRESETS: [VoicePreset; 4] = VoicePreset::ALL;
 /// The Noise Cancellation model picker's rows (Settings), in the order offered. Only tiers in
 /// [`State::tiers`] show. [`Tier::Isolate`] is a mode, not one of these. Labels come from
 /// [`tier_name`].
-pub const TIERS: [Tier; 4] = [Tier::Standard, Tier::Max, Tier::Fast, Tier::Light];
+pub const TIERS: [Tier; 5] = [
+    Tier::Standard,
+    Tier::Lite,
+    Tier::Max,
+    Tier::Fast,
+    Tier::Light,
+];
 
 /// A Noise Cancellation tier's label in the model picker: the model this build runs for it
 /// ([`oto_engine::model_for`]), so Standard reads "Oto-1 Clean" with `oto1`, "DeepFilterNet3"
@@ -71,6 +77,7 @@ pub const TIERS: [Tier; 4] = [Tier::Standard, Tier::Max, Tier::Fast, Tier::Light
 pub fn tier_name(t: Tier) -> &'static str {
     match t {
         Tier::Standard => oto_engine::model_for(Tier::Standard).name(),
+        Tier::Lite => "Oto-1 Lite (lighter)",
         Tier::Max => "DPDFNet-2 (stronger)",
         Tier::Fast => "FastEnhancer-S (low delay)",
         Tier::Light => "RNNoise (low CPU)",

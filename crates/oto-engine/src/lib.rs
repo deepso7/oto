@@ -128,6 +128,8 @@ pub enum Strength {
 pub enum Tier {
     /// RNNoise: the app's Low CPU mode.
     Light,
+    /// Oto-1 Lite Clean: smaller, faster 374K-param inline model.
+    Lite,
     /// Oto-1 Clean (DeepFilterNet3 in builds without the `oto1` feature).
     #[default]
     Standard,

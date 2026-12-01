@@ -208,6 +208,19 @@ fn oto1_isolate_runs_inline_and_never_allocates() {
     inline_path_never_allocates(Model::Oto1Isolate);
 }
 
+/// Oto-1 Lite Clean and Isolate run inline with zero heap calls per frame.
+#[cfg(feature = "oto1")]
+#[test]
+fn oto1_lite_runs_inline_and_never_allocates() {
+    inline_path_never_allocates(Model::Oto1LiteClean);
+    assert!(
+        Chain::with_model(Model::Oto1LiteIsolate)
+            .unwrap()
+            .is_fail_closed()
+    );
+    inline_path_never_allocates(Model::Oto1LiteIsolate);
+}
+
 fn inline_path_never_allocates(model: Model) {
     let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(placement_for(model), Placement::Inline);

@@ -39,10 +39,13 @@ const button =
     <h1 class="text-3xl font-semibold tracking-tight">Oto-1 in an AudioWorklet</h1>
     <p class="mt-4 text-muted-foreground">
       The pure-Rust Oto-1 kernel compiled to <code>wasm32-unknown-unknown</code> (no wasm-bindgen, zero
-      imports) runs one 512-sample hop per four 128-sample render quanta inside the worklet. Pick random
-      benchmark weights, the trained Oto-1 Clean / Isolate models, or any <code>.otow</code> file. The Voice
-      Enhancer (presence-gated EQ, auto-gain and compression, then a −1 dBFS limiter) switches live and adds
-      no delay. Chain delay is 1024 samples (21.33 ms) plus the browser's own context and device latency.
+      imports) runs one 512-sample hop per four 128-sample render quanta inside the worklet. Pick
+      <strong>Oto-1 Lite Clean / Isolate</strong> (374K) for live browser mic use within the 2 ms
+      single-quantum budget, or try the full-size <strong>Oto-1 Clean / Isolate</strong> (1.1M Q8)
+      desktop models (which may trip the 2 ms overload guard on power-saving cores), random benchmark
+      weights, or any <code>.otow</code> file. The Voice Enhancer (presence-gated EQ, auto-gain and
+      compression, then a −1 dBFS limiter) switches live and adds no delay. Chain delay is 1024 samples
+      (21.33 ms) plus the browser's own context and device latency.
     </p>
 
     <fieldset class="mt-8 grid gap-4 rounded-lg border border-border p-4 sm:grid-cols-2 lg:grid-cols-3">
@@ -52,8 +55,10 @@ const button =
         <select id="model" class={control}>
           <option value="random-1">Random weights: Candidate A (DFN-style)</option>
           <option value="random-2">Random weights: Candidate B (FastEnhancer-style)</option>
-          <option value="oto1_clean">Oto-1 Clean (trained)</option>
-          <option value="oto1_isolate">Oto-1 Isolate (trained)</option>
+          <option value="oto1_lite_clean">Oto-1 Lite Clean (trained, live browser)</option>
+          <option value="oto1_lite_isolate">Oto-1 Lite Isolate (trained, live browser)</option>
+          <option value="oto1_clean">Oto-1 Clean (trained, 1.1M Q8)</option>
+          <option value="oto1_isolate">Oto-1 Isolate (trained, 1.1M Q8)</option>
           <option value="file">.otow file (pick below)</option>
         </select>
       </label>

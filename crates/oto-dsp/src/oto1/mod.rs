@@ -40,6 +40,12 @@ pub const EMBEDDED_CLEAN: &[u8] = include_bytes!("../../models/oto1_clean.otow")
 /// `models/oto1_isolate.otow` (MODELS.toml `oto1_isolate`). Native builds only.
 #[cfg(oto1_embedded)]
 pub const EMBEDDED_ISOLATE: &[u8] = include_bytes!("../../models/oto1_isolate.otow");
+/// `models/oto1_lite_clean.otow` (MODELS.toml `oto1_lite_clean`, compact 374K). Native builds only.
+#[cfg(oto1_embedded)]
+pub const EMBEDDED_LITE_CLEAN: &[u8] = include_bytes!("../../models/oto1_lite_clean.otow");
+/// `models/oto1_lite_isolate.otow` (MODELS.toml `oto1_lite_isolate`, compact 374K). Native builds only.
+#[cfg(oto1_embedded)]
+pub const EMBEDDED_LITE_ISOLATE: &[u8] = include_bytes!("../../models/oto1_lite_isolate.otow");
 
 /// Which network a `.otow` file holds (header `arch_id`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -178,6 +184,28 @@ impl Oto1 {
         let m = Self::from_otow(EMBEDDED_ISOLATE)?;
         if !m.is_isolating() {
             return Err("Oto-1 Isolate: embedded weights lack the Isolate flag".into());
+        }
+        Ok(m)
+    }
+
+    /// The shipped Oto-1 Lite Clean model (`models/oto1_lite_clean.otow`, compiled in): compact
+    /// 374K-param model for lower CPU usage. Native builds only.
+    #[cfg(oto1_embedded)]
+    pub fn embedded_lite_clean() -> Result<Self, String> {
+        let m = Self::from_otow(EMBEDDED_LITE_CLEAN)?;
+        if m.is_isolating() {
+            return Err("Oto-1 Lite Clean: embedded weights carry the Isolate flag".into());
+        }
+        Ok(m)
+    }
+
+    /// The shipped Oto-1 Lite Isolate model (`models/oto1_lite_isolate.otow`, compiled in):
+    /// compact 374K-param Voice Isolation model, fail-closed. Native builds only.
+    #[cfg(oto1_embedded)]
+    pub fn embedded_lite_isolate() -> Result<Self, String> {
+        let m = Self::from_otow(EMBEDDED_LITE_ISOLATE)?;
+        if !m.is_isolating() {
+            return Err("Oto-1 Lite Isolate: embedded weights lack the Isolate flag".into());
         }
         Ok(m)
     }
