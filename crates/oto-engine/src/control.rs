@@ -55,7 +55,7 @@ pub fn decide(enabled: bool, clients_active: bool, driver_installed: bool) -> Mo
 ///
 /// [`Tier::Lite`] is Oto-1 Lite Clean, [`Tier::Standard`] is Oto-1 Clean, and [`Tier::Isolate`]
 /// (Voice Isolation) is Oto-1 Isolate. All Oto-1 models are pure Rust with zero per-frame heap
-/// allocation and run inline inside the audio callback ([`crate::pipeline::placement_for`]).
+/// allocation and run inline inside the audio callback.
 pub fn model_for(tier: Tier) -> Model {
     match tier {
         Tier::Lite => Model::Oto1LiteClean,
@@ -95,8 +95,8 @@ const FALLBACK: Model = Model::Oto1LiteClean;
 enum Degraded {
     /// The model failed to load; silent until the tier changes.
     Load,
-    /// The worker starved or restarted; silent until it catches up.
-    Starved,
+    /// Inference hit an error; silent until it recovers.
+    Inference,
 }
 
 const TICK: Duration = Duration::from_millis(250);
@@ -145,8 +145,6 @@ pub(crate) struct Control<P: Platform> {
     failed: Option<Model>,
     /// The [`Event::Degraded`] being reported, if any.
     degraded: Option<Degraded>,
-    /// Starvations plus worker overflows seen at the last tick.
-    starved_seen: u64,
     /// The running streams have played bypassed (raw) audio since they started.
     ran_bypassed: bool,
     /// Runs on each poll while [`Self::mute_output`] waits for the output to fade (fault
@@ -184,7 +182,6 @@ impl<P: Platform> Control<P> {
             loader: Box::new(Chain::with_model),
             failed: None,
             degraded: None,
-            starved_seen: 0,
             ran_bypassed: false,
             mute_wait: None,
         }
@@ -268,10 +265,6 @@ impl<P: Platform> Control<P> {
         }
     }
 
-    fn starved_count(&self) -> u64 {
-        self.shared.starvations.load(Relaxed) + self.shared.worker_overflows.load(Relaxed)
-    }
-
     pub fn handle(&mut self, msg: Msg) {
         match msg {
             Msg::Cmd(c) => match c {
@@ -343,26 +336,15 @@ impl<P: Platform> Control<P> {
             .as_ref()
             .is_some_and(|k| k.model.is_isolating())
         {
-            // Fail-closed starvation or inference error is silence, not a leak, so tell the user.
-            let seen = self.starved_count();
-            let starved = self.shared.degraded.load(Relaxed) || seen != self.starved_seen;
-            let inf_failed = self.shared.inference_degraded.load(Relaxed);
-            self.starved_seen = seen;
-            if inf_failed {
+            // Fail-closed inference error is silence, not a leak, so tell the user.
+            if self.shared.inference_degraded.load(Relaxed) {
                 self.degrade(
-                    Degraded::Starved,
+                    Degraded::Inference,
                     "Voice Isolation hit an inference error; Oto Microphone is silent until it \
                      recovers (the raw mic is never passed through)"
                         .into(),
                 );
-            } else if starved {
-                self.degrade(
-                    Degraded::Starved,
-                    "Voice Isolation fell behind; Oto Microphone is silent until it catches up \
-                     (the raw mic is never passed through)"
-                        .into(),
-                );
-            } else if self.degraded == Some(Degraded::Starved) {
+            } else if self.degraded == Some(Degraded::Inference) {
                 self.undegrade();
             }
         }
@@ -382,10 +364,9 @@ impl<P: Platform> Control<P> {
             self.p.stop();
             self.shared.running.store(false, Relaxed);
             self.shared.model.store(encode_model(None), Relaxed);
-            self.shared.degraded.store(false, Relaxed);
             self.shared.inference_degraded.store(false, Relaxed);
         }
-        if self.degraded == Some(Degraded::Starved) {
+        if self.degraded == Some(Degraded::Inference) {
             self.undegrade();
         }
     }
@@ -590,9 +571,8 @@ impl<P: Platform> Control<P> {
                 self.shared.mute_output.store(false, Release);
                 return;
             }
-            // Voice Isolation is back on mid-call, but the worker and the rings still hold
-            // bypassed (raw) mic audio. Silence the output and rebuild the streams, so none of
-            // it plays.
+            // Voice Isolation is back on mid-call, but the ring still holds bypassed (raw) mic
+            // audio. Silence the output and rebuild the streams, so none of it plays.
             self.mute_output();
             self.stop();
         }
@@ -667,7 +647,6 @@ impl<P: Platform> Control<P> {
                 let s = &self.shared;
                 self.watch = (now, s.in_cycles.load(Relaxed), s.out_cycles.load(Relaxed));
                 self.load = (now, s.busy_ns.load(Relaxed));
-                self.starved_seen = self.starved_count();
             }
             Err(e) => {
                 self.error(e);
@@ -1706,7 +1685,7 @@ mod tests {
     }
 
     #[test]
-    fn voice_isolation_starvation_is_reported_degraded_then_recovered() {
+    fn voice_isolation_inference_error_is_reported_degraded_then_recovered() {
         let (mut c, rx) = ctl(
             Fake {
                 clients: true,
@@ -1726,20 +1705,21 @@ mod tests {
         advance(&c);
         c.tick(Instant::now());
         assert!(rx.try_iter().next().is_none());
-        c.shared.starvations.fetch_add(2, Relaxed);
+        c.shared.inference_degraded.store(true, Relaxed);
         advance(&c);
         c.tick(Instant::now());
+        c.shared.inference_degraded.store(false, Relaxed);
         advance(&c);
         c.tick(Instant::now());
         let ev: Vec<_> = rx.try_iter().collect();
         assert!(
-            matches!(&ev[..], [Event::Degraded(m), Event::DegradedCleared] if m.contains("fell behind")),
+            matches!(&ev[..], [Event::Degraded(m), Event::DegradedCleared] if m.contains("inference error")),
             "{ev:?}"
         );
-        // Non-isolating models do not report starvation as degraded (they fall back to dry).
+        // Non-isolating models do not report inference errors as degraded.
         c.handle(Msg::Cmd(Command::SetTier(Tier::Lite)));
         c.reconcile();
-        c.shared.starvations.fetch_add(2, Relaxed);
+        c.shared.inference_degraded.store(true, Relaxed);
         advance(&c);
         c.tick(Instant::now());
         assert!(!rx.try_iter().any(|e| matches!(e, Event::Degraded(_))));
@@ -1798,9 +1778,7 @@ mod tests {
             std::thread::JoinHandle<()>,
         )>,
         rec: Recording,
-        /// Where the next start puts the chain; `None` follows `placement_for`.
-        force: Option<crate::pipeline::Placement>,
-        placements: Vec<crate::pipeline::Placement>,
+        models: Vec<Model>,
     }
 
     impl Platform for Sim {
@@ -1820,11 +1798,9 @@ mod tests {
             use crate::pipeline::*;
             const IN: usize = 256;
             const OUT: usize = 128;
-            let placement = self.force.unwrap_or(placement_for(chain.model()));
-            self.placements.push(placement);
+            self.models.push(chain.model());
             let (prod, cons) = rtrb::RingBuffer::new(RING_CAPACITY);
-            let mut cap =
-                CaptureStage::with_placement(48_000.0, IN, chain, prod, shared.clone(), placement)?;
+            let mut cap = CaptureStage::new(48_000.0, chain, prod, shared.clone())?;
             let target = target_fill(IN, 48_000.0, OUT, 48_000.0);
             let mut out = OutputStage::new(cons, 48_000.0, target, shared.clone())?;
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1864,9 +1840,9 @@ mod tests {
         fn refresh(&mut self) {}
     }
 
-    /// Voice Isolation turned back on mid-call (bypass → on, same model, same mic): the worker
-    /// and the rings still hold bypassed raw mic audio from before the command. Past the 10 ms
-    /// mute fade, not one sample of it may reach the sink.
+    /// Voice Isolation turned back on mid-call (bypass → on, same model, same mic): the ring
+    /// still holds bypassed raw mic audio from before the command. Past the 10 ms mute fade, not
+    /// one sample of it may reach the sink.
     #[test]
     fn reenabling_voice_isolation_mid_call_plays_no_queued_raw_audio() {
         use crate::fault_check::{LEAK_THRESHOLD, silencer};
@@ -1896,16 +1872,16 @@ mod tests {
             .with_models(isolate_tiers, loader);
         c.reconcile();
         assert_eq!(running_model(&c), Some(Model::Oto1Isolate));
-        // Bypass mid-call (streams stay on Oto-1 Isolate) so bypassed raw audio fills the rings.
+        // Bypass mid-call (streams stay on Oto-1 Isolate) so bypassed raw audio fills the ring.
         c.handle(Msg::Cmd(Command::SetEnabled(false)));
         c.reconcile();
         assert_eq!(running_model(&c), Some(Model::Oto1Isolate));
         let play = Duration::from_millis(400);
         let wait_deadline = Instant::now() + Duration::from_secs(3);
         std::thread::sleep(play);
-        // On loaded CI VMs the initial worker priming + bypass ramp can take longer; wait until
-        // the trailing 100-block window actually has > 10_000 loud bypassed samples before
-        // re-enabling Voice Isolation.
+        // On loaded CI VMs the initial bypass ramp can take longer; wait until the trailing
+        // 100-block window actually has > 10_000 loud bypassed samples before re-enabling Voice
+        // Isolation.
         loop {
             let loud = {
                 let r = c.p.rec.lock().unwrap();
@@ -1927,7 +1903,7 @@ mod tests {
         c.reconcile();
         std::thread::sleep(play);
         c.stop();
-        assert_eq!(c.p.placements.len(), 2, "the streams were rebuilt");
+        assert_eq!(c.p.models.len(), 2, "the streams were rebuilt");
 
         let rec = c.p.rec.lock().unwrap();
         let before = rec[at.saturating_sub(100)..at]
@@ -1969,10 +1945,9 @@ mod tests {
 
     /// Plan 0001 step 5: a tier change during a call loads the new model while audio still
     /// plays, fades out over 10 ms, restarts and fades in. Measures the silent gap in both
-    /// directions (worker model ↔ inline model) and checks there is no click.
+    /// directions (Standard ↔ Lite) and checks there is no click.
     #[test]
     fn switching_models_mid_call_is_short_and_click_free() {
-        use crate::pipeline::Placement;
         let _rt = crate::REALTIME_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1995,20 +1970,11 @@ mod tests {
             Tier::Standard | Tier::Isolate => Model::Oto1Clean,
         };
         c.loader = Box::new(loads_anything);
-        let worker = |c: &mut Control<Sim>, on: bool| {
-            c.p.force = Some(if on {
-                Placement::Worker
-            } else {
-                Placement::Inline
-            });
-        };
         let play = Duration::from_millis(700);
-        worker(&mut c, true);
         c.reconcile();
         std::thread::sleep(play);
         let mut switches = Vec::new();
-        for (tier, to_worker) in [(Tier::Lite, false), (Tier::Standard, true)] {
-            worker(&mut c, to_worker);
+        for tier in [Tier::Lite, Tier::Standard] {
             let t = Instant::now();
             c.handle(Msg::Cmd(Command::SetTier(tier)));
             c.reconcile();
@@ -2017,8 +1983,8 @@ mod tests {
         }
         c.stop();
         assert_eq!(
-            c.p.placements,
-            [Placement::Worker, Placement::Inline, Placement::Worker]
+            c.p.models,
+            [Model::Oto1Clean, Model::Oto1LiteClean, Model::Oto1Clean]
         );
         // A stalled simulation thread would cause underruns or a far-behind resync, both hard
         // cuts that have nothing to do with switching.
@@ -2070,11 +2036,10 @@ mod tests {
             }
             eprintln!(
                 "switch {i}: control thread busy {:.1} ms (model load + fade + restart), \
-                 silent gap {:.1} ms, largest step {step:.4} at +{:.1} ms; starvations {}",
+                 silent gap {:.1} ms, largest step {step:.4} at +{:.1} ms",
                 took.as_secs_f64() * 1e3,
                 gap.as_secs_f64() * 1e3,
                 step_at.as_secs_f64() * 1e3,
-                c.shared.starvations.load(Relaxed),
             );
             assert!(gap < Duration::from_millis(500), "switch {i}: gap {gap:?}");
             assert!(gap > Duration::from_millis(5), "switch {i}: no gap at all?");

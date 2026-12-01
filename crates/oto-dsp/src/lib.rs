@@ -455,17 +455,16 @@ impl Denoiser for Stage {
 /// The full signal chain: high-pass (80 Hz) → denoise → voice enhancer → limiter (−1 dBFS).
 ///
 /// Mono, 48 kHz, any block size, in place. `process`, `set_enabled`, `set_max_attenuation_db`
-/// and `set_voice_preset` never allocate with RNNoise or Oto-1 (DeepFilterNet3's libDF/tract
-/// allocate inside inference). Construction and [`reset`](Self::reset) allocate.
+/// and `set_voice_preset` never allocate. Construction and [`reset`](Self::reset) allocate.
 ///
 /// - **High-pass**: 4th-order Butterworth at 80 Hz, zero latency.
 /// - **Denoise**: the model behind a [`FrameAdapter`]. Disabled = dry signal through a matching
-///   delay, so latency never changes and toggling crossfades over one 10 ms frame. Inference
-///   also stops after a few frames of exact digital silence.
-/// - **Strength**: [`set_max_attenuation_db`](Self::set_max_attenuation_db). DeepFilterNet3
-///   limits natively. RNNoise has no such control, so the chain mixes the aligned dry signal
-///   back in at `10^(-dB/20)`: noise is never pulled down by more than the limit, at the cost
-///   of also leaving that much of the noise's original colour.
+///   delay, so latency never changes and toggling crossfades over one frame. Inference also
+///   stops after a few frames of exact digital silence.
+/// - **Strength**: [`set_max_attenuation_db`](Self::set_max_attenuation_db). Mixes the aligned
+///   dry signal back in at `10^(-dB/20)` (unless the model limits natively or fails closed):
+///   noise is never pulled down by more than the limit, at the cost of also leaving that much
+///   of the noise's original colour.
 /// - **Voice enhancer**: [`VoiceEnhancer`], off by default
 ///   ([`set_voice_preset`](Self::set_voice_preset)). EQ, auto-gain gated by the model's target
 ///   presence (Oto-1) or by level, and a gentle compressor. Zero latency.
@@ -530,8 +529,8 @@ impl Chain {
     }
 
     /// Whether this chain fails closed ([`Model::is_isolating`]): while enabled, the raw input
-    /// never reaches the output. Callers that buffer around the chain (the engine's DSP
-    /// worker) must then fill gaps with silence, not with the dry signal.
+    /// never reaches the output. Callers that buffer around the chain must then fill gaps with
+    /// silence, not with the dry signal.
     pub fn is_fail_closed(&self) -> bool {
         self.denoise.denoiser().fail_closed
     }
@@ -599,14 +598,12 @@ impl Chain {
         self.denoise.latency()
     }
 
-    /// Do this thread's one-time setup now, so later `process` calls on it never allocate.
+    /// Do this thread's one-time warm-up now, before audio flows.
     ///
-    /// `nnnoiseless` caches its FFT plans and scratch buffers per thread, so the first model
-    /// frame on any new thread allocates (and plans FFTs, ~1 ms). Call this once on the thread
-    /// that will run [`process`](Self::process), before audio flows, e.g. at the top of the
-    /// first audio callback or when a dedicated DSP thread starts. It runs the model on one
-    /// frame of silence, which right after construction or `reset` changes nothing audible;
-    /// mid-stream it would drop a frame of the model's history, so do not call it per callback.
+    /// Runs the model on one frame of silence so caches and any lazy per-thread state are ready
+    /// before realtime callbacks begin. Right after construction or `reset` this changes nothing
+    /// audible; mid-stream it would drop a frame of the model's history, so do not call it per
+    /// callback.
     pub fn prime(&mut self) {
         let stage = self.denoise.denoiser_mut();
         let n = stage.wet_buf.len();

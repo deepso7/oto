@@ -2,11 +2,11 @@
 //!
 //! The check runs for the model this build's [`Tier::Isolate`] resolves to ([`model_for`]):
 //! Oto-1 Isolate. Every case drives the real realtime path — [`CaptureStage`] (running the
-//! chain inline via [`placement_for`]), [`OutputStage`] and, for mode switches, the real
-//! control thread logic — with loud speech-like audio (−12 dBFS peak) standing in for the TV
-//! or a colleague, injects one fault and counts what reaches the output:
+//! chain inline), [`OutputStage`] and, for mode switches, the real control thread logic — with
+//! loud speech-like audio (−12 dBFS peak) standing in for the TV or a colleague, injects one
+//! fault and counts what reaches the output:
 //!
-//! | case | injected fault (inline placement, Oto-1) |
+//! | case | injected fault (Oto-1 inline) |
 //! |---|---|
 //! | `startup` | streams start: the model warms up |
 //! | `starvation` | capture callbacks stall; the output underruns |
@@ -14,9 +14,6 @@
 //! | `inference_error` | the real model's inferences fail (see below) |
 //! | `load_failure` | Voice Isolation fails to load while a non-isolating model runs |
 //! | `mode_switch_preload` | Voice Isolation loads (slowly) while a non-isolating model runs |
-//!
-//! Inline, there is no worker to starve or flush: the capture callback runs the model itself,
-//! so its stalls are whole-path stalls.
 //!
 //! Oto-1's pure-Rust kernel has no runtime error path (no allocation, no OS calls), so a
 //! wrapper around the real model makes injected failed frames behave by contract (silence,
@@ -41,15 +38,13 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
 
 use oto_dsp::{Chain, Denoiser, Model};
 use rtrb::RingBuffer;
 
 use crate::control::{Control, model_for};
 use crate::pipeline::{
-    CaptureStage, OutputStage, Placement, RING_CAPACITY, STOP_FADE_S, Shared, decode_model,
-    placement_for, target_fill,
+    CaptureStage, OutputStage, RING_CAPACITY, STOP_FADE_S, Shared, decode_model, target_fill,
 };
 use crate::platform::Platform;
 use crate::{Command, Event, InputDevice, Levels, Settings, Strength, Tier};
@@ -92,10 +87,6 @@ impl Target {
             _ => return None,
         })
     }
-
-    fn inline(self) -> bool {
-        placement_for(self.model) == Placement::Inline
-    }
 }
 
 /// The isolating model `oto fault-check` checks in this build: what [`Tier::Isolate`] resolves
@@ -125,7 +116,6 @@ pub const LEAK_FRAME: usize = 480;
 const RATE: f64 = 48_000.0;
 /// Device block for both simulated streams (5.3 ms).
 const BLOCK: usize = 256;
-const WAIT: Duration = Duration::from_secs(10);
 
 /// One case at one strength.
 #[derive(Clone, Debug, PartialEq)]
@@ -141,7 +131,7 @@ pub struct CaseResult {
     /// Output samples checked.
     pub checked_samples: u64,
     /// What stood in for Voice Isolation: `"silencer"` (perfect isolator), or the real model
-    /// (`"nearfield"`, `"oto1_isolate"`).
+    /// (`"oto1_isolate"`, `"oto1_lite_isolate"`).
     pub isolator: &'static str,
 }
 
@@ -232,10 +222,8 @@ fn run_case(
 ) -> Result<CaseResult, String> {
     let mut r = match case {
         "startup" => startup(t, strength),
-        "starvation" if t.inline() => capture_stall(t, strength, 3),
-        "starvation" => worker_stall(t, strength, 3, false),
-        "overflow_flush" if t.inline() => output_stall(t, strength),
-        "overflow_flush" => worker_stall(t, strength, RING_CAPACITY / BLOCK + 16, true),
+        "starvation" => capture_stall(t, strength, 3),
+        "overflow_flush" => output_stall(t, strength),
         "inference_error" => inference_error(t, strength),
         "load_failure" => mode_switch(t, strength, false),
         "mode_switch_preload" => mode_switch(t, strength, true),
@@ -276,10 +264,7 @@ impl Denoiser for Silencer {
     fn process_frame(&mut self, _input: &[f32], output: &mut [f32]) {
         output.fill(0.0);
     }
-    fn set_max_attenuation_db(&mut self, _db: f32) -> bool {
-        true
-    }
-    /// Fails like Nearfield does: silence (which is what it outputs anyway).
+    /// Fails closed to silence (which is what it outputs anyway).
     fn inject_fault(&mut self, _frames: u32) -> bool {
         true
     }
@@ -433,7 +418,7 @@ struct Rig {
 impl Rig {
     fn new(chain: Chain, shared: &Arc<Shared>) -> Result<Self, String> {
         let (prod, cons) = RingBuffer::new(RING_CAPACITY);
-        let cap = CaptureStage::new(RATE, BLOCK, chain, prod, shared.clone())?;
+        let cap = CaptureStage::new(RATE, chain, prod, shared.clone())?;
         let target = target_fill(BLOCK, RATE, BLOCK, RATE);
         let out = OutputStage::new(cons, RATE, target, shared.clone())?;
         Ok(Self { cap, out })
@@ -448,13 +433,9 @@ impl Rig {
         self.cap.process(BLOCK, 0);
     }
 
-    /// One capture callback of `src` from `*pos`, then one output callback into `out`. With
-    /// `wait`, lets the worker finish first (no accidental starvation).
-    fn step(&mut self, src: &[f32], pos: &mut usize, wait: bool, out: &mut [f32]) {
+    /// One capture callback of `src` from `*pos`, then one output callback into `out`.
+    fn step(&mut self, src: &[f32], pos: &mut usize, out: &mut [f32]) {
         self.capture(src, pos);
-        if wait {
-            self.cap.wait_worker_idle(WAIT);
-        }
         self.out.render(out);
     }
 }
@@ -465,7 +446,7 @@ fn startup(t: Target, strength: Strength) -> Result<CaseResult, String> {
     let mut rig = Rig::new(silencer_for(t), &sh)?;
     let (mut pos, mut buf, mut leaks) = (0, [0.0f32; BLOCK], Leaks::default());
     for _ in 0..400 {
-        rig.step(&src, &mut pos, true, &mut buf);
+        rig.step(&src, &mut pos, &mut buf);
         leaks.feed(&buf);
     }
     if sh.underruns.load(Relaxed) > 1 {
@@ -474,57 +455,19 @@ fn startup(t: Target, strength: Strength) -> Result<CaseResult, String> {
     Ok(leaks.result(0, "silencer"))
 }
 
-/// Stops the worker for `blocks` capture blocks mid-stream, then lets it catch up.
-fn worker_stall(
-    t: Target,
-    strength: Strength,
-    blocks: usize,
-    overflow: bool,
-) -> Result<CaseResult, String> {
-    let sh = shared(strength);
-    let src = background(3.0);
-    let mut rig = Rig::new(silencer_for(t), &sh)?;
-    if rig.cap.placement() != Placement::Worker {
-        return Err("the chain is not on the DSP worker".into());
-    }
-    let (mut pos, mut buf, mut leaks) = (0, [0.0f32; BLOCK], Leaks::default());
-    for b in 0..(300 + blocks) {
-        let stalled = (150..150 + blocks).contains(&b);
-        rig.cap.fault_pause_worker(stalled);
-        rig.step(&src, &mut pos, !stalled, &mut buf);
-        leaks.feed(&buf);
-    }
-    let (starved, ovf) = (
-        sh.starvations.load(Relaxed),
-        sh.worker_overflows.load(Relaxed),
-    );
-    if starved == 0 || (overflow && ovf == 0) {
-        return Err(format!(
-            "fault did not happen ({starved} starvations, {ovf} overflows)"
-        ));
-    }
-    if sh.degraded.load(Relaxed) {
-        return Err("still degraded after the worker caught up".into());
-    }
-    Ok(leaks.result(0, "silencer"))
-}
-
-/// Inline: capture callbacks stop for `blocks` blocks while the output keeps playing (it
-/// underruns), then resume.
+/// Capture callbacks stop for `blocks` blocks while the output keeps playing (it underruns),
+/// then resume.
 fn capture_stall(t: Target, strength: Strength, blocks: usize) -> Result<CaseResult, String> {
     let sh = shared(strength);
     let src = background(3.0);
     let mut rig = Rig::new(silencer_for(t), &sh)?;
-    if rig.cap.placement() != Placement::Inline {
-        return Err("the chain is not inline".into());
-    }
     let (mut pos, mut buf, mut leaks) = (0, [0.0f32; BLOCK], Leaks::default());
     let before = sh.underruns.load(Relaxed);
     for b in 0..(300 + blocks) {
         if (150..150 + blocks).contains(&b) {
             rig.out.render(&mut buf);
         } else {
-            rig.step(&src, &mut pos, true, &mut buf);
+            rig.step(&src, &mut pos, &mut buf);
         }
         leaks.feed(&buf);
     }
@@ -535,22 +478,19 @@ fn capture_stall(t: Target, strength: Strength, blocks: usize) -> Result<CaseRes
     Ok(leaks.result(0, "silencer"))
 }
 
-/// Inline: the output stops while capture keeps producing until the ring overflows, then
-/// resumes (and resyncs).
+/// The output stops while capture keeps producing until the ring overflows, then resumes (and
+/// resyncs).
 fn output_stall(t: Target, strength: Strength) -> Result<CaseResult, String> {
     let sh = shared(strength);
     let src = background(4.0);
     let mut rig = Rig::new(silencer_for(t), &sh)?;
-    if rig.cap.placement() != Placement::Inline {
-        return Err("the chain is not inline".into());
-    }
     let blocks = RING_CAPACITY / BLOCK + 16;
     let (mut pos, mut buf, mut leaks) = (0, [0.0f32; BLOCK], Leaks::default());
     for b in 0..(300 + blocks) {
         if (150..150 + blocks).contains(&b) {
             rig.capture(&src, &mut pos);
         } else {
-            rig.step(&src, &mut pos, true, &mut buf);
+            rig.step(&src, &mut pos, &mut buf);
             leaks.feed(&buf);
         }
     }
@@ -619,7 +559,7 @@ impl SimState {
         let mut buf = [0.0f32; BLOCK];
         for _ in 0..blocks {
             match &mut self.rig {
-                Some(r) => r.step(&self.src, &mut self.pos, true, &mut buf),
+                Some(r) => r.step(&self.src, &mut self.pos, &mut buf),
                 // No streams: the driver plays silence on Oto Microphone.
                 None => buf.fill(0.0),
             }
@@ -862,7 +802,6 @@ mod tests {
     /// Oto-1 Isolate: the chain runs inline, so stalls are capture and output stalls.
     #[test]
     fn every_fault_case_fails_closed_oto1_isolate() {
-        assert_eq!(placement_for(Model::Oto1Isolate), Placement::Inline);
         let report = assert_fails_closed(Model::Oto1Isolate);
         assert!(report.to_json().starts_with("{\"model\":\"oto1_isolate\""));
         for c in report.cases.iter().filter(|c| c.case == "inference_error") {
@@ -873,7 +812,6 @@ mod tests {
     /// Oto-1 Lite Isolate: same inline fail-closed guarantees for the compact 374K model.
     #[test]
     fn every_fault_case_fails_closed_oto1_lite_isolate() {
-        assert_eq!(placement_for(Model::Oto1LiteIsolate), Placement::Inline);
         let report = assert_fails_closed(Model::Oto1LiteIsolate);
         assert!(
             report
@@ -922,29 +860,21 @@ mod tests {
         assert!(!f.last_frame_failed());
     }
 
-    /// The harness is sensitive: the same faults with a chain that does not fail closed (the
-    /// perfect isolator reported as a noise model, placed on the worker) leak the raw mic.
+    /// The harness is sensitive: a chain that does not fail closed (the perfect isolator reported
+    /// as a noise model, which mixes in the strength dry floor) is caught leaking raw mic audio.
     #[test]
     fn non_fail_closed_chain_is_caught_leaking() {
-        let sh = shared(Strength::Balanced);
+        let sh = shared(Strength::Light);
         let src = background(2.0);
         let silencer = Silencer {
             frame: 512,
             latency: 512,
         };
         let chain = Chain::with_denoiser(Model::Oto1Clean, Box::new(silencer));
-        let (prod, cons) = RingBuffer::new(RING_CAPACITY);
-        let cap =
-            CaptureStage::with_placement(RATE, BLOCK, chain, prod, sh.clone(), Placement::Worker)
-                .unwrap();
-        let target = target_fill(BLOCK, RATE, BLOCK, RATE);
-        let out = OutputStage::new(cons, RATE, target, sh.clone()).unwrap();
-        let mut rig = Rig { cap, out };
+        let mut rig = Rig::new(chain, &sh).unwrap();
         let (mut pos, mut buf, mut leaks) = (0, [0.0f32; BLOCK], Leaks::default());
-        for b in 0..300 {
-            let stalled = (150..153).contains(&b);
-            rig.cap.fault_pause_worker(stalled);
-            rig.step(&src, &mut pos, !stalled, &mut buf);
+        for _ in 0..300 {
+            rig.step(&src, &mut pos, &mut buf);
             leaks.feed(&buf);
         }
         let r = leaks.result(0, "silencer");

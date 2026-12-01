@@ -650,15 +650,6 @@ fn run(a: Args) -> Result<(), String> {
                     callback_times(&s.capture),
                     callback_times(&s.output),
                 );
-                if s.worker.callbacks > 0 {
-                    // DeepFilterNet3 runs on the worker thread (design B in docs/plans/0001).
-                    print!(
-                        "worker {} starved {} ovf {} ",
-                        callback_times(&s.worker),
-                        s.starvations,
-                        s.worker_overflows,
-                    );
-                }
                 line_shown = true;
                 let _ = std::io::stdout().flush();
             }
@@ -889,18 +880,12 @@ fn stats_json(s: &oto_engine::Stats) -> Json {
         .num32("estimated_latency_ms", s.estimated_latency_ms)
         .num32("ring_fill_ms", s.ring_fill_ms)
         .num32("ring_target_ms", s.ring_target_ms)
-        .num32("worker_reserve_ms", s.worker_reserve_ms)
-        .bool("worker_realtime", s.worker_realtime)
-        .bool("worker_workgroup", s.worker_workgroup)
         .sint("drift_ppm", s.drift_ppm as i64)
         .int("underruns", s.underruns)
         .int("resyncs", s.resyncs)
         .int("overflows", s.overflows)
-        .int("starvations", s.starvations)
-        .int("worker_overflows", s.worker_overflows)
         .obj("capture", callback_json(&s.capture))
         .obj("output", callback_json(&s.output))
-        .obj("worker", callback_json(&s.worker))
 }
 
 /// Engine errors and model fallbacks seen while a measurement ran.
@@ -1034,13 +1019,6 @@ fn latency(a: Args) -> Result<(), String> {
         s.resyncs,
         s.estimated_latency_ms
     );
-    if s.worker.callbacks > 0 {
-        println!(
-            "worker {}, starved {}",
-            callback_detail(&s.worker),
-            s.starvations
-        );
-    }
     r.check()
 }
 
@@ -1129,12 +1107,9 @@ fn bench_live(a: Args) -> Result<(), String> {
         );
         println!("capture {}", callback_detail(&s.capture));
         println!("output  {}", callback_detail(&s.output));
-        if s.worker.callbacks > 0 {
-            println!("worker  {}", callback_detail(&s.worker));
-        }
         println!(
-            "starvations {}, worker overflows {}, underruns {}, resyncs {}",
-            s.starvations, s.worker_overflows, s.underruns, s.resyncs
+            "underruns {}, resyncs {}, overflows {}",
+            s.underruns, s.resyncs, s.overflows
         );
     }
     if s.capture.callbacks == 0 {
