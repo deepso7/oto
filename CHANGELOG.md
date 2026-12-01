@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.8](https://github.com/deepso7/oto/compare/v0.0.7...v0.0.8) - 2026-12-01
+
+### Added
+
+- *(oto1)* upgrade default Oto-1 to Path A+ Q8 (0.29 leak) and keep compact models as Oto-1 Lite ([#37](https://github.com/deepso7/oto/pull/37))
+- *(web)* initialize Blume site for tryo.to and fold in WASM demo ([#34](https://github.com/deepso7/oto/pull/34))
+- *(oto1)* add .otow Q8 weight packing and Path A+ training recipe ([#33](https://github.com/deepso7/oto/pull/33))
+- *(dsp)* boost Voice Enhancer loudness and tighten speech lock-on ([#31](https://github.com/deepso7/oto/pull/31))
+
+### Other
+
+- ship pure-Rust Oto-1 only, cutting app size from 67 MB to 25 MB ([#38](https://github.com/deepso7/oto/pull/38))
+
 ## [0.0.7](https://github.com/deepso7/oto/compare/v0.0.6...v0.0.7) - 2026-11-30
 
 ### Added
