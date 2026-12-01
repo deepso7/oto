@@ -79,7 +79,6 @@ max_bench_cpu_percent = 5.0
 min_bench_realtime_factor = 20.0
 max_bench_p999_us = 2000.0
 max_live_deadline_misses = 0
-max_live_starvations = 0
 
 [models.oto1_isolate]
 # Oto-1 Isolate (Voice Isolation, Isolate tier, fail-closed). Inline, same kernel and delay as
@@ -91,7 +90,6 @@ max_bench_cpu_percent = 5.0
 min_bench_realtime_factor = 20.0
 max_bench_p999_us = 2000.0
 max_live_deadline_misses = 0
-max_live_starvations = 0
 
 [models.oto1_lite_clean]
 # Oto-1 Lite Clean (compact 374K-param model, Lite tier). Inline in the capture callback, 0 heap
@@ -103,7 +101,6 @@ max_bench_cpu_percent = 5.0
 min_bench_realtime_factor = 20.0
 max_bench_p999_us = 2000.0
 max_live_deadline_misses = 0
-max_live_starvations = 0
 
 [models.oto1_lite_isolate]
 # Oto-1 Lite Isolate (compact 374K-param Voice Isolation, fail-closed). Inline, same kernel and
@@ -115,7 +112,6 @@ max_bench_cpu_percent = 5.0
 min_bench_realtime_factor = 20.0
 max_bench_p999_us = 2000.0
 max_live_deadline_misses = 0
-max_live_starvations = 0
 
 # ---------------------------------------------------------------------------------------------
 # Voice Isolation (Phase 2). Fault injection and healthy-inference quality are separate gates.

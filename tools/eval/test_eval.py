@@ -350,7 +350,7 @@ class GateTests(unittest.TestCase):
             self.assertEqual(m["max_macos_e2e_latency_ms"], bars["max_macos_e2e_latency_ms"], key)
             self.assertEqual(m["max_bench_cpu_percent"], bars["max_bench_cpu_percent"], key)
             self.assertEqual((m["max_linux_e2e_latency_ms"], m["min_bench_realtime_factor"], m["max_bench_p999_us"]), (35.0, 20.0, 2000.0), key)
-            self.assertEqual((m["max_live_deadline_misses"], m["max_live_starvations"]), (0, 0), key)
+            self.assertEqual(m["max_live_deadline_misses"], 0, key)
 
     def test_voice_isolation_gates(self):
         vi = self.gates["voice_isolation"]
@@ -445,7 +445,6 @@ class ModelsManifestTests(unittest.TestCase):
         for key, spec in m.items():
             self.assertTrue(spec["ship_in_release"], key)
             self.assertEqual((spec["license_code"], spec["license_weights"], spec["frame_samples"], spec["latency_samples"]), ("MIT OR Apache-2.0", "MIT OR Apache-2.0", 512, 512), key)
-            self.assertEqual(spec["placement"], "inline", key)
             self.assertNotIn("unstated", spec["license_weights"], key)
         self.assertEqual((m["oto1_clean"]["cli_model"], m["oto1_clean"]["cli_tier"]), ("oto1-clean", "standard"))
         self.assertEqual((m["oto1_isolate"]["cli_model"], m["oto1_isolate"]["cli_tier"]), ("oto1-isolate", "isolate"))
@@ -481,9 +480,9 @@ class BenchParseTests(unittest.TestCase):
 
     def test_live_bench_json(self):
         cb = lambda p99, misses: {"callbacks": 100, "period_us": 5333, "p50_us": 100, "p99_us": p99, "p999_us": p99 + 50, "max_us": p99 + 100, "first_us": 900, "deadline_misses": misses}
-        obj = {"tier": "standard", "strength": "balanced", "denoise": True, "seconds": 5, "cpu_percent": 3.1, "errors": [], "notices": [], "stats": {"running": True, "stream_starts": 1, "model": "Oto-1 Clean", "estimated_latency_ms": 36.0, "underruns": 0, "resyncs": 0, "overflows": 0, "starvations": 0, "worker_overflows": 0, "capture": cb(200, 0), "output": cb(150, 1), "worker": {"callbacks": 0, "period_us": 0, "p50_us": 0, "p99_us": 0, "p999_us": 0, "max_us": 0, "first_us": 0, "deadline_misses": 0}}}
+        obj = {"tier": "standard", "strength": "balanced", "denoise": True, "seconds": 5, "cpu_percent": 3.1, "errors": [], "notices": [], "stats": {"running": True, "stream_starts": 1, "model": "Oto-1 Clean", "estimated_latency_ms": 36.0, "underruns": 0, "resyncs": 0, "overflows": 0, "capture": cb(200, 0), "output": cb(150, 1)}}
         m = harness.parse_bench_json(json.dumps(obj))
-        self.assertEqual((m["live_deadline_misses"], m["bench_cpu_percent"], m["live_starvations"], m["live_restarts"]), (1, 3.1, 0, 0))
+        self.assertEqual((m["live_deadline_misses"], m["bench_cpu_percent"], m["live_restarts"]), (1, 3.1, 0))
         m.pop("raw")
         spec = harness.load_models(REPO / "MODELS.toml")["oto1_clean"]
         gates = harness.load_toml(HERE / "gates.toml")
@@ -547,7 +546,7 @@ class BenchParseTests(unittest.TestCase):
             "ok": True,
             "errors": [],
             "notices": [],
-            "stats": {"running": True, "stream_starts": 1, "model": "Oto-1 Clean", "underruns": 0, "resyncs": 0, "overflows": 0, "starvations": 0, "worker_overflows": 0, "capture": cb(), "output": cb()},
+            "stats": {"running": True, "stream_starts": 1, "model": "Oto-1 Clean", "underruns": 0, "resyncs": 0, "overflows": 0, "capture": cb(), "output": cb()},
         }
         models = harness.load_models(REPO / "MODELS.toml")
         gates = harness.load_toml(HERE / "gates.toml")
@@ -560,12 +559,6 @@ class BenchParseTests(unittest.TestCase):
         no_str = json.loads(json.dumps(obj))
         del no_str["strength"]
         self.assertIn("latency_strength", {c["gate"] for c in harness.evaluate_latency_report(no_str, models, gates)["checks"] if c["status"] == "fail"})
-
-        # S2: removing stats.worker from a worker-placed model must fail.
-        worker_models = copy.deepcopy(models)
-        worker_models["oto1_clean"].raw["placement"] = "worker"
-        nw_row = harness.evaluate_latency_report(obj, worker_models, gates, profile="voice_isolation.opt_in")
-        self.assertIn("live_worker_active", {c["gate"] for c in nw_row["checks"] if c["status"] == "fail"})
 
         # S12: profile ceiling must not loosen a stricter model ceiling (40 ms vs profile 65 ms).
         slow = json.loads(json.dumps(obj))

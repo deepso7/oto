@@ -37,7 +37,6 @@ sample_rate = 48000
 frame_samples = 512
 latency_samples = 512
 runtime = "oto-dsp oto1 kernel (pure Rust, no dependencies)"
-placement = "inline"                 # allocation-free process_frame: runs inside the audio callback
 architectures = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 
 [models.oto1_isolate]
@@ -63,7 +62,6 @@ sample_rate = 48000
 frame_samples = 512
 latency_samples = 512
 runtime = "oto-dsp oto1 kernel (pure Rust, no dependencies)"
-placement = "inline"
 fail_closed = true                   # Voice Isolation: silence, never the raw mic or another model
 architectures = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 
@@ -90,7 +88,6 @@ sample_rate = 48000
 frame_samples = 512
 latency_samples = 512
 runtime = "oto-dsp oto1 kernel (pure Rust, no dependencies)"
-placement = "inline"                 # allocation-free process_frame: runs inside the audio callback
 architectures = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 
 [models.oto1_lite_isolate]
@@ -115,6 +112,5 @@ sample_rate = 48000
 frame_samples = 512
 latency_samples = 512
 runtime = "oto-dsp oto1 kernel (pure Rust, no dependencies)"
-placement = "inline"
 fail_closed = true                   # Voice Isolation: silence, never the raw mic or another model
 architectures = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]

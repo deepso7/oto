@@ -1029,7 +1029,7 @@ BENCH_KEYS = {
     "bench_cpu_percent": ("cpu_percent",),
     "bench_latency_samples": ("latency_samples",),
 }
-STREAMS = ("capture", "output", "worker")
+STREAMS = ("capture", "output")
 
 
 def _num(v) -> bool:
@@ -1057,7 +1057,7 @@ def _last_json_object(text: str) -> dict:
 def parse_bench_json(text: str) -> dict:
     """Metrics from the last JSON object printed by `oto bench --json` (offline: one chain call
     per 10 ms block) or `oto bench --live --json` (the real engine: per-stream callback timing
-    under `stats.capture|output|worker`, deadline misses, starvations, overflows, xruns).
+    under `stats.capture|output`, deadline misses, overflows, xruns).
     The parsed object is kept under `raw`."""
     obj = _last_json_object(text)
     out: dict = {"raw": obj}
@@ -1083,7 +1083,7 @@ def parse_bench_json(text: str) -> dict:
                 misses_complete = False
         if active_streams > 0 and misses_complete:
             out["live_deadline_misses"] = misses
-        for k in ("starvations", "worker_overflows", "underruns", "resyncs", "overflows"):
+        for k in ("underruns", "resyncs", "overflows"):
             if _num(stats.get(k)):
                 out[f"live_{k}"] = stats[k]
         if _num(stats.get("stream_starts")) and stats["stream_starts"] > 0:
@@ -1112,17 +1112,14 @@ LIVE_HARD_GATES = {
     "max_live_underruns": 0,
     "max_live_resyncs": 0,
     "max_live_overflows": 0,
-    "max_live_worker_overflows": 0,
     "max_live_restarts": 0,
 }
 
 LIVE_REQUIRED_COUNTERS = (
     "live_deadline_misses",
-    "live_starvations",
     "live_overflows",
     "live_underruns",
     "live_resyncs",
-    "live_worker_overflows",
     "live_restarts",
     "live_errors",
     "live_fallbacks",
@@ -1155,8 +1152,6 @@ def bench_checks(metrics: dict, m: ModelSpec, gates: dict, live: bool) -> list[d
         for stream in ("capture", "output"):
             if (metrics.get(f"live_{stream}_callbacks") or 0) <= 0:
                 checks.append({"gate": f"live_{stream}_active", "metric": f"live_{stream}_callbacks", "op": "min", "threshold": 1, "value": metrics.get(f"live_{stream}_callbacks", 0), "status": "fail"})
-        if m.raw.get("placement") == "worker" and (metrics.get("live_worker_callbacks") or 0) <= 0:
-            checks.append({"gate": "live_worker_active", "metric": "live_worker_callbacks", "op": "min", "threshold": 1, "value": metrics.get("live_worker_callbacks", 0), "status": "fail"})
         return checks
     g = model_gates(gates, m.key, ("min_bench_", "max_bench_"))
     if "bench_latency_samples" in metrics:
@@ -1240,7 +1235,7 @@ def evaluate_latency_report(obj: dict, all_models: dict[str, ModelSpec], gates: 
             metrics["live_deadline_misses"] = misses
         if _num(stats.get("stream_starts")) and stats["stream_starts"] > 0:
             metrics["live_restarts"] = max(0, int(stats["stream_starts"]) - 1)
-        for k in ("starvations", "worker_overflows", "underruns", "resyncs", "overflows"):
+        for k in ("underruns", "resyncs", "overflows"):
             if _num(stats.get(k)):
                 metrics[f"live_{k}"] = stats[k]
 
@@ -1264,8 +1259,6 @@ def evaluate_latency_report(obj: dict, all_models: dict[str, ModelSpec], gates: 
     for stream in ("capture", "output"):
         if (metrics.get(f"live_{stream}_callbacks") or 0) <= 0:
             checks.append({"gate": f"live_{stream}_active", "metric": f"live_{stream}_callbacks", "op": "min", "threshold": 1, "value": metrics.get(f"live_{stream}_callbacks", 0), "status": "fail"})
-    if spec is not None and spec.raw.get("placement") == "worker" and (metrics.get("live_worker_callbacks") or 0) <= 0:
-        checks.append({"gate": "live_worker_active", "metric": "live_worker_callbacks", "op": "min", "threshold": 1, "value": metrics.get("live_worker_callbacks", 0), "status": "fail"})
 
     g: dict = dict(LIVE_HARD_GATES)
     if spec is not None:
@@ -1443,20 +1436,19 @@ def markdown(report: dict) -> str:
             L += ["", f"Same-ASR head-to-head, one configuration for every row and the raw input: `{json.dumps(meta['asr'])}`."]
     bench = [r for r in report["results"] if r["suite"] == "bench"]
     if bench:
-        L += ["", "## Bench (`oto bench --json`)", "", "| Model | p50 µs | p99 µs | p99.9 µs | max µs | RTF | CPU % | Deadline misses | Starvations | Result |", "|---|---|---|---|---|---|---|---|---|---|"]
+        L += ["", "## Bench (`oto bench --json`)", "", "| Model | p50 µs | p99 µs | p99.9 µs | max µs | RTF | CPU % | Deadline misses | Result |", "|---|---|---|---|---|---|---|---|---|"]
         for r in bench:
             m = dict(r["metrics"])
-            if r.get("live"):  # the stream that does the model's work: worker if it ran, else capture
-                src = "worker" if "live_worker_p50_us" in m else "capture"
+            if r.get("live"):
                 for k in ("p50", "p99", "p999", "max"):
-                    m[f"bench_{k}_us"] = m.get(f"live_{src}_{k}_us")
-            L.append(f"| {r['model']}{' (live)' if r.get('live') else ''} | {_fmt(m.get('bench_p50_us'))} | {_fmt(m.get('bench_p99_us'))} | {_fmt(m.get('bench_p999_us'))} | {_fmt(m.get('bench_max_us'))} | {_fmt(m.get('bench_realtime_factor'), 0)} | {_fmt(m.get('bench_cpu_percent'), 2)} | {_fmt(m.get('live_deadline_misses'), 0)} | {_fmt(m.get('live_starvations'), 0)} | {_verdict(r['checks'])} |")
+                    m[f"bench_{k}_us"] = m.get(f"live_capture_{k}_us")
+            L.append(f"| {r['model']}{' (live)' if r.get('live') else ''} | {_fmt(m.get('bench_p50_us'))} | {_fmt(m.get('bench_p99_us'))} | {_fmt(m.get('bench_p999_us'))} | {_fmt(m.get('bench_max_us'))} | {_fmt(m.get('bench_realtime_factor'), 0)} | {_fmt(m.get('bench_cpu_percent'), 2)} | {_fmt(m.get('live_deadline_misses'), 0)} | {_verdict(r['checks'])} |")
     lat = [r for r in report["results"] if r["suite"] == "latency"]
     if lat:
-        L += ["", "## Latency (`oto latency --stimulus speech --json`)", "", "| Model | Median ms | p95 ms | Detected / Expected | Miss rate | Deadline misses | Starvations | Result |", "|---|---|---|---|---|---|---|---|"]
+        L += ["", "## Latency (`oto latency --stimulus speech --json`)", "", "| Model | Median ms | p95 ms | Detected / Expected | Miss rate | Deadline misses | Result |", "|---|---|---|---|---|---|---|"]
         for r in lat:
             m = r["metrics"]
-            L.append(f"| {r['model']} | {_fmt(m.get('median_ms'))} | {_fmt(m.get('p95_ms'))} | {m.get('detected', '–')} / {m.get('expected', '–')} | {_fmt(m.get('speech_onset_miss_rate'), 3)} | {_fmt(m.get('live_deadline_misses'), 0)} | {_fmt(m.get('live_starvations'), 0)} | {_verdict(r['checks'])} |")
+            L.append(f"| {r['model']} | {_fmt(m.get('median_ms'))} | {_fmt(m.get('p95_ms'))} | {m.get('detected', '–')} / {m.get('expected', '–')} | {_fmt(m.get('speech_onset_miss_rate'), 3)} | {_fmt(m.get('live_deadline_misses'), 0)} | {_verdict(r['checks'])} |")
     fails = [(r, c) for r in report["results"] for c in r.get("checks", []) if c["status"] == "fail"]
     if fails:
         L += ["", "## Failed gates", "", "| Suite | Model | Strength | Gate | Value | Threshold |", "|---|---|---|---|---|---|"]
@@ -1500,7 +1492,7 @@ def parse_args(argv=None):
     p.add_argument("--oto", help="oto binary (default: $OTO_BIN, target/release/oto, target/debug/oto, PATH)")
     p.add_argument("--process-template", default=os.environ.get("OTO_PROCESS_TEMPLATE", DEFAULT_TEMPLATE), help="command template; fields {oto} {model} {strength} {bypass} {input} {output}")
     p.add_argument("--bench", "--ota-bench", dest="bench", action="store_true", help="also run `oto bench --json` per model")
-    p.add_argument("--live", action="store_true", help="pass --live to oto bench (realtime-paced: deadline misses, starvations)")
+    p.add_argument("--live", action="store_true", help="pass --live to oto bench (realtime-paced: deadline misses, xruns)")
     p.add_argument("--bench-seconds", type=float, default=10.0)
     p.add_argument("--fault-report", type=Path, help="engine fault-injection JSON, checked against [voice_isolation.fault_injection]")
     p.add_argument("--latency-report", type=Path, action="append", default=[], help="saved `oto latency --stimulus speech --json` file (repeatable)")
