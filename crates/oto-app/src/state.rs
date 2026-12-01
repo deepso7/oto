@@ -63,24 +63,13 @@ pub const VOICE_PRESETS: [VoicePreset; 4] = VoicePreset::ALL;
 /// The Noise Cancellation model picker's rows (Settings), in the order offered. Only tiers in
 /// [`State::tiers`] show. [`Tier::Isolate`] is a mode, not one of these. Labels come from
 /// [`tier_name`].
-pub const TIERS: [Tier; 5] = [
-    Tier::Standard,
-    Tier::Lite,
-    Tier::Max,
-    Tier::Fast,
-    Tier::Light,
-];
+pub const TIERS: [Tier; 2] = [Tier::Standard, Tier::Lite];
 
-/// A Noise Cancellation tier's label in the model picker: the model this build runs for it
-/// ([`oto_engine::model_for`]), so Standard reads "Oto-1 Clean" with `oto1`, "DeepFilterNet3"
-/// with only `dfn3`, and "RNNoise" with neither.
+/// A tier's label in the model picker.
 pub fn tier_name(t: Tier) -> &'static str {
     match t {
         Tier::Standard => oto_engine::model_for(Tier::Standard).name(),
         Tier::Lite => "Oto-1 Lite (lighter)",
-        Tier::Max => "DPDFNet-2 (stronger)",
-        Tier::Fast => "FastEnhancer-S (low delay)",
-        Tier::Light => "RNNoise (low CPU)",
         Tier::Isolate => oto_engine::model_for(Tier::Isolate).name(),
     }
 }
@@ -2014,17 +2003,17 @@ mod tests {
     #[test]
     fn strength_and_tier_send_only_changes() {
         let mut s = state();
-        s.tiers = vec![Tier::Light, Tier::Standard];
+        s.tiers = vec![Tier::Lite, Tier::Standard];
         s.set_strength(Strength::Balanced);
         s.set_strength(Strength::Strong);
-        s.set_tier(Tier::Light);
+        s.set_tier(Tier::Lite);
         // Not on offer: ignored.
-        s.set_tier(Tier::Max);
+        s.set_tier(Tier::Isolate);
         assert_eq!(
             sent(&s),
             [
                 Command::SetStrength(Strength::Strong),
-                Command::SetTier(Tier::Light)
+                Command::SetTier(Tier::Lite)
             ]
         );
     }
@@ -2032,28 +2021,24 @@ mod tests {
     #[test]
     fn the_model_picker_offers_only_this_builds_tiers() {
         let mut s = state();
-        s.tiers = vec![Tier::Light, Tier::Standard, Tier::Max, Tier::Fast];
+        s.tiers = vec![Tier::Lite, Tier::Standard];
         assert!(s.offers_tiers());
         assert_eq!(s.tier_label(), tier_name(Tier::Standard));
-        assert_eq!(s.tier_options().len(), 4);
-        s.choose_tier("DPDFNet-2 (stronger)");
-        s.choose_tier("DPDFNet-2 (stronger)");
-        s.choose_tier("FastEnhancer-S (low delay)");
-        s.choose_tier("RNNoise (low CPU)");
+        assert_eq!(
+            s.tier_options(),
+            [tier_name(Tier::Standard), "Oto-1 Lite (lighter)"]
+        );
+        s.choose_tier("Oto-1 Lite (lighter)");
+        s.choose_tier("Oto-1 Lite (lighter)");
+        s.choose_tier("Oto-1 Clean");
         s.choose_tier("no such model");
-        assert_eq!(s.prefs.tier, Tier::Light);
+        assert_eq!(s.prefs.tier, Tier::Standard);
         assert_eq!(
             sent(&s),
             [
-                Command::SetTier(Tier::Max),
-                Command::SetTier(Tier::Fast),
-                Command::SetTier(Tier::Light)
+                Command::SetTier(Tier::Lite),
+                Command::SetTier(Tier::Standard),
             ]
-        );
-        s.tiers = vec![Tier::Light, Tier::Standard];
-        assert_eq!(
-            s.tier_options(),
-            [tier_name(Tier::Standard), "RNNoise (low CPU)"]
         );
         s.tiers = vec![Tier::Standard];
         assert!(!s.offers_tiers());
@@ -2064,18 +2049,8 @@ mod tests {
     fn tier_names_follow_the_build() {
         let standard = tier_name(Tier::Standard);
         assert_eq!(standard, oto_engine::model_for(Tier::Standard).name());
-        if cfg!(feature = "oto1") {
-            assert_eq!(standard, "Oto-1 Clean");
-            assert_eq!(tier_name(Tier::Isolate), "Oto-1 Isolate");
-        } else if cfg!(feature = "dfn3") {
-            assert_eq!(standard, "DeepFilterNet3");
-        } else {
-            assert_eq!(standard, "RNNoise");
-        }
-        if !cfg!(feature = "oto1") {
-            assert_ne!(standard, "Oto-1 Clean");
-            assert_eq!(tier_name(Tier::Isolate), "Nearfield");
-        }
+        assert_eq!(standard, "Oto-1 Clean");
+        assert_eq!(tier_name(Tier::Isolate), "Oto-1 Isolate");
         let s = state();
         // The default model is Standard, and its label is what the picker shows.
         assert_eq!(s.prefs.nc_tier, Tier::Standard);
@@ -2161,25 +2136,28 @@ mod tests {
     #[test]
     fn a_model_fallback_is_a_notice_not_an_error() {
         let mut s = state();
-        s.tiers = vec![Tier::Light, Tier::Standard];
+        s.tiers = vec![Tier::Lite, Tier::Standard];
         s.on_event(Event::ClientsActive(true));
         s.on_event(Event::ModelFallback {
-            requested: Model::DeepFilterNet3,
-            effective: Model::RNNoise,
-            reason: "running pass codegen".into(),
+            requested: Model::Oto1Clean,
+            effective: Model::Oto1LiteClean,
+            reason: "corrupt weights".into(),
         });
-        s.set_running(Some((Model::RNNoise, 36.0)));
+        s.set_running(Some((Model::Oto1LiteClean, 36.0)));
         assert_eq!(s.error, None);
         assert_eq!(
             s.model_notice.as_deref(),
-            Some("DeepFilterNet3 couldn\u{2019}t load, so Oto is running RNNoise.")
+            Some("Oto-1 Clean couldn\u{2019}t load, so Oto is running Oto-1 Lite Clean.")
         );
-        assert_eq!(s.running_model().as_deref(), Some("RNNoise \u{b7} 36 ms"));
+        assert_eq!(
+            s.running_model().as_deref(),
+            Some("Oto-1 Lite Clean \u{b7} 36 ms")
+        );
         // A recovery is about errors, not the model.
         s.on_event(Event::Recovered);
         assert!(s.model_notice.is_some());
         // Changing the model makes the engine try again, so the notice goes.
-        s.set_tier(Tier::Light);
+        s.set_tier(Tier::Lite);
         assert_eq!(s.model_notice, None);
 
         // Nothing runs while no app records.
@@ -2189,7 +2167,7 @@ mod tests {
 
     #[test]
     fn an_unavailable_saved_tier_falls_back() {
-        let Some(unavailable) = [Tier::Light, Tier::Standard, Tier::Max, Tier::Fast]
+        let Some(unavailable) = [Tier::Lite, Tier::Standard]
             .into_iter()
             .find(|t| !oto_engine::available_tiers().contains(t))
         else {
@@ -2207,7 +2185,7 @@ mod tests {
 
     fn isolation_state() -> State {
         let mut s = state();
-        s.tiers = vec![Tier::Light, Tier::Standard, Tier::Max, Tier::Isolate];
+        s.tiers = vec![Tier::Lite, Tier::Standard, Tier::Isolate];
         s
     }
 
@@ -2216,60 +2194,52 @@ mod tests {
         let mut s = isolation_state();
         assert_eq!(s.mode(), Mode::NoiseCancellation);
         assert!(s.offers_isolation());
-        s.choose_tier("DPDFNet-2 (stronger)");
+        s.choose_tier("Oto-1 Lite (lighter)");
         s.set_mode(Mode::VoiceIsolation);
-        assert_eq!((s.prefs.tier, s.prefs.nc_tier), (Tier::Isolate, Tier::Max));
-        assert_eq!(s.tier_label(), "DPDFNet-2 (stronger)");
+        assert_eq!((s.prefs.tier, s.prefs.nc_tier), (Tier::Isolate, Tier::Lite));
+        assert_eq!(s.tier_label(), "Oto-1 Lite (lighter)");
         // Picking a model in Voice Isolation only remembers it.
-        s.choose_tier("RNNoise (low CPU)");
+        s.choose_tier("Oto-1 Clean");
         assert_eq!(
             (s.prefs.tier, s.prefs.nc_tier),
-            (Tier::Isolate, Tier::Light)
+            (Tier::Isolate, Tier::Standard)
         );
         s.set_mode(Mode::NoiseCancellation);
-        assert_eq!(s.prefs.tier, Tier::Light);
+        assert_eq!(s.prefs.tier, Tier::Standard);
         s.set_mode(Mode::NoiseCancellation);
         assert_eq!(
             sent(&s),
             [
-                Command::SetTier(Tier::Max),
+                Command::SetTier(Tier::Lite),
                 Command::SetTier(Tier::Isolate),
-                Command::SetTier(Tier::Light)
+                Command::SetTier(Tier::Standard)
             ]
         );
         // Isolation is a mode, not a model.
         s.set_nc_tier(Tier::Isolate);
-        assert_eq!(s.prefs.nc_tier, Tier::Light);
+        assert_eq!(s.prefs.nc_tier, Tier::Standard);
         assert!(!s.tier_options().contains(&""));
-        assert_eq!(s.tier_options().len(), 3);
+        assert_eq!(s.tier_options().len(), 2);
 
-        // Without Nearfield there is no second mode.
+        // Without Isolate in tiers there is no second mode.
         let mut s = state();
-        s.tiers = vec![Tier::Light, Tier::Standard];
+        s.tiers = vec![Tier::Lite, Tier::Standard];
         assert!(!s.offers_isolation());
         s.set_mode(Mode::VoiceIsolation);
         assert_eq!(s.prefs.tier, Tier::Standard);
     }
 
     #[test]
-    fn a_saved_isolation_without_nearfield_keeps_isolate_to_fail_closed() {
+    fn a_saved_isolation_keeps_isolate_to_fail_closed() {
         let s = State::new(
             Prefs {
                 tier: Tier::Isolate,
-                nc_tier: Tier::Light,
+                nc_tier: Tier::Lite,
                 ..Prefs::default()
             },
             true,
         );
-        let tiers = oto_engine::available_tiers();
-        // A non-isolating model this build lacks falls back to the default, but a saved
-        // Voice Isolation choice stays Isolate so the engine fails closed instead of leaking.
-        let nc = if tiers.contains(&Tier::Light) {
-            Tier::Light
-        } else {
-            Tier::default()
-        };
-        assert_eq!(s.prefs.nc_tier, nc);
+        assert_eq!(s.prefs.nc_tier, Tier::Lite);
         assert_eq!(s.prefs.tier, Tier::Isolate);
     }
 
@@ -2300,7 +2270,7 @@ mod tests {
         // Picking another model from Settings leaves Isolation too.
         s.set_mode(Mode::VoiceIsolation);
         s.on_event(Event::Degraded("couldn't load".into()));
-        s.set_tier(Tier::Max);
+        s.set_tier(Tier::Lite);
         assert_eq!(s.degraded, None);
     }
 

@@ -636,7 +636,7 @@ def parse_args(argv=None):
     sp = sub.add_parser("eval", help="score Oto models with eval.py on the Krisp manifest (gates: oto1.isolate)")
     common(sp)
     asr_opts(sp)
-    sp.add_argument("--models", default="dfn3,dpdfnet,nearfield")
+    sp.add_argument("--models", default="oto1_clean,oto1_isolate")
     sp.add_argument("--strengths", default="balanced")
     sp.add_argument("--gates-profile", default="oto1.isolate")
     sp.add_argument("--out", help="manifest path (default <data-dir>/manifest.jsonl)")

@@ -18,7 +18,7 @@ Physical mic ─► resample to 48 kHz ─► 80 Hz high-pass ─► denoise ─
 
 1. **Input capture & resampling** — non-finite samples are zeroed at entry; inputs at non-48 kHz rates are resampled cleanly. Stereo inputs are averaged to mono; interfaces with more than two channels take channel 1.
 2. **80 Hz high-pass filter** — removes sub-bass rumble, desk bumps, and HVAC vibration before the neural network sees the signal.
-3. **Neural denoiser** — runs **Oto-1 Clean**, **Oto-1 Isolate**, DeepFilterNet3, DPDFNet-2, or RNNoise at the chosen strength.
+3. **Neural denoiser** — runs **Oto-1 Clean**, **Oto-1 Isolate**, or **Oto-1 Lite** at the chosen strength.
 4. **Voice Enhancer** *(optional)* — presence-gated EQ, auto-gain, and compression running inside the same hop with **0 ms** extra latency.
 5. **−1 dBFS limiter** — prevents clipping even when you speak loudly or laugh close to the mic.
 
@@ -28,8 +28,7 @@ When no app is recording from **Oto Microphone**, Oto stops the chain completely
 
 Audio callbacks have hard millisecond deadlines: a single heap allocation or mutex wait can cause an audible click or dropout.
 
-- **Inline models (Oto-1 Clean, Oto-1 Isolate, RNNoise)** run directly inside the realtime audio callback with **zero heap allocations** after stream start (enforced by automated `no_alloc` tests in `oto-dsp` and `oto-engine`).
-- **Worker-thread models (DeepFilterNet3, DPDFNet-2)** run on a dedicated realtime worker thread joined to the microphone's audio workgroup, connected to the callback through lock-free `rtrb` ring buffers. If the worker ever misses its deadline, Noise Cancellation cross-fades cleanly to matched-delay dry audio, while Voice Isolation fails closed to silence.
+- **Inline pure-Rust inference.** All four Oto-1 models (**Oto-1 Clean**, **Oto-1 Isolate**, **Oto-1 Lite Clean**, **Oto-1 Lite Isolate**) run directly inside the realtime audio callback with **zero heap allocations** after stream start (enforced by automated `no_alloc` tests in `oto-dsp` and `oto-engine`)—no worker thread hop and no extra buffering reserve.
 - **Control & UI threads** communicate over lock-free channels and latest-wins level meters (`Live<f32>`), never blocking the audio path.
 
 ## Virtual microphone on macOS

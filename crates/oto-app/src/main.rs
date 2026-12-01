@@ -220,11 +220,11 @@ const SCENES: &[Scene] = &[
     }),
     ("settings-low-cpu", |s| {
         s.page = Page::Settings;
-        s.tiers = vec![Tier::Light, Tier::Standard];
-        s.prefs.tier = Tier::Light;
+        s.tiers = vec![Tier::Lite, Tier::Standard];
+        s.prefs.tier = Tier::Lite;
     }),
     ("main-voice-isolation", |s| {
-        s.tiers = vec![Tier::Light, Tier::Standard, Tier::Max, Tier::Isolate];
+        s.tiers = vec![Tier::Lite, Tier::Standard, Tier::Isolate];
         s.set_tier(Tier::Isolate);
         active(s);
         s.set_running(Some((oto_engine::model_for(Tier::Isolate), 42.0)));
@@ -234,7 +234,7 @@ const SCENES: &[Scene] = &[
         s.prefs.voice_preset = oto_engine::VoicePreset::Broadcast;
     }),
     ("main-degraded", |s| {
-        s.tiers = vec![Tier::Light, Tier::Standard, Tier::Max, Tier::Isolate];
+        s.tiers = vec![Tier::Lite, Tier::Standard, Tier::Isolate];
         s.set_tier(Tier::Isolate);
         active(s);
         s.set_running(Some((oto_engine::model_for(Tier::Isolate), 42.0)));
@@ -253,24 +253,18 @@ const SCENES: &[Scene] = &[
     }),
     ("settings-models", |s| {
         s.page = Page::Settings;
-        s.tiers = vec![
-            Tier::Light,
-            Tier::Standard,
-            Tier::Max,
-            Tier::Fast,
-            Tier::Isolate,
-        ];
-        s.set_tier(Tier::Max);
+        s.tiers = vec![Tier::Lite, Tier::Standard, Tier::Isolate];
+        s.set_tier(Tier::Lite);
         s.set_tier(Tier::Isolate);
     }),
     ("main-model-fallback", |s| {
         active(s);
         s.on_event(oto_engine::Event::ModelFallback {
             requested: oto_engine::model_for(Tier::Standard),
-            effective: oto_engine::dsp::Model::RNNoise,
-            reason: "running pass codegen".into(),
+            effective: oto_engine::dsp::Model::Oto1LiteClean,
+            reason: "corrupt weights".into(),
         });
-        s.set_running(Some((oto_engine::dsp::Model::RNNoise, 36.0)));
+        s.set_running(Some((oto_engine::dsp::Model::Oto1LiteClean, 36.0)));
     }),
     ("update-available", |s| {
         s.update = UpdateState::Available(UpdateInfo {

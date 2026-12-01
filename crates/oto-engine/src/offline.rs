@@ -508,9 +508,9 @@ mod tests {
     use super::*;
     use crate::dsp::signal;
 
-    fn rnnoise() -> ProcessOptions {
+    fn lite_clean() -> ProcessOptions {
         ProcessOptions {
-            model: Model::RNNoise,
+            model: Model::Oto1LiteClean,
             ..ProcessOptions::default()
         }
     }
@@ -518,7 +518,7 @@ mod tests {
     fn bypass() -> ProcessOptions {
         ProcessOptions {
             enabled: false,
-            ..rnnoise()
+            ..lite_clean()
         }
     }
 
@@ -654,8 +654,8 @@ mod tests {
             x[at] = 0.5;
             let (y, r) = process(&x, rate, &bypass()).unwrap();
             assert_eq!(
-                r.chain_latency_samples, 960,
-                "RNNoise: 10 ms frame + 10 ms model"
+                r.chain_latency_samples, 1024,
+                "Oto-1 Lite: 512 frame + 512 model"
             );
             assert_eq!(y.len(), n, "{rate}");
             assert_eq!(r.output_samples, n);
@@ -666,7 +666,7 @@ mod tests {
                 ..bypass()
             };
             let (y, r) = process(&x, rate, &raw).unwrap();
-            let delay = 960 * rate as usize / 48_000;
+            let delay = (1024.0 * rate as f64 / 48_000.0).round() as usize;
             assert_eq!(r.total_delay_samples, delay, "{rate}");
             assert_eq!(y.len(), n + delay, "{rate}: the tail is flushed, not cut");
             assert_eq!(argmax(&y), at + delay, "{rate}: raw delay");
@@ -677,11 +677,11 @@ mod tests {
     #[test]
     fn block_size_does_not_change_the_output() {
         let x = signal::noisy_speech(24_000, 3);
-        let (a, _) = process(&x, 48_000, &rnnoise()).unwrap();
+        let (a, _) = process(&x, 48_000, &lite_clean()).unwrap();
         for chunk in [256, 37, 4096] {
             let opts = ProcessOptions {
                 chunk_size: chunk,
-                ..rnnoise()
+                ..lite_clean()
             };
             let (b, r) = process(&x, 48_000, &opts).unwrap();
             assert_eq!(r.chunk_size, chunk);
@@ -693,21 +693,21 @@ mod tests {
                 48_000,
                 &ProcessOptions {
                     chunk_size: 0,
-                    ..rnnoise()
+                    ..lite_clean()
                 }
             )
             .is_err()
         );
-        assert!(process(&x, 0, &rnnoise()).is_err());
+        assert!(process(&x, 0, &lite_clean()).is_err());
     }
 
     #[test]
     fn the_denoiser_runs_and_the_report_adds_up() {
-        // Pink noise only: RNNoise at Strong pulls it well down, bypass leaves it.
+        // Pink noise only: Oto-1 Lite Clean at Strong pulls it well down, bypass leaves it.
         let x = signal::pink_noise(0.05, 48_000, 9);
         let strong = ProcessOptions {
             max_attenuation_db: f32::INFINITY,
-            ..rnnoise()
+            ..lite_clean()
         };
         let (_, on) = process(&x, 48_000, &strong).unwrap();
         let (_, off) = process(&x, 48_000, &bypass()).unwrap();
@@ -718,7 +718,7 @@ mod tests {
             off.output_rms_dbfs
         );
         assert!((off.input_rms_dbfs - 20.0 * 0.05f32.log10()).abs() < 0.1);
-        assert_eq!(on.model, Model::RNNoise);
+        assert_eq!(on.model, Model::Oto1LiteClean);
         assert_eq!((on.input_samples, on.sample_rate), (48_000, 48_000));
         assert_eq!(on.non_finite_outputs, 0);
         assert!(on.peak_dbfs <= -1.0 + 1e-3, "the limiter holds");
@@ -728,23 +728,23 @@ mod tests {
             let (y, r) = process(
                 &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e30, 0.0],
                 rate,
-                &rnnoise(),
+                &lite_clean(),
             )
             .unwrap();
             assert_eq!(r.non_finite_outputs, 0, "rate {rate}");
             assert!(r.input_rms_dbfs.is_finite(), "rate {rate}");
             assert_eq!(y.len(), 5, "rate {rate}");
         }
-        let (y, _) = process(&[], 16_000, &rnnoise()).unwrap();
+        let (y, _) = process(&[], 16_000, &lite_clean()).unwrap();
         assert!(y.is_empty());
     }
 
     #[test]
     fn bench_runs_with_every_preset() {
         for p in VoicePreset::ALL {
-            let r = bench(Model::RNNoise, 0.2, p).unwrap();
-            assert_eq!(r.model, Model::RNNoise);
-            assert_eq!(r.latency_samples, 960);
+            let r = bench(Model::Oto1LiteClean, 0.2, p).unwrap();
+            assert_eq!(r.model, Model::Oto1LiteClean);
+            assert_eq!(r.latency_samples, 1024);
             assert!(r.frames >= 20 && r.realtime_factor > 0.0, "{p:?}");
         }
     }
@@ -752,11 +752,11 @@ mod tests {
     #[test]
     fn voice_preset_shapes_the_output() {
         let x = signal::noisy_speech(48_000, 7);
-        let (off, r) = process(&x, 48_000, &rnnoise()).unwrap();
+        let (off, r) = process(&x, 48_000, &lite_clean()).unwrap();
         assert_eq!(r.voice_preset, VoicePreset::Off);
         let opts = ProcessOptions {
             voice_preset: VoicePreset::Broadcast,
-            ..rnnoise()
+            ..lite_clean()
         };
         let (on, r) = process(&x, 48_000, &opts).unwrap();
         assert_eq!(r.voice_preset, VoicePreset::Broadcast);
@@ -767,7 +767,6 @@ mod tests {
     }
 
     /// Both Oto-1 models run offline with their 21.33 ms chain delay, aligned like the others.
-    #[cfg(feature = "oto1")]
     #[test]
     fn oto1_models_process_with_their_latency() {
         let n = 24_000;
@@ -815,13 +814,13 @@ mod tests {
         }
         .write(&inp)
         .unwrap();
-        let r = process_file(&inp, &outp, &rnnoise(), None).unwrap();
+        let r = process_file(&inp, &outp, &lite_clean(), None).unwrap();
         let out = Wav::read(&outp).unwrap();
         assert_eq!((out.sample_rate, out.channels), (16_000, 1));
         assert_eq!(out.format, SampleFormat::Pcm16, "16-bit in, 16-bit out");
         assert_eq!(out.frames(), 8_000);
         assert_eq!(r.output_samples, 8_000);
-        process_file(&inp, &outp, &rnnoise(), Some(SampleFormat::Float32)).unwrap();
+        process_file(&inp, &outp, &lite_clean(), Some(SampleFormat::Float32)).unwrap();
         assert_eq!(Wav::read(&outp).unwrap().format, SampleFormat::Float32);
         assert!(Wav::read(&dir.join("missing.wav")).is_err());
         let _ = std::fs::remove_dir_all(&dir);

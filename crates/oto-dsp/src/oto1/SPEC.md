@@ -5,7 +5,7 @@ What the PyTorch exporter must produce and what the Rust kernel (`crates/oto-dsp
 Executable references:
 
 - `format.rs`: `OtowWriter` writes a valid file. `random_otow(arch, seed)` in `mod.rs` builds one per candidate.
-- `cargo run --release -p oto-dsp --no-default-features --features oto1 --example oto1_bench -- --write` writes `target/oto1/random-{a,b}.otow`, `ref-input.f32` and `ref-{a,b}-out.f32` (raw little-endian f32, 200 hops, scalar backend) for parity checks.
+- `cargo run --release -p oto-dsp --example oto1_bench -- --write` writes `target/oto1/random-{a,b}.otow`, `ref-input.f32` and `ref-{a,b}-out.f32` (raw little-endian f32, 200 hops, scalar backend) for parity checks.
 
 ## 1. Signal frame
 

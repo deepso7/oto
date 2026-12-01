@@ -428,7 +428,7 @@ mod tests {
         let mut s = Settings::default();
         track(&mut s, &Command::SetEnabled(true));
         track(&mut s, &Command::SetStrength(oto_engine::Strength::Strong));
-        track(&mut s, &Command::SetTier(oto_engine::Tier::Light));
+        track(&mut s, &Command::SetTier(oto_engine::Tier::Lite));
         track(&mut s, &Command::SetInputDevice(Some("usb".into())));
         track(
             &mut s,
@@ -441,7 +441,7 @@ mod tests {
                 enabled: true,
                 input_device: Some("usb".into()),
                 strength: oto_engine::Strength::Strong,
-                tier: oto_engine::Tier::Light,
+                tier: oto_engine::Tier::Lite,
                 voice_preset: oto_engine::VoicePreset::Broadcast,
             }
         );

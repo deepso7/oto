@@ -42,26 +42,18 @@ All models run at **48 kHz** on a single CPU thread—no GPU wakeups, no battery
 | **Oto-1 Isolate** | Voice Isolation (fail-closed) | **21.33 ms** | Inline audio callback | Pure Rust (`oto-dsp`), zero deps | MIT / Apache-2.0 |
 | **Oto-1 Lite Clean** | Lighter Noise Cancellation (`--tier lite`) | **21.33 ms** | Inline audio callback | Pure Rust (`oto-dsp`), zero deps | MIT / Apache-2.0 |
 | **Oto-1 Lite Isolate** | Lighter Voice Isolation (fail-closed) | **21.33 ms** | Inline audio callback | Pure Rust (`oto-dsp`), zero deps | MIT / Apache-2.0 |
-| **DeepFilterNet3** | Classic fullband standard | 40 ms | Realtime worker thread | `libDF` + `tract` | MIT / Apache-2.0 |
-| **DPDFNet-2** | Max tier (stronger suppression) | 60 ms | Realtime worker thread | ONNX Runtime (`ort`, Apple Silicon) | Apache-2.0 |
-| **RNNoise** | Low CPU mode | **20 ms** | Inline audio callback | `nnnoiseless` (pure Rust) | BSD-3-Clause |
 
 *Chain delay is one framing hop plus the model's algorithmic lookahead (`frame_samples + latency_samples` at 48 kHz). End-to-end latency also includes macOS Core Audio I/O buffering and the virtual mic loopback.*
 
-### Why Oto-1 is the default
+### Why Oto-1 is pure first-party Rust
 
-Before Oto-1, getting strong fullband denoising meant accepting DeepFilterNet3's 40 ms chain delay and per-frame heap allocations inside `tract`, which required an extra worker thread and ring reserve (~61–63 ms end-to-end).
-
-**Oto-1** is Oto's own first-party 48 kHz neural architecture (conv U-Net + bottleneck GRU with a complex ratio mask, 512-sample hop). It ships in two sizes: **Oto-1** (1.10M params, Q8-packed, ~927 KB brotli-11) as the default, and **Oto-1 Lite** (374K params, f16, ~664 KB brotli-11) for lower CPU and tight browser budgets:
+**Oto-1** is Oto's own first-party 48 kHz neural architecture (conv U-Net + bottleneck GRU with a complex ratio mask, 512-sample hop). It ships in two sizes—**Oto-1** (1.10M params, Q8-packed, ~927 KB brotli-11) as the default, and **Oto-1 Lite** (374K params, f16, ~664 KB brotli-11) for lower CPU and tight browser budgets—with zero external inference runtimes (no ONNX Runtime, no `tract`):
 
 - **Allocation-free inline inference.** Runs directly inside the realtime audio callback—no worker thread hop, no extra buffering reserve.
-- **Half the chain delay.** 21.33 ms (1024 samples at 48 kHz) compared to 40 ms for DeepFilterNet3 and 60 ms for DPDFNet-2.
+- **21.33 ms chain delay.** 1024 samples at 48 kHz (512-sample frame + 512-sample STFT overlap), with zero lookahead.
 - **Clean, permissive provenance.** Trained on permissively licensed datasets (VCTK, HiFiTTS-2, FSD50K CC0/CC-BY, FMA CC0/CC-BY, and synthetic room impulse responses) with both code and weights dual-licensed **MIT / Apache-2.0**.
-- **Runs everywhere.** The exact same pure-Rust kernel ships in the macOS app, the `oto` CLI, and the <a href="/demo">WebAssembly browser demo</a>.
+- **Runs identically everywhere.** The exact same pure-Rust kernel ships on Apple Silicon, Intel Macs, the `oto` CLI, and the <a href="/demo">WebAssembly browser demo</a>.
 
-### When to pick another model
+### When to pick Oto-1 Lite
 
-- **Oto-1 Lite (`--tier lite`)**: Compact 374K-parameter sibling of Oto-1 with the same 21.33 ms delay and lower CPU (~0.8% vs ~1.7% of a core on Apple Silicon), great for older hardware or battery-constrained calls.
-- **DPDFNet-2 (`--tier max`)**: Available on Apple Silicon Macs when you want maximum steady-noise suppression and don't mind higher latency (60 ms chain delay).
-- **DeepFilterNet3 (`--model dfn3`)**: A proven fullband fallback if you prefer its tonal character on your microphone.
-- **RNNoise (`--tier light`)**: Ultra-lightweight fallback (~0.6% of a core live) for older hardware or battery-constrained sessions.
+- **Oto-1 Lite (`--tier lite`)**: Compact 374K-parameter sibling of Oto-1 with the same 21.33 ms delay and lower CPU (~0.8% vs ~1.7% of a core on Apple Silicon), great for older hardware, battery-constrained calls, and live browser AudioWorklet use.

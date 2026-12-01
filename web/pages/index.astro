@@ -70,9 +70,8 @@ const modes = [
 const models = [
   { model: "Oto-1 Clean", role: "Default", delay: "21.33 ms", placement: "Inline Rust", licence: "MIT / Apache-2.0", own: true },
   { model: "Oto-1 Isolate", role: "Voice Isolation", delay: "21.33 ms", placement: "Inline · Fail-closed", licence: "MIT / Apache-2.0", own: true },
-  { model: "DeepFilterNet3", role: "Classic fullband", delay: "40 ms", placement: "Worker thread", licence: "MIT / Apache-2.0" },
-  { model: "DPDFNet-2", role: "Max (Apple Silicon)", delay: "60 ms", placement: "ONNX Runtime", licence: "Apache-2.0" },
-  { model: "RNNoise", role: "Low CPU", delay: "20 ms", placement: "Inline Rust", licence: "BSD-3-Clause" },
+  { model: "Oto-1 Lite Clean", role: "Lighter Noise Cancellation", delay: "21.33 ms", placement: "Inline Rust", licence: "MIT / Apache-2.0", own: true },
+  { model: "Oto-1 Lite Isolate", role: "Lighter Voice Isolation", delay: "21.33 ms", placement: "Inline · Fail-closed", licence: "MIT / Apache-2.0", own: true },
 ];
 
 // Each preset carries a sketch of its tonal shape (x: 0..120, y: 0..40, 20 = flat).
@@ -404,8 +403,8 @@ const textLink =
         <p class={eyebrow}>Oto-1 engine</p>
         <h2 id="engine-heading" class={h2}>Our own pure-Rust neural denoiser.</h2>
         <p class={intro}>
-          Oto-1 runs inline inside the realtime audio callback with zero heap allocations—half the chain delay of
-          DeepFilterNet3, trained on permissively licensed audio, and dual-licensed MIT / Apache-2.0.
+          Oto-1 runs inline inside the realtime audio callback with zero heap allocations and zero external ML
+          runtimes—21.33 ms chain delay, trained on permissively licensed audio, and dual-licensed MIT / Apache-2.0.
         </p>
 
         <div class="mt-12 grid gap-4 md:grid-cols-2">

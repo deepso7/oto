@@ -73,31 +73,18 @@ HELPER="$ROOT/driver/macos/build/oto-hal-helper"
 [ -x "$HELPER" ] || die "the driver build did not produce $HELPER."
 
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-12.0}"
-# OTO_FEATURES replaces the app's default cargo features, e.g. "oto1,dfn3,onnx" for a release.
-FEATURE_ARGS=()
-if [ -n "${OTO_FEATURES:-}" ]; then
-    FEATURE_ARGS=(--no-default-features --features "$OTO_FEATURES")
-fi
 build_app() {
     if [ "$RELEASE" -eq 1 ]; then
-        (cd "$ROOT" && OTO_TEAM_ID="$TEAM_ID" cargo build --release -p oto-app ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"} "$@")
+        (cd "$ROOT" && OTO_TEAM_ID="$TEAM_ID" cargo build --release -p oto-app "$@")
     else
-        (cd "$ROOT" && env -u OTO_TEAM_ID cargo build --release -p oto-app ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"} "$@")
+        (cd "$ROOT" && env -u OTO_TEAM_ID cargo build --release -p oto-app "$@")
     fi
 }
 if [ "$UNIVERSAL" = 1 ]; then
     BINS=()
     for t in "${TARGETS[@]}"; do
         echo "==> oto-app $VERSION (release, $t)"
-        if [ "$t" = x86_64-apple-darwin ]; then
-            # ONNX Runtime (`ort`) has no prebuilt x86_64 macOS library, so Intel Macs get
-            # Oto-1 Clean and Isolate (pure Rust), DeepFilterNet3 and RNNoise; the app offers
-            # just the models in its slice.
-            (FEATURE_ARGS=(--no-default-features --features "${OTO_FEATURES_X86_64:-oto1,dfn3}")
-                build_app --target "$t")
-        else
-            build_app --target "$t"
-        fi
+        build_app --target "$t"
         BINS+=("$TARGET_DIR/$t/release/oto-app")
     done
     APP_BIN="$OUT/oto-app.universal"
@@ -105,10 +92,6 @@ if [ "$UNIVERSAL" = 1 ]; then
     lipo -create -output "$APP_BIN" "${BINS[@]}"
 else
     echo "==> oto-app $VERSION (release)"
-    if [ "$(uname -m)" = x86_64 ] && [ -z "${OTO_FEATURES:-}" ]; then
-        # No prebuilt ONNX Runtime for Intel Macs (see the universal build above).
-        FEATURE_ARGS=(--no-default-features --features "${OTO_FEATURES_X86_64:-oto1,dfn3}")
-    fi
     build_app
     APP_BIN="$TARGET_DIR/release/oto-app"
 fi
