@@ -26,7 +26,7 @@ oto run [OPTIONS]
 | --- | --- | --- |
 | `--device ID` | Device ID from `oto devices` | Pin a specific physical input microphone. |
 | `--strength S` | `light` \| `balanced` \| `strong` | Attenuation strength for Noise Cancellation (default `balanced`). |
-| `--tier TIER` | `standard` \| `lite` \| `isolate` | Model tier (`standard` = Oto-1 Clean; `lite` = Oto-1 Lite Clean; `isolate` = fail-closed Oto-1 Isolate). |
+| `--tier TIER` | `standard` \| `lite` \| `isolate` | Model tier (`standard` = Oto-1 Clean; `lite` = Oto-1 Lite Clean; `isolate` = fail-closed Oto-1 Isolate). Retired `light` and `max` are rejected with an error; use `standard` or `lite`. |
 | `--enhance PRESET` | `off` \| `natural` \| `warm` \| `broadcast` | Presence-gated Voice Enhancer preset (default `off`). |
 | `--no-denoise` | Flag | Bypass denoising suppression while keeping the 80 Hz high-pass filter, limiter, and 21.33 ms chain delay. |
 | `--set-default` | Flag | Set **Oto Microphone** as the default system input until `oto run` exits, then restore the previous default. |

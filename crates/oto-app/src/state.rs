@@ -473,8 +473,8 @@ pub struct State {
     system_mic_applied: bool,
     /// Start at login can be turned on from this copy of Oto.
     pub login_available: bool,
-    /// The model tiers this build offers. "Low CPU mode" shows only when there are two or more:
-    /// off is [`Tier::Standard`], on is [`Tier::Light`].
+    /// The model tiers this build offers. The Noise Cancellation model picker shows when more
+    /// than one non-isolating tier is present ([`Tier::Standard`] and [`Tier::Lite`]).
     pub tiers: Vec<Tier>,
     /// The model the running streams use (after any fallback) and the estimated mic-to-app
     /// delay in ms, while streams run. From `Engine::stats`.
@@ -736,8 +736,8 @@ impl State {
         self.tiers.contains(&Tier::Isolate)
     }
 
-    /// Noise Cancellation runs the model picked in Settings; Voice Isolation runs the Isolate
-    /// tier's model (Oto-1 Isolate, or Nearfield without `oto1`).
+    /// Noise Cancellation runs the model picked in Settings; Voice Isolation runs [`Tier::Isolate`]
+    /// (Oto-1 Isolate).
     pub fn set_mode(&mut self, m: Mode) {
         match m {
             Mode::NoiseCancellation => self.set_tier(self.prefs.nc_tier),

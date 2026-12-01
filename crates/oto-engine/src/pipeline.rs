@@ -6,13 +6,14 @@
 //!
 //! # Where the chain runs
 //!
-//! RNNoise and Oto-1 run inside the capture callback ([`Placement::Inline`]). DeepFilterNet3
-//! allocates on every frame, so it runs on a realtime DSP worker thread ([`Placement::Worker`]):
-//! the callback pushes 48 kHz audio into one ring, wakes the worker and pulls processed audio from
-//! a second ring, a fixed [`worker_reserve`] (one capture block + 2 ms) behind. When the worker
-//! has not delivered in time the callback crossfades to the dry signal at the same delay and
-//! counts a starvation; when it catches up, wet audio older than the current position is
-//! discarded before fading back, so audio never jumps backwards.
+//! All Oto-1 models are pure Rust with zero per-frame heap allocation and run directly inside
+//! the capture callback ([`Placement::Inline`]). The engine also keeps a realtime DSP worker
+//! path ([`Placement::Worker`]) for future models that allocate per frame: the callback pushes
+//! 48 kHz audio into one ring, wakes the worker and pulls processed audio from a second ring,
+//! a fixed [`worker_reserve`] (one capture block + 2 ms) behind. When the worker has not
+//! delivered in time the callback crossfades to the dry signal at the same delay and counts a
+//! starvation (or silence for fail-closed models); when it catches up, wet audio older than the
+//! current position is discarded before fading back, so audio never jumps backwards.
 //!
 //! # Drift control and latency
 //!

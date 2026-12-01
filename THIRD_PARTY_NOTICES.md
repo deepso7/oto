@@ -1,9 +1,10 @@
 # Third-party notices
 
 Oto ships only first-party models (Oto-1 and Oto-1 Lite) running on Oto's own pure-Rust DSP
-kernel (`crates/oto-dsp/src/oto1`, zero external runtime dependencies). Where a component or
-training corpus is offered under a choice of licenses, Oto uses it under the MIT license; the
-Apache License 2.0 text is in `LICENSE-APACHE` next to this file.
+kernel (`crates/oto-dsp/src/oto1`, zero external runtime dependencies). Where a software
+component is offered under a choice of licenses, Oto uses it under the MIT license; the
+Apache License 2.0 text is in `LICENSE-APACHE` next to this file. Training corpora carry
+their own licenses as listed below.
 
 A machine-readable list of the models, with pinned versions, SHA-256 hashes and whether each
 may ship in a release, is in `MODELS.toml` at the root of the source repository.

@@ -52,7 +52,7 @@ All models run at **48 kHz** on a single CPU thread—no GPU wakeups, no battery
 - **Allocation-free inline inference.** Runs directly inside the realtime audio callback—no worker thread hop, no extra buffering reserve.
 - **21.33 ms chain delay.** 1024 samples at 48 kHz (512-sample frame + 512-sample STFT overlap), with zero lookahead.
 - **Clean, permissive provenance.** Trained on permissively licensed datasets (VCTK, HiFiTTS-2, FSD50K CC0/CC-BY, FMA CC0/CC-BY, and synthetic room impulse responses) with both code and weights dual-licensed **MIT / Apache-2.0**.
-- **Runs identically everywhere.** The exact same pure-Rust kernel ships on Apple Silicon, Intel Macs, the `oto` CLI, and the <a href="/demo">WebAssembly browser demo</a>.
+- **Runs everywhere.** The same pure-Rust kernel and weights ship on Apple Silicon, Intel Macs, the `oto` CLI, and the <a href="/demo">WebAssembly browser demo</a>.
 
 ### When to pick Oto-1 Lite
 

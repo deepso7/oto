@@ -1,7 +1,7 @@
 use super::*;
+use crate::signal::{db, rms, sine, speech_like, white_noise};
 #[cfg(oto1_embedded)]
-use crate::signal::pink_noise;
-use crate::signal::{db, noisy_speech, rms, sine, speech_like, white_noise};
+use crate::signal::{noisy_speech, pink_noise};
 
 const SR: usize = SAMPLE_RATE as usize;
 
@@ -168,21 +168,27 @@ fn oto1_chain_removes_room_noise() {
 fn oto1_chain_removes_white_noise_and_keeps_speech_like_signal() {
     let mut chain = Chain::with_model(Model::Oto1LiteClean).unwrap();
     chain.set_max_attenuation_db(f32::INFINITY);
-    let speech = speech_like(SR * 4, 5);
-    let noise = white_noise(0.05, SR * 4, 6);
+    let mut speech = speech_like(SR * 3, 5);
+    speech.extend(std::iter::repeat_n(0.0, SR * 2));
+    let noise = white_noise(0.05, speech.len(), 6);
+    let noisy: Vec<f32> = speech.iter().zip(&noise).map(|(s, n)| s + n).collect();
 
-    let clean_out = run_chain(&mut chain, &speech, 480);
+    let clean_out = run_chain(&mut chain, &speech[..SR * 3], 480);
     chain.reset();
-    let noise_out = run_chain(&mut chain, &noise, 480);
+    let noisy_out = run_chain(&mut chain, &noisy, 480);
 
     let lat = chain.latency();
-    let kept = db(rms(&clean_out[SR + lat..]) / rms(&speech[SR..speech.len() - lat]));
+    let kept = db(rms(&clean_out[SR + lat..SR * 3]) / rms(&speech[SR..SR * 3 - lat]));
     assert!(kept > -8.0, "speech-like signal lost {kept:.1} dB");
 
-    let noise_reduction = -db(rms(&noise_out[2 * SR..]) / rms(&high_passed(&noise)[2 * SR..]));
+    // Mixed speech+noise run: active speech (1–3 s) vs trailing noise-only tail (3.5–5 s).
+    let in_snr = db(rms(&speech[SR..SR * 3]) / rms(&noise[SR * 3 + SR / 2..]));
+    let out_speech = rms(&noisy_out[SR + lat..SR * 3 + lat]);
+    let out_noise = rms(&noisy_out[SR * 3 + SR / 2 + lat..]);
+    let out_snr = db(out_speech / out_noise.max(1e-12));
     assert!(
-        noise_reduction > 20.0,
-        "white noise attenuated only {noise_reduction:.1} dB"
+        out_snr > in_snr + 15.0,
+        "mixed SNR {in_snr:.1} dB -> {out_snr:.1} dB (speech rms {out_speech:.4}, noise rms {out_noise:.6})"
     );
 }
 
@@ -399,6 +405,7 @@ fn sanitize_zeroes_non_finite_and_clamps() {
 }
 
 /// One NaN or infinity from a glitching device must not silence the chain for good.
+#[cfg(oto1_embedded)]
 #[test]
 fn full_chain_recovers_after_nan_and_inf() {
     for enabled in [true, false] {

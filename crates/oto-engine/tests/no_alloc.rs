@@ -1,12 +1,13 @@
 //! The realtime contract of plan 0001, decision 3, checked on the engine's real capture path:
 //! once a stream is running, the audio callbacks never touch the heap.
 //!
-//! - RNNoise and Oto-1 run inline: `CaptureStage::process` (resampling, chain, bypass,
+//! - All Oto-1 models run inline: `CaptureStage::process` (resampling, chain, bypass,
 //!   strength and voice preset changes through `Shared`) and `OutputStage::render` allocate
 //!   nothing from the second callback on. The first callback is the one documented exception:
 //!   it primes the model on the audio thread.
-//! - DeepFilterNet3 runs on the DSP worker: the callback side (rings, dry path, crossfades)
-//!   allocates nothing from the second callback on, while the worker thread may.
+//! - Worker placement (`Placement::Worker`, kept for future allocating models): the callback
+//!   side (rings, dry/fail-closed path, crossfades) allocates nothing from the second callback
+//!   on, while the worker thread may.
 //!
 //! A counting global allocator counts only on the thread that opted in (the "audio thread"
 //! here), so the DSP worker and the test harness do not count. Set `OTO_ALLOC_TRACE=N` to
