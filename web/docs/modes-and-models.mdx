@@ -61,7 +61,7 @@ Before Oto-1, getting strong fullband denoising meant accepting DeepFilterNet3's
 
 ### When to pick another model
 
-- **Oto-1 Lite (`--tier lite`)**: Compact 374K-parameter sibling of Oto-1 with the same 21.33 ms delay and ~2× lower CPU, great for older hardware or battery-constrained calls.
+- **Oto-1 Lite (`--tier lite`)**: Compact 374K-parameter sibling of Oto-1 with the same 21.33 ms delay and lower CPU (~0.8% vs ~1.7% of a core on Apple Silicon), great for older hardware or battery-constrained calls.
 - **DPDFNet-2 (`--tier max`)**: Available on Apple Silicon Macs when you want maximum steady-noise suppression and don't mind higher latency (60 ms chain delay).
 - **DeepFilterNet3 (`--model dfn3`)**: A proven fullband fallback if you prefer its tonal character on your microphone.
 - **RNNoise (`--tier light`)**: Ultra-lightweight fallback (~0.6% of a core live) for older hardware or battery-constrained sessions.

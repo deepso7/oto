@@ -53,10 +53,12 @@ pub fn decide(enabled: bool, clients_active: bool, driver_installed: bool) -> Mo
 
 /// The model this build runs for a tier.
 ///
-/// [`Tier::Light`] ("Low CPU mode") is RNNoise. [`Tier::Standard`] is Oto-1 Clean with the
-/// `oto1` cargo feature, else DeepFilterNet3 with `dfn3`, else RNNoise. [`Tier::Max`] is
-/// DPDFNet-2 with the `onnx` feature and [`Tier::Fast`] FastEnhancer-S with `fastenhancer`;
-/// without them they resolve to Standard's model (and [`available_tiers`] does not offer them).
+/// [`Tier::Light`] ("Low CPU mode") is RNNoise. [`Tier::Lite`] is Oto-1 Lite Clean with the
+/// `oto1` cargo feature, else Standard's model (and [`available_tiers`] does not offer it then).
+/// [`Tier::Standard`] is Oto-1 Clean with the `oto1` cargo feature, else DeepFilterNet3 with
+/// `dfn3`, else RNNoise. [`Tier::Max`] is DPDFNet-2 with the `onnx` feature and [`Tier::Fast`]
+/// FastEnhancer-S with `fastenhancer`; without them they resolve to Standard's model (and
+/// [`available_tiers`] does not offer them).
 /// [`Tier::Isolate`] (Voice Isolation) is Oto-1 Isolate with `oto1`, else Nearfield: without
 /// the `nearfield` feature either, it fails to load, and the engine fails closed (silence,
 /// [`crate::Event::Degraded`]) instead of quietly running another model; [`available_tiers`]

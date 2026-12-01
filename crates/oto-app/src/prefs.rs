@@ -16,7 +16,7 @@ pub struct Prefs {
     #[serde(with = "StrengthDef")]
     pub strength: Strength,
     /// The tier the engine runs: the Noise Cancellation model, or "isolate" (Voice Isolation).
-    /// Saved as "standard", "max", "fast", "light" or "isolate".
+    /// Saved as "standard", "lite", "max", "fast", "light" or "isolate".
     #[serde(with = "TierDef")]
     pub tier: Tier,
     /// The model Noise Cancellation mode runs, remembered while Voice Isolation is on. Never

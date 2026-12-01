@@ -84,13 +84,13 @@ Rather than inventing an unproven custom stack on run 1, train two proven stream
 - **Honest browser latency:** `21.3 ms` is STFT delay only; real added delay in a browser `AudioContext` is ~`30–45 ms` and will be measured per browser in Phase 2.
 - Keep `tract` and `ort` as test oracles and for existing models until Oto-1 passes its promotion gates.
 
-### 6. Weight format (`.otow` `f16`) & layered parity
+### 6. Weight format (`.otow` `f16` / `q8`) & layered parity
 
-- **Format:** Export from PyTorch as `.safetensors` (inspectable, loaded by parity tests), compiled at build time into a flat 64-byte-aligned `.otow` binary with architecture hash, checksum, folded `BatchNorm`, and **`f16` weights** (unpacked to `f32` once at load). **No `int8` in v1** (avoids the `0.08–0.3` PESQ degradation on GRUs).
+- **Format:** Export from PyTorch as `.safetensors` (inspectable, loaded by parity tests), compiled at build time into a flat 64-byte-aligned `.otow` binary with architecture hash, checksum, folded `BatchNorm`, and **`f16`** (Oto-1 Lite) or per-row symmetric **`q8`** (Oto-1 Path A+, `DTYPE_Q8 = 3`: rank ≥ 2 tensors per-row `i8` + `f32` row scales, rank-1 biases `f16`) weights — all unpacked to `f32` once at load so inference remains pure `f32` with zero quantized hot-path kernels.
 - **Layered parity gates (replacing the contradictory "bit-for-bit to −60 dB"):**
-  - Scalar `f32` Rust vs. PyTorch reference: **≤ −90 dB** relative RMS error (and max abs diff ~`1e-6`–`1e-7`).
+  - Scalar `f32` Rust vs. PyTorch reference (for the same stored `.otow` weights, `f16` or `q8`): **≤ −90 dB** relative RMS error (and max abs diff ~`1e-6`–`1e-7`).
   - SIMD builds vs. scalar Rust: bit-identical where reduction order matches, otherwise **≤ −90 dB**.
-  - Any future quantised (`int8`) build is gated on perceptual/WER metrics rather than waveform dB.
+  - `q8` weight packing vs. `f16` is gated on perceptual/WER and CI eval metrics (`8.94%` Clean / `5.49%` WER & `0.29` leak Isolate, `294/294` CI gates) rather than waveform dB.
 
 ### 7. Voice Isolation: blind for headsets, enrollment for built-in mics (no VoxCeleb)
 
@@ -152,21 +152,21 @@ Rather than inventing an unproven custom stack on run 1, train two proven stream
 
 Scores below are on the Krisp VI benchmark (WER / leaked words per minute), which stays **eval-only**: no Krisp audio is ever trained on, tuned on, or used for checkpoint selection. Every mixer change is general acoustics on our permissive corpora (`hf://deepso7/oto-train-v1`).
 
-- **Shipped Oto-1 Lite (`oto1-b`, `C=24, H=128`, 374K params, f16, 664 KB brotli):** Clean `clean-b-001` 12.08% WER; Isolate `isolate-b-002` **5.79% / 1.59** vs Krisp VI Default **5.32% / 1.61**. That was `p_interferer=0.75`, `p_user_far=0.20`, `p_background_only=0.05`. Kept as `oto1-lite-clean` (live via `--tier lite` and the app's model picker, plus offline `--model` and browser demo) and `oto1-lite-isolate` (offline `--model oto1-lite-isolate` and browser demo) for lowest CPU and tight browser budgets.
-- **What didn't work:** `isolate-b-003` widened `p_user_far` to 0.35, which doubled leak. `isolate-b-004` lowered it to 0.15, but `best.pt` froze at step 8k of 20k (LR `6.94e-5`) because 16 validation batches were too noisy to pick a checkpoint. Path A+ Stage 3 v1 (`isolate-b40-001`, 60 s × `bs=4`, LR `1e-4`, 40k steps, `sir_db=(-8, 15)`) regressed to 6.59% / 3.73 leak due to long-horizon GRU switching/fade on 3 `call_center` clips and `work` deletions (f16 vs q8 SNR was 26.8–36.6 dB, ruling out Q8).
+- **Shipped Oto-1 Lite (`oto1-b`, `C=24, H=128`, 374K params, f16, 664 KB brotli):** Clean `clean-b-001` 12.08% WER; Isolate `isolate-b-002` **5.79% / 1.59** vs Krisp VI Default **5.32% / 1.61**. That was `p_interferer=0.75`, `p_user_far=0.20`, `p_background_only=0.05`. Kept as `oto1-lite-clean` (live via `--tier lite` and the app's model picker, plus offline `--model` and browser demo) and `oto1-lite-isolate` (offline `--model oto1-lite-isolate` and browser demo) for lowest CPU (`0.81%` native / `1.26 ms` WASM SIMD paced p99, clearing the `2.0 ms` AudioWorklet gate).
+- **What didn't work:** `isolate-b-003` widened `p_user_far` to 0.35, which doubled leak. `isolate-b-004` lowered it to 0.15, but `best.pt` froze at step 8k of 20k (LR `6.94e-5`) because 16 validation batches were too noisy to pick a checkpoint. Path A+ Stage 3 v1 (`isolate-b40-001`, 60 s × `bs=4`, LR `1e-4`, 40k steps, `sir_db=(-8, 15)`) regressed to 6.59% / 3.73 leak on Krisp VI due to long-horizon GRU switching/fade on 3 `call_center` clips and `work` deletions (f16 vs q8 output SNR was 26.8–36.6 dB with matching RMS on those clips, pointing to the 60 s schedule rather than Q8 quantization); that evaluation finding motivated switching Stage 3 to a gentler 30 s × `bs=8` / `-5 dB` polish (`isolate-b40-002`).
 - **Shipped Oto-1 (Path A+, `oto1-b`, `C=40, H=224`, 1.10M params, Q8, ~927 KB brotli):**
-  - **Weights:** `.otow` per-row Q8 weight packing (`926 KB` Clean / `928 KB` Isolate brotli-11), zero DSP kernel changes.
+  - **Weights & timing:** `.otow` per-row Q8 weight packing (`926 KB` Clean / `928 KB` Isolate brotli-11), zero DSP kernel changes. Native macOS NEON: `1.69%` CPU (`59×` RTF, `p99.9 = 208–211 µs`, well inside the `≤ 5%` / `≤ 2000 µs` desktop gate). Browser WASM SIMD (Node/V8): `0.27 ms` racing (`2.5%` core), `2.56–3.18 ms` paced p99 (exceeds the `2.0 ms` single-quantum AudioWorklet overload guard on power-saving cores, so `/demo` recommends Oto-1 Lite for live browser mic use).
   - **Mixer (`tools/train/oto_train/data/mixer.py`):**
     - 100–350 Hz device high-pass at `p_hpf=0.30`, applied to both input and target.
     - SIR range `-8..15 dB` in Stage 2 (16 s) and `-5..15 dB` in Stage 3 (`--long-seq` 30 s polish).
     - A second overlapping background talker at `p_second_interferer=0.20`.
     - Bursty background talkers at `p_interferer_pause=0.30`: 20–55% of the clip is silenced, with cosine fades.
     - `p_user_far=0.20`; the 2.8/3.4 kHz HFP cut-offs are kept.
-  - **Validation:** `--val-batches 64`, 4× lower variance.
+  - **Validation & checkpoint selection:** `--val-batches 64` (4× lower variance on our own dev split). Every shipped artifact is the dev-set `val_loss` winner (`best.otow`), never cherry-picked on Krisp VI (note: Krisp VI scores were used to compare high-level training recipes such as Stage 3 v1 60 s vs Stage 3 v2 30 s, so the `0.29` leak score is a recipe-informed benchmark result rather than a first-try blind test).
   - **Winning 3-stage curriculum (official NeMo TN Krisp VI scores):**
-    1. `clean-b40-001` (`4 s × 128`, LR `2e-3`, 150k steps): **8.94% WER / 8.49 leak** (shipped as `oto1_clean.otow`, down from 12.08% on `oto1-lite-clean` and beating DPDFNet-2 12.07% / DFN3 14.03%).
-    2. `isolate-b40-mid` (`16 s × 16`, LR `2e-4`, 40k steps, from `clean-b40-001/best.pt`): **5.75% WER / 0.79 leak**.
-    3. `isolate-b40-002` (`30 s × 8`, `--long-seq`, LR `5e-5`, 15k steps, `sir_db=(-5, 15)`, from `isolate-b40-mid/best.pt`): **5.49% WER [4.61, 6.39] / 0.29 leak [0.10, 0.54]** (shipped `best.otow` from step 10,000 as `oto1_isolate.otow` — `call_center` 5.35% / 0.27 leak vs Krisp 5.72% / 2.73; 25 leaked words total across 265 clips vs Krisp's 137 and Nearfield's 86).
+    1. `clean-b40-001` (`4 s × 128`, LR `2e-3`, 150k steps, `best.otow` @ 150k, `val_loss = 0.16185`): **8.94% WER / 8.49 leak** (shipped as `oto1_clean.otow`, down from 12.08% on `oto1-lite-clean` and beating DPDFNet-2 12.07% / DFN3 14.03%).
+    2. `isolate-b40-mid` (`16 s × 16`, LR `2e-4`, 40k steps, from `clean-b40-001/best.pt`, `best.otow` @ 32k, `val_loss = 0.22817`): **5.75% WER / 0.79 leak**.
+    3. `isolate-b40-002` (`30 s × 8`, `--long-seq`, LR `5e-5`, 15k steps, `sir_db=(-5, 15)`, from `isolate-b40-mid/best.pt`): **5.49% WER [4.61, 6.39] / 0.29 leak [0.10, 0.54]** (shipped `best.otow` selected by dev `val_loss = 0.23461` at step 10,000 vs `0.23466` at step 15,000 as `oto1_isolate.otow` — `call_center` 5.35% / 0.27 leak vs Krisp 5.72% / 2.73; 25 leaked words total across 265 clips vs Krisp's 137 and Nearfield's 86).
 - **Path B (follow-up after Path A+):**
   - **Model:** causal temporal convolutions (`k_t = 2–3`) in the encoder/decoder, with `C=40–48, H=224–256`.
   - **Weights:** Q8 (~1.1–1.3 MB brotli).
