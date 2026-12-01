@@ -1,29 +1,27 @@
 //! Fault injection for Voice Isolation's fail-closed design (plan 0002, Phase 2).
 //!
 //! The check runs for the model this build's [`Tier::Isolate`] resolves to ([`model_for`]):
-//! Oto-1 Isolate, or Nearfield in builds without `oto1`. Every case drives the real realtime
-//! path — [`CaptureStage`] (with the chain where [`placement_for`] puts it: inline for Oto-1,
-//! on the DSP worker for Nearfield), [`OutputStage`] and, for mode switches, the real control
-//! thread logic — with loud speech-like audio (−12 dBFS peak) standing in for the TV or a
-//! colleague, injects one fault and counts what reaches the output:
+//! Oto-1 Isolate. Every case drives the real realtime path — [`CaptureStage`] (running the
+//! chain inline via [`placement_for`]), [`OutputStage`] and, for mode switches, the real
+//! control thread logic — with loud speech-like audio (−12 dBFS peak) standing in for the TV
+//! or a colleague, injects one fault and counts what reaches the output:
 //!
-//! | case | fault, worker placement (Nearfield) | fault, inline placement (Oto-1) |
-//! |---|---|---|
-//! | `startup` | streams start: the worker has no wet audio yet | streams start: the model warms up |
-//! | `starvation` | the DSP worker stalls for a few blocks | capture callbacks stall; the output underruns |
-//! | `overflow_flush` | the worker stalls a whole ring, which is flushed and restarted | the output stalls until the ring overflows, then resyncs |
-//! | `inference_error` | the real model's inferences fail | the same (see below) |
-//! | `load_failure` | Voice Isolation fails to load while a non-isolating model runs | the same |
-//! | `mode_switch_preload` | Voice Isolation loads (slowly) while a non-isolating model runs | the same |
+//! | case | injected fault (inline placement, Oto-1) |
+//! |---|---|
+//! | `startup` | streams start: the model warms up |
+//! | `starvation` | capture callbacks stall; the output underruns |
+//! | `overflow_flush` | the output stalls until the ring overflows, then resyncs |
+//! | `inference_error` | the real model's inferences fail (see below) |
+//! | `load_failure` | Voice Isolation fails to load while a non-isolating model runs |
+//! | `mode_switch_preload` | Voice Isolation loads (slowly) while a non-isolating model runs |
 //!
 //! Inline, there is no worker to starve or flush: the capture callback runs the model itself,
-//! so its stalls are whole-path stalls, which is what the inline column injects.
+//! so its stalls are whole-path stalls.
 //!
-//! Nearfield fails an inference through its own error path ([`Denoiser::inject_fault`]).
-//! Oto-1's pure-Rust kernel has no runtime error path (no allocation, no OS calls), so for it
-//! a wrapper around the real model makes the failed frames behave as Nearfield's contract says
-//! a failed inference does (silence, [`Denoiser::last_frame_failed`]), and the case checks that
-//! the chain around the real model adds nothing during them.
+//! Oto-1's pure-Rust kernel has no runtime error path (no allocation, no OS calls), so a
+//! wrapper around the real model makes injected failed frames behave by contract (silence,
+//! [`Denoiser::last_frame_failed`]), and the case checks that the chain around the real model
+//! adds nothing during them.
 //!
 //! The two mode-switch cases each run twice: with the old stream's output callback answering
 //! the mute late but in time, and with it stalled (the streams are then stopped before the
@@ -36,8 +34,8 @@
 //!
 //! `oto fault-check --json` prints [`Report::to_json`], which `tools/eval/eval.py
 //! --fault-report` checks against `[voice_isolation.fault_injection]` in `gates.toml`. It needs
-//! the real isolating model (the `oto1` or `nearfield` feature): without it, `inference_error`
-//! would only exercise the stand-in, so [`run_all`] refuses instead of reporting a pass.
+//! the real isolating model's embedded weights: without them, `inference_error` would only
+//! exercise the stand-in, so [`run_all`] refuses instead of reporting a pass.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -56,8 +54,6 @@ use crate::pipeline::{
 use crate::platform::Platform;
 use crate::{Command, Event, InputDevice, Levels, Settings, Strength, Tier};
 
-/// The `MODELS.toml` key of Nearfield's report.
-pub const MODEL_KEY: &str = "nearfield_v2_3_fast";
 /// The `MODELS.toml` key of Oto-1 Isolate's report.
 pub const OTO1_ISOLATE_KEY: &str = "oto1_isolate";
 /// The `MODELS.toml` key of Oto-1 Lite Isolate's report.
@@ -79,13 +75,6 @@ struct Target {
 impl Target {
     fn of(model: Model) -> Option<Self> {
         Some(match model {
-            Model::Nearfield => Target {
-                model,
-                key: MODEL_KEY,
-                isolator: "nearfield",
-                frame: 384,
-                latency: 2014,
-            },
             Model::Oto1Isolate => Target {
                 model,
                 key: OTO1_ISOLATE_KEY,
@@ -209,8 +198,8 @@ pub fn run_all() -> Result<Report, String> {
     let model = isolating_model();
     if !model.available() {
         return Err(format!(
-            "fault-check requires the `oto1` or `nearfield` feature to verify the real Voice \
-             Isolation model ({} is not in this build)",
+            "fault-check requires embedded weights to verify the real Voice Isolation model ({} \
+             is not embedded in this build)",
             model.name()
         ));
     }
@@ -306,16 +295,15 @@ fn silencer_for(t: Target) -> Chain {
     Chain::with_denoiser(t.model, Box::new(s))
 }
 
-/// The perfect isolator reported as Nearfield (worker placement), for other modules' tests.
+/// The perfect isolator reported as Oto-1 Isolate, for other modules' tests.
 #[cfg(test)]
 pub(crate) fn silencer() -> Chain {
-    silencer_for(Target::of(Model::Nearfield).expect("Nearfield isolates"))
+    silencer_for(Target::of(Model::Oto1Isolate).expect("Oto-1 Isolate isolates"))
 }
 
 /// Wraps a model without a fault hook: an injected failure makes the next frames do what a
 /// failed inference does by contract (silence out, [`Denoiser::last_frame_failed`]). For Oto-1,
 /// whose kernel cannot fail at runtime.
-#[cfg_attr(not(feature = "oto1"), allow(dead_code))]
 struct Faulty<D> {
     inner: D,
     fail: u32,
@@ -362,13 +350,9 @@ impl<D: Denoiser> Denoiser for Faulty<D> {
     }
 }
 
-/// The real model for `inference_error`, and the report's `isolator`. The silencer stands in
-/// when the model is not compiled in (plumbing tests only; [`run_all`] refuses that).
+/// The real model for `inference_error`, and the report's `isolator`.
 fn real_chain(t: Target) -> Result<(Chain, &'static str), String> {
     match t.model {
-        #[cfg(feature = "nearfield")]
-        Model::Nearfield => Ok((Chain::with_model(Model::Nearfield)?, t.isolator)),
-        #[cfg(feature = "oto1")]
         Model::Oto1Isolate => {
             let inner = oto_dsp::Oto1::embedded_isolate()?;
             let model = Faulty {
@@ -378,7 +362,6 @@ fn real_chain(t: Target) -> Result<(Chain, &'static str), String> {
             };
             Ok((Chain::with_denoiser(t.model, Box::new(model)), t.isolator))
         }
-        #[cfg(feature = "oto1")]
         Model::Oto1LiteIsolate => {
             let inner = oto_dsp::Oto1::embedded_lite_isolate()?;
             let model = Faulty {
@@ -748,22 +731,22 @@ fn mode_switch_once(
     let tier_model: fn(Tier) -> Model = match t.model {
         Model::Oto1Isolate => |tier| match tier {
             Tier::Isolate => Model::Oto1Isolate,
-            _ => Model::RNNoise,
+            _ => Model::Oto1LiteClean,
         },
         Model::Oto1LiteIsolate => |tier| match tier {
             Tier::Isolate => Model::Oto1LiteIsolate,
-            _ => Model::RNNoise,
+            _ => Model::Oto1LiteClean,
         },
         _ => |tier| match tier {
-            Tier::Isolate => Model::Nearfield,
-            _ => Model::RNNoise,
+            Tier::Isolate => Model::Oto1Isolate,
+            _ => Model::Oto1LiteClean,
         },
     };
     let settings = Settings {
         enabled: true,
         input_device: None,
         strength,
-        tier: Tier::Light,
+        tier: Tier::Lite,
         voice_preset: crate::VoicePreset::Off,
     };
     let (tx, rx) = mpsc::channel();
@@ -876,31 +859,14 @@ mod tests {
         report
     }
 
-    /// Nearfield: the chain runs on the DSP worker.
-    #[test]
-    fn every_fault_case_fails_closed_nearfield() {
-        assert_eq!(placement_for(Model::Nearfield), Placement::Worker);
-        let report = assert_fails_closed(Model::Nearfield);
-        assert!(
-            report
-                .to_json()
-                .starts_with("{\"model\":\"nearfield_v2_3_fast\"")
-        );
-        let real = cfg!(feature = "nearfield");
-        for c in report.cases.iter().filter(|c| c.case == "inference_error") {
-            assert_eq!(c.isolator, if real { "nearfield" } else { "silencer" });
-        }
-    }
-
     /// Oto-1 Isolate: the chain runs inline, so stalls are capture and output stalls.
     #[test]
     fn every_fault_case_fails_closed_oto1_isolate() {
         assert_eq!(placement_for(Model::Oto1Isolate), Placement::Inline);
         let report = assert_fails_closed(Model::Oto1Isolate);
         assert!(report.to_json().starts_with("{\"model\":\"oto1_isolate\""));
-        let real = cfg!(feature = "oto1");
         for c in report.cases.iter().filter(|c| c.case == "inference_error") {
-            assert_eq!(c.isolator, if real { "oto1_isolate" } else { "silencer" });
+            assert_eq!(c.isolator, "oto1_isolate");
         }
     }
 
@@ -914,41 +880,23 @@ mod tests {
                 .to_json()
                 .starts_with("{\"model\":\"oto1_lite_isolate\"")
         );
-        let real = cfg!(feature = "oto1");
         for c in report.cases.iter().filter(|c| c.case == "inference_error") {
-            assert_eq!(
-                c.isolator,
-                if real {
-                    "oto1_lite_isolate"
-                } else {
-                    "silencer"
-                }
-            );
+            assert_eq!(c.isolator, "oto1_lite_isolate");
         }
     }
 
-    /// `oto fault-check` checks what the Isolate tier runs; a build without that model refuses
-    /// to report on it rather than passing a stand-in.
+    /// `oto fault-check` checks what the Isolate tier runs (Oto-1 Isolate).
     #[test]
     fn run_all_checks_the_isolate_tier_model() {
         let model = isolating_model();
-        let want = if cfg!(feature = "oto1") {
-            Model::Oto1Isolate
-        } else {
-            Model::Nearfield
-        };
-        assert_eq!(model, want);
-        if model.available() {
-            return; // the `every_fault_case_fails_closed_*` tests cover the real run
-        }
-        let e = run_all().unwrap_err();
-        assert!(e.contains("`oto1` or `nearfield` feature"), "{e}");
+        assert_eq!(model, Model::Oto1Isolate);
+        assert!(model.available());
     }
 
     /// Only isolating models have a report.
     #[test]
     fn non_isolating_models_are_refused() {
-        assert!(run_cases(Model::RNNoise).is_err());
+        assert!(run_cases(Model::Oto1LiteClean).is_err());
         assert!(Target::of(Model::Oto1Clean).is_none());
     }
 
@@ -956,7 +904,7 @@ mod tests {
     #[test]
     fn faulty_wrapper_fails_the_injected_frames() {
         let mut f = Faulty {
-            inner: oto_dsp::RnNoise::new(),
+            inner: oto_dsp::Passthrough::new(512),
             fail: 0,
             failed: false,
         };
@@ -975,17 +923,23 @@ mod tests {
     }
 
     /// The harness is sensitive: the same faults with a chain that does not fail closed (the
-    /// perfect isolator reported as a noise model) leak the raw mic.
+    /// perfect isolator reported as a noise model, placed on the worker) leak the raw mic.
     #[test]
     fn non_fail_closed_chain_is_caught_leaking() {
         let sh = shared(Strength::Balanced);
         let src = background(2.0);
         let silencer = Silencer {
-            frame: 384,
-            latency: 2014,
+            frame: 512,
+            latency: 512,
         };
-        let chain = Chain::with_denoiser(Model::DeepFilterNet3, Box::new(silencer));
-        let mut rig = Rig::new(chain, &sh).unwrap();
+        let chain = Chain::with_denoiser(Model::Oto1Clean, Box::new(silencer));
+        let (prod, cons) = RingBuffer::new(RING_CAPACITY);
+        let cap =
+            CaptureStage::with_placement(RATE, BLOCK, chain, prod, sh.clone(), Placement::Worker)
+                .unwrap();
+        let target = target_fill(BLOCK, RATE, BLOCK, RATE);
+        let out = OutputStage::new(cons, RATE, target, sh.clone()).unwrap();
+        let mut rig = Rig { cap, out };
         let (mut pos, mut buf, mut leaks) = (0, [0.0f32; BLOCK], Leaks::default());
         for b in 0..300 {
             let stalled = (150..153).contains(&b);

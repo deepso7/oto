@@ -81,11 +81,8 @@ notarize() {
 }
 
 echo "==> Bundle"
-# FastEnhancer's weights licence is unstated upstream and Nearfield is not cleared to ship:
-# releases leave `fastenhancer` and `nearfield` out and ship Oto-1 Clean and Isolate,
-# DeepFilterNet3, DPDFNet-2 and RNNoise (bundle.sh builds the Intel slice without `onnx`, which
-# has no prebuilt x86_64 macOS runtime).
-OTO_FEATURES=oto1,dfn3,onnx UNIVERSAL=1 SIGN_ID="$SIGN_ID" "$ROOT/scripts/macos/bundle.sh"
+# Pure-Rust Oto-1 and Oto-1 Lite ship identically on both arm64 and x86_64 slices.
+UNIVERSAL=1 SIGN_ID="$SIGN_ID" "$ROOT/scripts/macos/bundle.sh"
 
 VERSION="$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")"
 ARCHS="$(lipo -archs "$APP/Contents/MacOS/oto-app")"

@@ -1477,11 +1477,7 @@ mod tests {
         let dev = device_for_uid(&uid).expect("no such microphone");
         let rate = rate_of(dev);
         let frames = set_buffer_frames(dev, scaled_io_frames(IN_IO_FRAMES, rate)) as usize;
-        let model = if Model::DeepFilterNet3.available() {
-            Model::DeepFilterNet3
-        } else {
-            Model::RNNoise
-        };
+        let model = Model::Oto1Clean;
         for workgroup in [false, true] {
             // The mic clocks the callbacks; the signal is synthetic noisy speech, so the model
             // really runs (a mic without permission delivers digital silence, which it skips).
@@ -1628,7 +1624,7 @@ mod tests {
         let mut models = vec![s0.model];
         for i in 0..n_switches {
             let tier = if i % 2 == 0 {
-                Tier::Light
+                Tier::Lite
             } else {
                 Tier::Standard
             };

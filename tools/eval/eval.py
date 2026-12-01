@@ -42,7 +42,7 @@ import metrics as mx  # noqa: E402
 from wavio import Audio, read_wav, write_wav  # noqa: E402
 
 REPO = HERE.parent.parent
-DEFAULT_MODELS = ["rnnoise", "oto1_clean", "dpdfnet2_48khz_hr"]
+DEFAULT_MODELS = ["oto1_clean", "oto1_lite_clean"]
 STRENGTHS = ["light", "balanced", "strong"]
 # Engine attenuation caps per strength (oto-engine `Strength`); Strong is unlimited, 60 dB here.
 # Used only by the oracle processor.
@@ -1318,7 +1318,7 @@ def run_bench(binary: str, models: list[ModelSpec], gates: dict, seconds: float,
 
 
 # What `oto fault-check --json` reports as `isolator` when the real isolating model ran.
-REAL_MODEL_ISOLATORS = ("oto1_isolate", "nearfield")
+REAL_MODEL_ISOLATORS = ("oto1_isolate",)
 
 
 def evaluate_fault_report(report: dict, gates: dict) -> dict:
@@ -1327,7 +1327,7 @@ def evaluate_fault_report(report: dict, gates: dict) -> dict:
     "fallback_to_other_model", "isolator"}]}. Every case × strength must be present: the bar is
     hard. `real_model_cases` must have run the real model, not the "silencer" stand-in:
     `isolator` must be one of `real_model_isolator` (a name or a list of names; by default
-    Oto-1 Isolate's "oto1_isolate" or Nearfield's "nearfield")."""
+    Oto-1 Isolate's "oto1_isolate")."""
     g = gates.get("voice_isolation", {}).get("fault_injection", {})
     want = g.get("real_model_isolator", list(REAL_MODEL_ISOLATORS))
     want = [want] if isinstance(want, str) else list(want)

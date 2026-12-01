@@ -45,14 +45,10 @@ scripts/macos/install-driver.sh
 scripts/macos/bundle.sh && open target/bundle/Oto.app
 ```
 
-To run the headless `oto` CLI without the menu-bar UI:
+To run the headless `oto` CLI without the menu-bar UI (on both Apple Silicon and Intel Macs):
 
 ```bash
-# Apple Silicon
 cargo run --release -p oto-cli -- run
-
-# Intel Mac (ONNX Runtime has no prebuilt x86_64 macOS binary)
-cargo run --release -p oto-cli --no-default-features --features oto1,dfn3 -- run
 ```
 
 ## Updates and recovery
@@ -62,11 +58,7 @@ Oto checks for signed releases automatically every 24 hours (or on demand in **S
 If a power loss or crash ever interrupts an update mid-swap, run the recovery command from a source checkout (see [Build from source](#build-from-source)):
 
 ```bash
-# Apple Silicon
 cargo run --release -p oto-cli -- recover-update
-
-# Intel Mac
-cargo run --release -p oto-cli --no-default-features --features oto1,dfn3 -- recover-update
 ```
 
 It safely finishes or rolls back the interrupted update and does nothing if everything is already clean.

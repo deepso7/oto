@@ -11,4 +11,4 @@ description = "Oto-1 for browser AudioWorklets: a wasm-bindgen-free cdylib with 
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-oto-dsp = { workspace = true, features = ["oto1"] }
+oto-dsp = { workspace = true }

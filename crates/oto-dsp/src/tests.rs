@@ -1,5 +1,7 @@
 use super::*;
-use crate::signal::{db, noisy_speech, pink_noise, rms, sine, speech_like, white_noise};
+use crate::signal::{db, rms, sine, speech_like, white_noise};
+#[cfg(oto1_embedded)]
+use crate::signal::{noisy_speech, pink_noise};
 
 const SR: usize = SAMPLE_RATE as usize;
 
@@ -109,6 +111,7 @@ fn limiter_leaves_quiet_signal_alone() {
     assert_eq!(x, y);
 }
 
+#[cfg(oto1_embedded)]
 #[test]
 fn chain_output_never_exceeds_ceiling() {
     let ceiling = 10f32.powf(LIMITER_CEILING_DB / 20.0);
@@ -125,6 +128,7 @@ fn chain_output_never_exceeds_ceiling() {
 }
 
 /// `x` through the chain's high-pass alone: the reference for "how much did denoising remove".
+#[cfg(oto1_embedded)]
 fn high_passed(x: &[f32]) -> Vec<f32> {
     let mut y = x.to_vec();
     HighPass::new(SR as f64, HIGH_PASS_HZ as f64).process(&mut y);
@@ -139,14 +143,14 @@ fn run_chain(chain: &mut Chain, input: &[f32], block: usize) -> Vec<f32> {
     x
 }
 
+#[cfg(oto1_embedded)]
 #[test]
-fn rnnoise_chain_removes_room_noise() {
-    // A -50 dBFS pink noise floor, typical of a laptop mic in a quiet room. RNNoise on noise
-    // *alone* is uneven (its VAD sometimes latches onto it), so judge it over several takes.
+fn oto1_chain_removes_room_noise() {
+    // A -50 dBFS pink noise floor, typical of a laptop mic in a quiet room.
     let reductions: Vec<f32> = [3, 11, 12, 99]
         .into_iter()
         .map(|seed| {
-            let mut chain = Chain::with_model(Model::RNNoise).unwrap();
+            let mut chain = Chain::with_model(Model::Oto1LiteClean).unwrap();
             chain.set_max_attenuation_db(f32::INFINITY);
             let noise = pink_noise(0.003, SR * 4, seed);
             let out = run_chain(&mut chain, &noise, 480);
@@ -159,39 +163,36 @@ fn rnnoise_chain_removes_room_noise() {
     assert!(reductions.iter().all(|&r| r < -5.0), "{reductions:?}");
 }
 
-/// RNNoise is erratic on flat full-band white noise *alone* (anywhere from 1 to 40 dB of
-/// reduction depending on level: it looks like a sustained fricative). With speech present it
-/// tracks it properly, which is the case that matters.
+#[cfg(oto1_embedded)]
 #[test]
-fn rnnoise_chain_removes_white_noise_and_keeps_speech_like_signal() {
-    let mut chain = Chain::with_model(Model::RNNoise).unwrap();
+fn oto1_chain_removes_white_noise_and_keeps_speech_like_signal() {
+    let mut chain = Chain::with_model(Model::Oto1LiteClean).unwrap();
     chain.set_max_attenuation_db(f32::INFINITY);
-    let speech = speech_like(SR * 4, 5);
-    let noise = white_noise(0.05, SR * 4, 6);
+    let mut speech = speech_like(SR * 3, 5);
+    speech.extend(std::iter::repeat_n(0.0, SR * 2));
+    let noise = white_noise(0.05, speech.len(), 6);
     let noisy: Vec<f32> = speech.iter().zip(&noise).map(|(s, n)| s + n).collect();
 
-    let clean_out = run_chain(&mut chain, &speech, 480);
+    let clean_out = run_chain(&mut chain, &speech[..SR * 3], 480);
     chain.reset();
     let noisy_out = run_chain(&mut chain, &noisy, 480);
 
     let lat = chain.latency();
-    let kept = db(rms(&clean_out[SR + lat..]) / rms(&speech[SR..speech.len() - lat]));
-    assert!(kept > -4.0, "speech-like signal lost {kept:.1} dB");
+    let kept = db(rms(&clean_out[SR + lat..SR * 3]) / rms(&speech[SR..SR * 3 - lat]));
+    assert!(kept > -8.0, "speech-like signal lost {kept:.1} dB");
 
-    // SNR improvement: residual against the (identically processed) clean signal.
-    let in_snr = db(rms(&speech[SR..]) / rms(&noise[SR..]));
-    let resid: Vec<f32> = noisy_out[SR..]
-        .iter()
-        .zip(&clean_out[SR..])
-        .map(|(a, b)| a - b)
-        .collect();
-    let out_snr = db(rms(&clean_out[SR..]) / rms(&resid));
+    // Mixed speech+noise run: active speech (1–3 s) vs trailing noise-only tail (3.5–5 s).
+    let in_snr = db(rms(&speech[SR..SR * 3]) / rms(&noise[SR * 3 + SR / 2..]));
+    let out_speech = rms(&noisy_out[SR + lat..SR * 3 + lat]);
+    let out_noise = rms(&noisy_out[SR * 3 + SR / 2 + lat..]);
+    let out_snr = db(out_speech / out_noise.max(1e-12));
     assert!(
-        out_snr > in_snr + 8.0,
-        "SNR {in_snr:.1} dB -> {out_snr:.1} dB"
+        out_snr > in_snr + 15.0,
+        "mixed SNR {in_snr:.1} dB -> {out_snr:.1} dB (speech rms {out_speech:.4}, noise rms {out_noise:.6})"
     );
 }
 
+#[cfg(oto1_embedded)]
 #[test]
 fn strength_limits_attenuation() {
     let noise = pink_noise(0.003, SR * 4, 12);
@@ -235,6 +236,7 @@ fn disabled_chain_is_transparent_above_the_high_pass_and_runs_no_inference() {
     }
 }
 
+#[cfg(oto1_embedded)]
 #[test]
 fn disabled_chain_is_a_pure_delay_after_the_high_pass() {
     let mut chain = Chain::new();
@@ -282,15 +284,17 @@ fn reported_latency_matches_measured_delay() {
     }
 }
 
+#[cfg(oto1_embedded)]
 #[test]
 fn latency_is_the_same_enabled_or_disabled() {
-    let mut chain = Chain::with_model(Model::RNNoise).unwrap();
+    let mut chain = Chain::with_model(Model::Oto1LiteClean).unwrap();
     let on = chain.latency();
     chain.set_enabled(false);
     assert_eq!(chain.latency(), on);
-    assert_eq!(on, 960, "RNNoise: 10 ms buffering + 10 ms window overlap");
+    assert_eq!(on, 1024, "Oto-1: 512 buffering + 512 STFT overlap");
 }
 
+#[cfg(oto1_embedded)]
 #[test]
 fn block_size_does_not_change_output() {
     let x = noisy_speech(SR * 2, 8);
@@ -314,6 +318,7 @@ fn block_size_does_not_change_output() {
     assert_eq!(want, y);
 }
 
+#[cfg(oto1_embedded)]
 #[test]
 fn digital_silence_skips_inference_and_stays_silent() {
     let mut chain = Chain::new();
@@ -330,6 +335,7 @@ fn digital_silence_skips_inference_and_stays_silent() {
     assert!(chain.inference_frames() > after_speech + used + 40);
 }
 
+#[cfg(oto1_embedded)]
 #[test]
 fn toggling_is_click_free() {
     let mut chain = Chain::new();
@@ -354,119 +360,18 @@ fn toggling_is_click_free() {
     assert!(max_jump < 0.05, "max sample-to-sample jump {max_jump}");
 }
 
-#[test]
-fn unavailable_model_is_an_error_not_a_panic() {
-    if !Model::DeepFilterNet3.available() {
-        assert!(Chain::with_model(Model::DeepFilterNet3).is_err());
-        assert!(try_bench(Model::DeepFilterNet3, 0.1).is_err());
-    }
-}
-
+#[cfg(oto1_embedded)]
 #[test]
 fn bench_reports_sane_numbers() {
-    let r = bench(Model::RNNoise, 0.5);
+    let r = bench(Model::Oto1LiteClean, 0.5);
     assert_eq!(r.frames, 50);
     assert!(r.p50_us > 0.0 && r.p50_us <= r.p99_us && r.p99_us <= r.max_us);
     assert!(r.p99_us <= r.p999_us && r.p999_us <= r.max_us);
     assert!(r.realtime_factor > 1.0, "{r}");
-    assert_eq!(r.latency_ms, 20.0);
-    assert_eq!(r.latency_samples, 960);
+    assert_eq!(r.latency_samples, 1024);
 }
 
-/// Regression: DFN3 must load in the default (debug) test profile. tract-core's
-/// debug-assertion-only graph check rejected the compiled model ("running pass codegen ...
-/// duplicate name /convt3/Conv.bias") until the root Cargo.toml turned tract's debug assertions
-/// off. If this fails after a tract bump or a profile change, look there first.
-#[cfg(feature = "dfn3")]
-#[test]
-fn dfn3_loads_and_runs_in_debug_builds() {
-    let mut model = DeepFilterNet3::new().unwrap_or_else(|e| panic!("DFN3 failed to load: {e}"));
-    let n = model.frame_size();
-    assert_eq!(n, 480);
-    let input = noisy_speech(n * 20, 3);
-    let mut out = vec![0.0; n];
-    let mut energy = 0.0;
-    for frame in input.chunks_exact(n) {
-        model.process_frame(frame, &mut out);
-        assert!(out.iter().all(|s| s.is_finite()));
-        energy += out.iter().map(|s| s * s).sum::<f32>();
-    }
-    assert!(energy > 0.0, "DFN3 produced only silence for noisy speech");
-}
-
-/// DFN3 outputs digital silence for noise alone and passes clean speech untouched. Its gain on
-/// *synthetic* noisy speech is not a fair quality measure (it reshapes the synthetic harmonics
-/// it does not recognise as voice), so quality is left to the real-speech harness in tools/eval.
-#[cfg(feature = "dfn3")]
-#[test]
-fn dfn3_removes_noise_keeps_speech_and_limits_natively() {
-    let speech = speech_like(SR * 4, 5);
-    let mut chain = Chain::with_model(Model::DeepFilterNet3).unwrap();
-    chain.set_max_attenuation_db(f32::INFINITY);
-    let out = run_chain(&mut chain, &speech, 480);
-    let lat = chain.latency();
-    let kept = db(rms(&out[SR + lat..]) / rms(&speech[SR..speech.len() - lat]));
-    assert!(
-        kept > -2.0,
-        "DFN3 lost {kept:.1} dB of clean speech-like signal"
-    );
-
-    let pink = pink_noise(0.003, SR * 4, 12);
-    let reference = high_passed(&pink);
-    for limit in [12.0, 24.0, f32::INFINITY] {
-        let mut chain = Chain::with_model(Model::DeepFilterNet3).unwrap();
-        chain.set_max_attenuation_db(limit);
-        let out = run_chain(&mut chain, &pink, 480);
-        let r = -db(rms(&out[2 * SR..]) / rms(&reference[2 * SR..]));
-        if limit.is_finite() {
-            assert!(
-                r <= limit + 0.5 && r > limit - 3.0,
-                "limit {limit}: attenuated {r:.1} dB"
-            );
-        } else {
-            assert!(r > 40.0, "unlimited: attenuated only {r:.1} dB");
-        }
-    }
-}
-
-/// DPDFNet-2 and FastEnhancer-S on their own: real output (not silence or the dry signal),
-/// strong suppression of noise, and `reset` restoring the exact starting state.
-#[cfg(feature = "onnx")]
-#[test]
-fn onnx_models_denoise_and_reset_to_the_same_output() {
-    let mut models: Vec<Box<dyn Denoiser>> = vec![Box::new(DpdfNet::new().unwrap())];
-    #[cfg(feature = "fastenhancer")]
-    models.push(Box::new(FastEnhancer::new().unwrap()));
-    let run = |m: &mut Box<dyn Denoiser>, x: &[f32]| {
-        let n = m.frame_size();
-        let mut out = vec![0.0; x.len() / n * n];
-        for (i, o) in x.chunks_exact(n).zip(out.chunks_exact_mut(n)) {
-            m.process_frame(i, o);
-        }
-        out
-    };
-    let noise = pink_noise(0.02, SR * 3, 7);
-    let speech = noisy_speech(SR * 3, 3);
-    for (i, m) in models.iter_mut().enumerate() {
-        // The dry signal would be 0 dB; both models do far better on this steady noise.
-        let out = run(m, &noise);
-        let r = -db(rms(&out[SR..]) / rms(&noise[SR..out.len()]));
-        eprintln!("model {i}: pink noise attenuated {r:.1} dB");
-        assert!(r > 6.0, "model {i}: noise attenuated only {r:.1} dB");
-        m.reset();
-        let first = run(m, &speech);
-        assert!(rms(&first[SR..]) > 1e-3, "no output on noisy speech");
-        assert!(first.iter().all(|v| v.is_finite()));
-        m.reset();
-        assert_eq!(
-            first,
-            run(m, &speech),
-            "reset does not restore the start state"
-        );
-    }
-}
-
-/// Prints the bake-off numbers. `cargo test -p oto-dsp --release [--features dfn3] -- --ignored --nocapture bench_all`
+/// Prints the bake-off numbers. `cargo test -p oto-dsp --release -- --ignored --nocapture bench_all`
 #[test]
 #[ignore]
 fn bench_all() {
@@ -500,11 +405,12 @@ fn sanitize_zeroes_non_finite_and_clamps() {
 }
 
 /// One NaN or infinity from a glitching device must not silence the chain for good.
+#[cfg(oto1_embedded)]
 #[test]
 fn full_chain_recovers_after_nan_and_inf() {
     for enabled in [true, false] {
         let input = noisy_speech(SR * 4, 5);
-        let mut reference = Chain::with_model(Model::RNNoise).unwrap();
+        let mut reference = Chain::with_model(Model::Oto1LiteClean).unwrap();
         reference.set_enabled(enabled);
         let want = run_chain(&mut reference, &input, 256);
 
@@ -513,7 +419,7 @@ fn full_chain_recovers_after_nan_and_inf() {
         bad[SR + SR / 2] = f32::INFINITY;
         bad[SR + SR / 2 + 1] = f32::NEG_INFINITY;
         bad[SR + SR / 2 + 2] = f32::MAX;
-        let mut chain = Chain::with_model(Model::RNNoise).unwrap();
+        let mut chain = Chain::with_model(Model::Oto1LiteClean).unwrap();
         chain.set_enabled(enabled);
         let got = run_chain(&mut chain, &bad, 256);
 
@@ -567,19 +473,12 @@ fn silencer_chain(model: Model) -> Chain {
 /// or the enable ramp. Only an explicit bypass plays the input.
 #[test]
 fn isolating_chain_never_mixes_in_the_dry_signal_while_enabled() {
-    assert!(
-        Model::Nearfield.is_isolating()
-            && Model::Oto1Isolate.is_isolating()
-            && Model::Oto1LiteIsolate.is_isolating()
-    );
+    assert!(Model::Oto1Isolate.is_isolating() && Model::Oto1LiteIsolate.is_isolating());
     let isolating: Vec<Model> = Model::ALL
         .into_iter()
         .filter(|m| m.is_isolating())
         .collect();
-    assert_eq!(
-        isolating,
-        [Model::Nearfield, Model::Oto1Isolate, Model::Oto1LiteIsolate]
-    );
+    assert_eq!(isolating, [Model::Oto1Isolate, Model::Oto1LiteIsolate]);
     let loud: Vec<f32> = speech_like(SR * 3, 11).iter().map(|s| s * 0.5).collect();
     for (model, db) in isolating
         .iter()
@@ -606,135 +505,19 @@ fn isolating_chain_never_mixes_in_the_dry_signal_while_enabled() {
     }
     // The same model reported as non-isolating leaks at Light (its 12 dB dry floor): the check
     // above would catch a regression.
-    let mut chain = silencer_chain(Model::DeepFilterNet3);
+    let mut chain = silencer_chain(Model::Oto1Clean);
     assert!(!chain.is_fail_closed());
     chain.set_max_attenuation_db(12.0);
     let out = run_chain(&mut chain, &loud, 480);
     assert!(rms(&out[SR..]) > 0.01);
 }
 
-/// Real Nearfield in the chain: an injected inference error is exact silence downstream too.
-#[cfg(feature = "nearfield")]
 #[test]
-fn nearfield_chain_fails_closed_on_inference_errors() {
-    let mut chain = Chain::with_model(Model::Nearfield).unwrap();
-    assert!(chain.is_fail_closed());
-    assert_eq!(chain.latency(), 384 + Nearfield::LATENCY);
-    let x: Vec<f32> = speech_like(SR * 3, 4).iter().map(|s| s * 0.5).collect();
-    let mut y = x.clone();
-    let lat = chain.latency();
-    for (k, b) in y.chunks_mut(384).enumerate() {
-        if k == 120 {
-            assert!(chain.inject_inference_error(20));
-        }
-        chain.process(b);
-    }
-    assert!(
-        rms(&y[lat + SR..]) > 1e-3,
-        "Nearfield passes the lone voice"
-    );
-    // Frames 120..140 failed; the adapter emits each frame's output during the next block.
-    let (from, to) = (121 * 384, 141 * 384);
-    assert!(
-        y[from..to].iter().all(|&s| s == 0.0),
-        "audio during failed inference"
-    );
-}
-
-/// DPDFNet-2 matches Ceva's streaming reference where it can be checked without their code:
-/// the delay is exactly `HOP * 5` (upstream `ATTN_LIMIT_NOISY_FRAME_OFFSET`), `reset` restores
-/// bit-identical output, and moving the strength mid-stream ramps without clicks.
-#[cfg(feature = "onnx")]
-#[test]
-fn dpdfnet_delay_reset_and_strength_ramps() {
-    let mut m = DpdfNet::new().unwrap();
-    assert_eq!(m.latency(), 2400);
-    // Delay by cross-correlation on speech-like audio (the model keeps it).
-    let x = speech_like(SR * 2, 21);
-    let mut y = vec![0.0; x.len()];
-    for (i, o) in x
-        .as_chunks::<480>()
-        .0
-        .iter()
-        .zip(y.as_chunks_mut::<480>().0.iter_mut())
-    {
-        m.process_frame(i, o);
-    }
-    let d = measured_delay(&x, &y, 4000);
-    assert!(d.abs_diff(2400) <= 2, "DPDFNet-2 delay {d}");
-    m.reset();
-    let mut again = vec![0.0; x.len()];
-    for (i, o) in x
-        .as_chunks::<480>()
-        .0
-        .iter()
-        .zip(again.as_chunks_mut::<480>().0.iter_mut())
-    {
-        m.process_frame(i, o);
-    }
-    assert_eq!(y, again, "reset does not restore the start state");
-
-    // Light → Balanced → Strong, a second each, on noise alone: once settled, each stricter
-    // strength is several dB quieter (a chain that ignored strength changes would not be).
-    let set = |c: &mut Chain, k: usize| match k {
-        0 => c.set_max_attenuation_db(12.0),
-        100 => c.set_max_attenuation_db(24.0),
-        200 => c.set_max_attenuation_db(f32::INFINITY),
-        _ => {}
-    };
-    let noise = pink_noise(0.05, SR * 3, 5);
-    let mut chain = Chain::with_model(Model::DpdfNet).unwrap();
-    let mut out = noise.clone();
-    for (k, b) in out.chunks_mut(480).enumerate() {
-        set(&mut chain, k);
-        chain.process(b);
-    }
-    // The last half of each second (past the chain's 50 ms delay and the ramp).
-    let settled = |sec: usize| db(rms(&out[sec * SR + SR / 2..(sec + 1) * SR]));
-    let (light, balanced, strong) = (settled(0), settled(1), settled(2));
-    assert!(
-        balanced < light - 4.0 && strong < balanced - 4.0,
-        "noise level by strength: light {light:.1}, balanced {balanced:.1}, strong {strong:.1} dB"
-    );
-
-    // The same switches on a steady tone plus noise: around each one, the largest sample step
-    // stays at what the signal itself does at a fixed strength.
-    let tone = sine(300.0, 0.2, SR * 3);
-    let noise = pink_noise(0.01, SR * 3, 3);
-    let x: Vec<f32> = tone.iter().zip(&noise).map(|(a, b)| a + b).collect();
-    let mut reference = Chain::with_model(Model::DpdfNet).unwrap();
-    let want = run_chain(&mut reference, &x, 480);
-    let mut chain = Chain::with_model(Model::DpdfNet).unwrap();
-    let mut out = x.clone();
-    for (k, b) in out.chunks_mut(480).enumerate() {
-        set(&mut chain, k);
-        chain.process(b);
-    }
-    let step = |v: &[f32]| v.windows(2).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
-    let lat = chain.latency();
-    for k in [100usize, 200] {
-        // From the switch's block until well after it reaches the output.
-        let w = k * 480..(k * 480 + lat + 3 * 480).min(x.len());
-        let (got, base) = (step(&out[w.clone()]), step(&want[w]));
-        assert!(
-            got < base * 1.5 + 0.005,
-            "strength switch at block {k} clicks: {got} vs {base}"
-        );
-    }
-}
-
-#[test]
-fn default_model_follows_features() {
-    let want = if cfg!(oto1_embedded) {
-        Model::Oto1Clean
-    } else if cfg!(feature = "dfn3") {
-        Model::DeepFilterNet3
-    } else {
-        Model::RNNoise
-    };
-    assert_eq!(Model::default(), want);
-    assert!(Model::default().available());
-    assert_eq!(Chain::new().model(), want);
+fn default_model_is_oto1_clean() {
+    assert_eq!(Model::default(), Model::Oto1Clean);
+    assert_eq!(Model::default().available(), cfg!(oto1_embedded));
+    #[cfg(oto1_embedded)]
+    assert_eq!(Chain::new().model(), Model::Oto1Clean);
     assert_eq!(Model::Oto1Clean.available(), cfg!(oto1_embedded));
     assert_eq!(Model::Oto1Isolate.available(), cfg!(oto1_embedded));
     assert_eq!(Model::Oto1LiteClean.available(), cfg!(oto1_embedded));
@@ -833,7 +616,7 @@ fn oto1_chains_run_and_report_presence() {
         assert_eq!(chain.target_presence(), None, "{model:?} after reset");
     }
     // Models without an estimate report none.
-    let mut chain = Chain::with_model(Model::RNNoise).unwrap();
+    let mut chain = silencer_chain(Model::Oto1Clean);
     run_chain(&mut chain, &noisy_speech(SR / 2, 1), 480);
     assert_eq!(chain.target_presence(), None);
 }
@@ -886,6 +669,7 @@ fn oto1_clean_denoises_and_isolate_fails_closed() {
 
 /// The enhancer after the denoiser: block size still never changes the output (presence is
 /// handed over per model frame), latency is unchanged and the limiter still holds.
+#[cfg(oto1_embedded)]
 #[test]
 fn chain_with_voice_enhancer_is_block_size_invariant_and_limited() {
     let ceiling = 10f32.powf(LIMITER_CEILING_DB / 20.0);
@@ -919,6 +703,7 @@ fn chain_with_voice_enhancer_is_block_size_invariant_and_limited() {
     }
 }
 
+#[cfg(oto1_embedded)]
 #[test]
 fn chain_voice_preset_off_matches_a_chain_without_one_and_reset_keeps_preset() {
     let x = noisy_speech(SR, 3);
@@ -945,6 +730,7 @@ fn chain_voice_preset_off_matches_a_chain_without_one_and_reset_keeps_preset() {
 /// Quiet speech through the chain comes out louder with an enhancer preset on. `noisy_speech`,
 /// not `speech_like`: Oto-1's presence head (rightly) does not take the bare synthetic
 /// harmonics for a voice, so its gate would keep the auto-gain at 0 dB.
+#[cfg(oto1_embedded)]
 #[test]
 fn chain_voice_enhancer_lifts_quiet_speech() {
     let x: Vec<f32> = noisy_speech(SR * 6, 5).iter().map(|s| s * 0.15).collect();

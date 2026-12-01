@@ -1458,7 +1458,7 @@ fn models_card(s: &State, p: &Paint, layer: &mut Vec<El>) -> Option<El> {
                     "Used when you switch back to Noise Cancellation.".to_string()
                 } else {
                     format!(
-                        "{} suits most calls. RNNoise uses the least CPU.",
+                        "{} suits most calls. Oto-1 Lite uses the least CPU.",
                         tier_name(oto_engine::Tier::Standard)
                     )
                 },
@@ -2054,7 +2054,7 @@ mod tests {
         );
         // It shows in Voice Isolation too: the enhancer runs after either model.
         let mut s = installed();
-        s.tiers = vec![Tier::Light, Tier::Standard, Tier::Isolate];
+        s.tiers = vec![Tier::Lite, Tier::Standard, Tier::Isolate];
         s.set_tier(Tier::Isolate);
         assert!(runtime(s).find("voice-row").is_some());
     }
@@ -2062,7 +2062,7 @@ mod tests {
     #[test]
     fn the_model_picker_names_the_model_that_runs() {
         let mut s = settings();
-        s.tiers = vec![Tier::Light, Tier::Standard, Tier::Max];
+        s.tiers = vec![Tier::Lite, Tier::Standard];
         let rt = runtime(s);
         let labels: Vec<String> = rt
             .elements()
@@ -2075,12 +2075,10 @@ mod tests {
             labels.iter().any(|l| l.contains(standard)),
             "{standard} not in {labels:?}"
         );
-        if cfg!(feature = "oto1") {
-            assert!(
-                !labels.iter().any(|l| l.contains("DeepFilterNet3")),
-                "stale model name in {labels:?}"
-            );
-        }
+        assert!(
+            !labels.iter().any(|l| l.contains("DeepFilterNet3")),
+            "stale model name in {labels:?}"
+        );
     }
 
     #[test]
@@ -2252,24 +2250,23 @@ mod tests {
         assert!(runtime(s).find("model-row").is_none());
 
         let mut s = installed();
-        s.tiers = vec![Tier::Light, Tier::Standard, Tier::Max, Tier::Fast];
+        s.tiers = vec![Tier::Lite, Tier::Standard];
         assert!(
             runtime(s).find("model-row").is_none(),
             "not on the main page"
         );
 
         let mut s = settings();
-        s.tiers = vec![Tier::Light, Tier::Standard, Tier::Max, Tier::Fast];
+        s.tiers = vec![Tier::Lite, Tier::Standard];
         let mut rt = runtime(s);
         assert!(rt.find("model-row").is_some());
-        // Options follow TIERS: Standard (Oto-1 Clean or DeepFilterNet3), DPDFNet-2,
-        // FastEnhancer-S, RNNoise.
+        // Options follow TIERS: Oto-1 Clean, Oto-1 Lite.
         click(&mut rt, "model-picker-trigger");
         assert_eq!(rt.state.open, Some(Open::Model));
         click(&mut rt, "option1");
-        assert_eq!(rt.state.prefs.tier, Tier::Max);
+        assert_eq!(rt.state.prefs.tier, Tier::Lite);
         assert_eq!(rt.state.open, None, "choosing closes the menu");
-        assert_eq!(sent(&rt), [Command::SetTier(Tier::Max)]);
+        assert_eq!(sent(&rt), [Command::SetTier(Tier::Lite)]);
 
         // What this build offers decides the default state.
         assert_eq!(
@@ -2285,24 +2282,24 @@ mod tests {
     #[test]
     fn two_modes_show_only_with_voice_isolation() {
         let mut s = installed();
-        s.tiers = vec![Tier::Light, Tier::Standard, Tier::Max];
+        s.tiers = vec![Tier::Lite, Tier::Standard];
         assert!(runtime(s).find("mode-row").is_none());
 
         let mut s = installed();
-        s.tiers = vec![Tier::Light, Tier::Standard, Tier::Max, Tier::Isolate];
-        s.set_tier(Tier::Max);
+        s.tiers = vec![Tier::Lite, Tier::Standard, Tier::Isolate];
+        s.set_tier(Tier::Lite);
         let mut rt = runtime(s);
         click(&mut rt, "mode-row/segment1");
         assert_eq!(rt.state.prefs.tier, Tier::Isolate);
         assert!(rt.find("mode-about").is_some());
         click(&mut rt, "mode-row/segment0");
-        assert_eq!(rt.state.prefs.tier, Tier::Max, "back to the chosen model");
+        assert_eq!(rt.state.prefs.tier, Tier::Lite, "back to the chosen model");
         assert_eq!(
             sent(&rt),
             [
-                Command::SetTier(Tier::Max),
+                Command::SetTier(Tier::Lite),
                 Command::SetTier(Tier::Isolate),
-                Command::SetTier(Tier::Max)
+                Command::SetTier(Tier::Lite)
             ]
         );
     }
@@ -2311,15 +2308,15 @@ mod tests {
     fn the_degraded_banner_switches_to_noise_cancellation() {
         use oto_engine::Event;
         let mut s = installed();
-        s.tiers = vec![Tier::Light, Tier::Standard, Tier::Isolate];
-        s.set_tier(Tier::Light);
+        s.tiers = vec![Tier::Lite, Tier::Standard, Tier::Isolate];
+        s.set_tier(Tier::Lite);
         s.set_tier(Tier::Isolate);
         s.on_event(Event::Degraded("muted".into()));
         let mut rt = runtime(s);
         assert!(rt.find("degraded").is_some());
         assert!(rt.find("error").is_none(), "not an error banner");
         click(&mut rt, "degraded-action");
-        assert_eq!(rt.state.prefs.tier, Tier::Light);
+        assert_eq!(rt.state.prefs.tier, Tier::Lite);
         assert_eq!(rt.state.degraded, None);
         assert!(rt.find("degraded").is_none());
     }
@@ -2382,11 +2379,11 @@ mod tests {
         let mut s = installed();
         s.on_event(Event::ClientsActive(true));
         s.on_event(Event::ModelFallback {
-            requested: Model::DeepFilterNet3,
-            effective: Model::RNNoise,
+            requested: Model::Oto1Clean,
+            effective: Model::Oto1LiteClean,
             reason: "no".into(),
         });
-        s.set_running(Some((Model::RNNoise, 36.0)));
+        s.set_running(Some((Model::Oto1LiteClean, 36.0)));
         let mut rt = runtime(s);
         assert!(rt.find("error").is_none(), "not an error banner");
         assert!(rt.find("model").is_some());

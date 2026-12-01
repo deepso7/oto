@@ -3,8 +3,7 @@
 //! The UI and CLI never touch audio directly. They send [`Command`]s and read [`Event`]s, which
 //! keeps the engine free to move into its own process later without changing its callers.
 //! See docs/architecture.md for the design. Threads: the caller's, one control thread (`oto-control`) owning
-//! devices and state, the two Core Audio IO threads (mic, sink) running the realtime path, and
-//! for DeepFilterNet3 a realtime DSP worker (`oto-dsp`) that runs the chain off the callback.
+//! devices and state, and the two Core Audio IO threads (mic, sink) running the realtime path.
 
 pub use oto_dsp as dsp;
 pub use oto_dsp::VoicePreset;
@@ -126,20 +125,12 @@ pub enum Strength {
 /// build runs for it and [`available_tiers`] lists the tiers that actually differ.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Tier {
-    /// RNNoise: the app's Low CPU mode.
-    Light,
     /// Oto-1 Lite Clean: smaller, faster 374K-param inline model.
     Lite,
-    /// Oto-1 Clean (DeepFilterNet3 in builds without the `oto1` feature).
+    /// Oto-1 Clean: default noise suppression model.
     #[default]
     Standard,
-    /// DPDFNet-2: stronger, about 3× DeepFilterNet3's CPU and 20 ms more delay.
-    Max,
-    /// FastEnhancer-S: the lowest delay of the neural models. Evaluation only (weights
-    /// licence unstated upstream).
-    Fast,
-    /// Voice Isolation (Oto-1 Isolate; Nearfield v2.3 `fast` in builds without the `oto1`
-    /// feature): removes background voices as well as noise.
+    /// Voice Isolation (Oto-1 Isolate): removes background voices as well as noise.
     /// Opt-in, and fails closed: when it cannot run correctly Oto Microphone is silent, never
     /// the raw mic and never another model ([`Event::Degraded`]).
     Isolate,
@@ -609,7 +600,7 @@ pub struct Stats {
     /// Includes the running model's delay and the worker reserve.
     pub estimated_latency_ms: f32,
     /// The reserve between the capture callback and the DSP worker, ms. 0 when the model runs
-    /// inside the capture callback (RNNoise).
+    /// inside the capture callback (all Oto-1 models).
     pub worker_reserve_ms: f32,
     /// The DSP worker got realtime (time-constraint) scheduling.
     pub worker_realtime: bool,

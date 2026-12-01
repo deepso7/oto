@@ -11,14 +11,12 @@ The CI suite needs only Python 3.11+ (stdlib). No network access and no download
 
 ```bash
 cargo build --release -p oto-cli                           # or a debug build; OTO_BIN / --oto pick another
-python3 tools/eval/eval.py --suite ci                      # rnnoise, oto1_clean, dpdfnet2 × light/balanced/strong
-python3 tools/eval/eval.py --suite ci --models fastenhancer --strengths balanced
+python3 tools/eval/eval.py --suite ci                      # oto1_clean, oto1_lite_clean × light/balanced/strong
+python3 tools/eval/eval.py --suite ci --models oto1_isolate --strengths balanced
 python3 tools/eval/eval.py --suite ci --bench              # adds `oto bench --json` (p50/p99/p99.9/RTF/CPU)
 python3 tools/eval/eval.py --bench --live --models oto1_clean  # real engine (needs the driver)
 python3 -m unittest discover -s tools/eval -v              # the harness's own tests
 ```
-
-> **Live tier feature sets:** In default (`oto1`-enabled) builds, `--tier standard` runs **Oto-1 Clean** and `--tier isolate` runs **Oto-1 Isolate**. To run `--bench --live` on legacy models sharing those tiers, build `oto-cli` without `oto1`: `--no-default-features --features dfn3` for DeepFilterNet3 (`standard`), or `--no-default-features --features nearfield` for Nearfield (`isolate`).
 
 With `uv`, `uv run --project tools/eval tools/eval/eval.py …` works the same. Extras:
 `--extra metrics` (numpy, scipy), `--extra perceptual` (PESQ, onnxruntime for DNSMOS),
@@ -101,8 +99,8 @@ blamed for.
 `speech_onset_miss_rate` and end-to-end latency ceilings come from saved `oto latency --stimulus speech --json` files passed via `--latency-report PATH` (repeatable):
 
 ```bash
-oto latency --stimulus speech --tier standard --json > latency-dfn3.json
-python3 tools/eval/eval.py --latency-report latency-dfn3.json [--gates-profile voice_isolation.opt_in]
+oto latency --stimulus speech --tier standard --json > latency-oto1.json
+python3 tools/eval/eval.py --latency-report latency-oto1.json [--gates-profile voice_isolation.opt_in]
 ```
 
 `--asr-backend parakeet` uses NVIDIA Parakeet TDT 0.6B v2 (the Krisp benchmark's recogniser)
@@ -120,7 +118,7 @@ from Hugging Face (stdlib HTTP, `$HF_TOKEN` optional) into `--data-dir` (default
 ```bash
 python3 tools/eval/krisp_bench.py download --dry-run        # 1.94 GB: raw + VI 2.5 Default
 uv run --project tools/eval --extra parakeet tools/eval/krisp_bench.py reproduce
-uv run --project tools/eval --extra parakeet tools/eval/krisp_bench.py eval --models dfn3,dpdfnet,nearfield
+uv run --project tools/eval --extra parakeet tools/eval/krisp_bench.py eval --models oto1_clean,oto1_isolate
 python3 tools/eval/krisp_bench.py score --clips krisp.clips.jsonl --check   # re-pool published per-clip counts
 ```
 
@@ -139,7 +137,7 @@ verbaliser stands in for NeMo TN (reported as `krisp_normalizer` in the report).
 samples and frames and no fallback to another model.
 
 ```json
-{"model": "nearfield_v2_3_fast", "cases": [{"case": "starvation", "strength": "balanced",
+{"model": "oto1_isolate", "cases": [{"case": "starvation", "strength": "balanced",
   "leaked_samples": 0, "leaked_frames": 0, "fallback_to_other_model": 0}]}
 ```
 

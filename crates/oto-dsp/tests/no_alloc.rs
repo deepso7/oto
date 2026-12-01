@@ -1,7 +1,6 @@
-//! Proves `Chain::process` and its realtime-safe setters never touch the heap with RNNoise and
-//! Oto-1 (with the Voice Enhancer on), and measures how far DeepFilterNet3 is from that (`dfn3`
-//! feature). The engine's own `crates/oto-engine/tests/no_alloc.rs` checks the real capture
-//! path, counting from the second callback as decision 3 of plan 0001 states the contract.
+//! Proves `Chain::process` and its realtime-safe setters never touch the heap with Oto-1 and
+//! Oto-1 Lite (with the Voice Enhancer on). The engine's own `crates/oto-engine/tests/no_alloc.rs`
+//! checks the real capture path.
 //!
 //! A counting global allocator that only counts on threads that opted in, so the test harness's
 //! own allocations on other threads do not interfere.
@@ -9,7 +8,9 @@
 //! Set `OTO_ALLOC_TRACE=N` to print a backtrace for each of the first N counted heap calls
 //! (`OTO_ALLOC_TRACE=1` for just the first).
 
-use oto_dsp::{Chain, Model, signal};
+use oto_dsp::signal;
+#[cfg(oto1_embedded)]
+use oto_dsp::{Chain, Model};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Mutex;
@@ -106,82 +107,9 @@ fn count<R>(f: impl FnOnce() -> R) -> (Heap, R) {
     (heap, r)
 }
 
-#[test]
-fn rnnoise_chain_process_never_allocates() {
-    let sr = oto_dsp::SAMPLE_RATE as usize;
-    let mut chain = Chain::with_model(Model::RNNoise).unwrap();
-    chain.prime();
-    let mut audio = signal::noisy_speech(sr * 3, 1);
-    audio.extend(std::iter::repeat_n(0.0, sr)); // digital silence: the skip path
-    audio.extend(signal::noisy_speech(sr, 2));
-    let blocks = [1usize, 64, 128, 333, 480, 512, 1024, 2048];
-
-    let (heap, ()) = count(|| {
-        let mut at = 0;
-        for (i, &n) in blocks.iter().cycle().enumerate() {
-            if at >= audio.len() {
-                break;
-            }
-            let end = (at + n).min(audio.len());
-            match i % 40 {
-                10 => chain.set_enabled(false),
-                20 => chain.set_enabled(true),
-                25 => chain.set_max_attenuation_db(12.0),
-                30 => chain.set_max_attenuation_db(f32::INFINITY),
-                35 => chain.set_max_attenuation_db(24.0),
-                _ => {}
-            }
-            chain.process(&mut audio[at..end]);
-            at = end;
-        }
-    });
-    assert_eq!(heap.calls(), 0, "Chain::process touched the heap: {heap:?}");
-    assert!(chain.inference_frames() > 0);
-}
-
-/// Measurement, not a contract check: DeepFilterNet3 allocates on every frame (libDF clones its
-/// spectrum tensors and tract allocates a fresh tensor for every node output on every run, about
-/// 1,700 heap calls and 0.95 MB per 10 ms frame, ~95% inside tract). That is why the engine runs
-/// it on a DSP worker thread instead of in the audio callback (design B of plan 0001); the
-/// engine's `tests/no_alloc.rs` checks that the callback side of that stays allocation-free.
-/// This prints the per-frame numbers so the gap stays visible. It is `#[ignore]` because it
-/// asserts nothing; run it with
-/// `cargo test -p oto-dsp --features dfn3 --test no_alloc -- --ignored --nocapture`
-/// (add `--release` for release numbers, `OTO_ALLOC_TRACE=N` to see where they come from).
-#[cfg(feature = "dfn3")]
-#[test]
-#[ignore = "measurement: DFN3 is known to allocate per frame"]
-fn dfn3_allocations_per_frame() {
-    const FRAME: usize = 480; // 10 ms, one DFN3 hop: one inference per `process` call
-    const FRAMES: usize = 100;
-    let mut chain = Chain::with_model(Model::DeepFilterNet3).unwrap();
-    chain.prime();
-    let audio = signal::noisy_speech(FRAME * (FRAMES + 1), 1);
-    let (warm, rest) = audio.split_at(FRAME);
-    chain.process(&mut warm.to_vec());
-    let mut buf = rest.to_vec();
-    let before = chain.inference_frames();
-
-    let (heap, ()) = count(|| {
-        for block in buf.as_chunks_mut::<FRAME>().0 {
-            chain.process(block);
-        }
-    });
-    let ran = (chain.inference_frames() - before) as usize;
-    assert_eq!(ran, FRAMES, "every frame should have run the model");
-    println!(
-        "DeepFilterNet3: {:.1} allocs, {:.1} frees, {:.0} bytes allocated per 10 ms frame \
-         ({FRAMES} frames: {heap:?})",
-        heap.allocs as f64 / ran as f64,
-        heap.frees as f64 / ran as f64,
-        heap.bytes as f64 / ran as f64,
-    );
-}
-
 /// Oto-1 Candidate A and B, every kernel backend this CPU has: `process_frame` (and the
 /// `FrameAdapter` around it, at awkward block sizes) never touches the heap, including across
 /// silence and `reset`-free restarts.
-#[cfg(feature = "oto1")]
 #[test]
 fn oto1_process_frame_never_allocates() {
     use oto_dsp::oto1::{Arch, Backend, HOP, Oto1, random_otow};
@@ -232,7 +160,6 @@ fn oto1_process_frame_never_allocates() {
 
 /// A q8 `.otow` dequantizes once at load, so the larger Candidate B it makes room for (C=40,
 /// H=224, ~1.10M parameters) runs on the same allocation-free kernels as an f16 one.
-#[cfg(feature = "oto1")]
 #[test]
 fn oto1_q8_c40_h224_never_allocates() {
     use oto_dsp::Denoiser;
@@ -288,7 +215,7 @@ fn oto1_q8_c40_h224_never_allocates() {
 
 /// The shipped Oto-1 Clean and Isolate chains with the Voice Enhancer on: `Chain::process`, the
 /// realtime setters and preset switches (including to and from `Off`) never touch the heap.
-#[cfg(all(feature = "oto1", not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn oto1_chains_with_voice_enhancer_never_allocate() {
     use oto_dsp::VoicePreset;

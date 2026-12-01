@@ -4,32 +4,14 @@
 //! safe to call from a realtime audio callback.
 
 mod bench;
-#[cfg(feature = "dfn3")]
-mod dfn3;
 pub mod enhance;
 pub mod filters;
-#[cfg(feature = "nearfield")]
-mod nearfield;
-#[cfg(feature = "onnx")]
-mod onnx;
-#[cfg(feature = "oto1")]
 pub mod oto1;
-mod rnnoise;
 pub mod signal;
 
 pub use bench::{BENCH_BLOCK, BenchReport, bench, try_bench};
-#[cfg(feature = "dfn3")]
-pub use dfn3::DeepFilterNet3;
 pub use enhance::{VoiceEnhancer, VoicePreset};
-#[cfg(feature = "nearfield")]
-pub use nearfield::Nearfield;
-#[cfg(feature = "onnx")]
-pub use onnx::DpdfNet;
-#[cfg(feature = "fastenhancer")]
-pub use onnx::FastEnhancer;
-#[cfg(feature = "oto1")]
 pub use oto1::Oto1;
-pub use rnnoise::RnNoise;
 
 use filters::{Delay, HighPass, Limiter};
 
@@ -222,53 +204,29 @@ impl<D: Denoiser> FrameAdapter<D> {
 
 /// Which denoising model a [`Chain`] runs.
 ///
-/// The default is Oto-1 Clean wherever its weights are compiled in (the `oto1` feature, on by
-/// default, on any non-wasm32 target), else DeepFilterNet3 with the `dfn3` feature, else
-/// RNNoise. Measured with [`bench`] on an M2 Pro (release, 20 s): RNNoise
-/// p50 43 µs / p99 50 µs per 10 ms block, 0.44% of a core, 20 ms chain latency; DeepFilterNet3
-/// p50 730 µs / p99 810–900 µs, 6.5% of a core, 40 ms chain latency, and it allocates per
-/// frame. With ~11 ms of macOS loopback plus device buffers on top, only RNNoise fits the
-/// 50 ms end-to-end budget (and the 35 ms stretch); DFN3 lands near 55–65 ms. Re-run with
-/// `cargo test -p oto-dsp --release --features dfn3 -- --ignored --nocapture bench_all`.
+/// Oto ships only its own pure-Rust 48 kHz Oto-1 models: full-size Oto-1 (1.10M params, Q8,
+/// ~1.7% CPU on Apple Silicon, 21.3 ms chain delay) and compact Oto-1 Lite (374K params, f16,
+/// ~0.8% CPU, 21.3 ms chain delay), each in Clean and fail-closed Isolate variants. Re-run with
+/// `cargo test -p oto-dsp --release -- --ignored --nocapture bench_all`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Model {
-    /// RNNoise via `nnnoiseless` (BSD-3-Clause). Always available.
-    #[cfg_attr(all(not(oto1_embedded), not(feature = "dfn3")), default)]
-    RNNoise,
-    /// DeepFilterNet3 via `libDF` + `tract`. Needs the `dfn3` cargo feature.
-    #[cfg_attr(all(not(oto1_embedded), feature = "dfn3"), default)]
-    DeepFilterNet3,
-    /// DPDFNet-2 (48 kHz) via ONNX Runtime. Needs the `onnx` cargo feature.
-    DpdfNet,
-    /// FastEnhancer-S (48 kHz) via ONNX Runtime. Needs the `fastenhancer` cargo feature. Weights
-    /// licence unstated upstream: for local evaluation, not cleared to ship.
-    FastEnhancer,
-    /// Nearfield v2.3 `fast` (16 kHz, resampled) via ONNX Runtime: Voice Isolation, which also
-    /// removes background voices. Needs the `nearfield` cargo feature (not in releases until
-    /// its Phase 2 gates and provenance clear). Fails closed (see [`Model::is_isolating`]).
-    Nearfield,
     /// Oto-1 Clean: our own 48 kHz model on the pure-Rust kernel (`oto1`), weights compiled in.
-    /// Removes noise, keeps every voice. Needs the `oto1` feature on a non-wasm32 target.
-    #[cfg_attr(oto1_embedded, default)]
+    /// Removes noise, keeps every voice. Embedded on non-wasm32 targets.
+    #[default]
     Oto1Clean,
     /// Oto-1 Isolate: the same network trained to also remove background voices. Fails closed
-    /// (see [`Model::is_isolating`]). Needs the `oto1` feature on a non-wasm32 target.
+    /// (see [`Model::is_isolating`]). Embedded on non-wasm32 targets.
     Oto1Isolate,
     /// Oto-1 Lite Clean: smaller, faster 374K-param Oto-1 Clean model for lower CPU usage.
-    /// Needs the `oto1` feature on a non-wasm32 target.
+    /// Embedded on non-wasm32 targets.
     Oto1LiteClean,
     /// Oto-1 Lite Isolate: smaller, faster 374K-param Oto-1 Isolate model. Fails closed
-    /// (see [`Model::is_isolating`]). Needs the `oto1` feature on a non-wasm32 target.
+    /// (see [`Model::is_isolating`]). Embedded on non-wasm32 targets.
     Oto1LiteIsolate,
 }
 
 impl Model {
-    pub const ALL: [Model; 9] = [
-        Model::RNNoise,
-        Model::DeepFilterNet3,
-        Model::DpdfNet,
-        Model::FastEnhancer,
-        Model::Nearfield,
+    pub const ALL: [Model; 4] = [
         Model::Oto1Clean,
         Model::Oto1Isolate,
         Model::Oto1LiteClean,
@@ -278,38 +236,20 @@ impl Model {
     /// Whether the model removes background *voices* (Voice Isolation), not just noise.
     ///
     /// Such a chain fails closed: while denoising is on, the raw mic never reaches the output,
-    /// not as a strength floor, not during warm-up and (in the engine) not when the worker
+    /// not as a strength floor, not during warm-up and (in the engine) not when a stream
     /// starves or restarts. Silence is output instead. Explicit bypass still passes the mic.
     pub fn is_isolating(self) -> bool {
-        matches!(
-            self,
-            Model::Nearfield | Model::Oto1Isolate | Model::Oto1LiteIsolate
-        )
+        matches!(self, Model::Oto1Isolate | Model::Oto1LiteIsolate)
     }
 
     /// Whether this build can run the model.
     pub fn available(self) -> bool {
-        match self {
-            Model::RNNoise => true,
-            Model::DeepFilterNet3 => cfg!(feature = "dfn3"),
-            Model::DpdfNet => cfg!(feature = "onnx"),
-            Model::FastEnhancer => cfg!(feature = "fastenhancer"),
-            Model::Nearfield => cfg!(feature = "nearfield"),
-            // The weights are only compiled in off wasm32 (build.rs): `oto-wasm` loads its own.
-            Model::Oto1Clean
-            | Model::Oto1Isolate
-            | Model::Oto1LiteClean
-            | Model::Oto1LiteIsolate => cfg!(oto1_embedded),
-        }
+        // The weights are only compiled in off wasm32 (build.rs): `oto-wasm` loads its own.
+        cfg!(oto1_embedded)
     }
 
     pub fn name(self) -> &'static str {
         match self {
-            Model::RNNoise => "RNNoise",
-            Model::DeepFilterNet3 => "DeepFilterNet3",
-            Model::DpdfNet => "DPDFNet-2",
-            Model::FastEnhancer => "FastEnhancer-S",
-            Model::Nearfield => "Nearfield",
             Model::Oto1Clean => "Oto-1 Clean",
             Model::Oto1Isolate => "Oto-1 Isolate",
             Model::Oto1LiteClean => "Oto-1 Lite Clean",
@@ -319,31 +259,6 @@ impl Model {
 
     fn build(self) -> Result<Box<dyn Denoiser>, String> {
         match self {
-            Model::RNNoise => Ok(Box::new(RnNoise::new())),
-            #[cfg(feature = "dfn3")]
-            Model::DeepFilterNet3 => Ok(Box::new(DeepFilterNet3::new()?)),
-            #[cfg(not(feature = "dfn3"))]
-            Model::DeepFilterNet3 => {
-                Err("DeepFilterNet3 is not in this build (enable the `dfn3` feature)".into())
-            }
-            #[cfg(feature = "onnx")]
-            Model::DpdfNet => Ok(Box::new(DpdfNet::new()?)),
-            #[cfg(not(feature = "onnx"))]
-            Model::DpdfNet => {
-                Err("DPDFNet-2 is not in this build (enable the `onnx` feature)".into())
-            }
-            #[cfg(feature = "fastenhancer")]
-            Model::FastEnhancer => Ok(Box::new(FastEnhancer::new()?)),
-            #[cfg(not(feature = "fastenhancer"))]
-            Model::FastEnhancer => Err(
-                "FastEnhancer-S is not in this build (enable the `fastenhancer` feature)".into(),
-            ),
-            #[cfg(feature = "nearfield")]
-            Model::Nearfield => Ok(Box::new(Nearfield::new()?)),
-            #[cfg(not(feature = "nearfield"))]
-            Model::Nearfield => {
-                Err("Nearfield is not in this build (enable the `nearfield` feature)".into())
-            }
             #[cfg(oto1_embedded)]
             Model::Oto1Clean => Ok(Box::new(Oto1::embedded_clean()?)),
             #[cfg(oto1_embedded)]
@@ -357,8 +272,7 @@ impl Model {
             | Model::Oto1Isolate
             | Model::Oto1LiteClean
             | Model::Oto1LiteIsolate => Err(format!(
-                "{} is not in this build (enable the `oto1` feature; its weights are not \
-                 embedded on wasm32)",
+                "{} is not embedded on wasm32 (load .otow weights at runtime)",
                 self.name()
             )),
         }
@@ -567,8 +481,10 @@ pub struct Chain {
 }
 
 impl Chain {
-    /// Build the chain at [`SAMPLE_RATE`] with the default [`Model`]. Allocates; call off the
-    /// realtime thread.
+    /// Build the chain at [`SAMPLE_RATE`] with the default [`Model`] (embedded weights; native
+    /// targets only — on `wasm32`, run [`oto1::Oto1::from_otow`] directly, as `crates/oto-wasm`
+    /// does). Allocates; call off the realtime thread.
+    #[cfg(oto1_embedded)]
     pub fn new() -> Self {
         Self::with_model(Model::default()).expect("the default model is always available")
     }
@@ -751,6 +667,7 @@ impl Chain {
     }
 }
 
+#[cfg(oto1_embedded)]
 impl Default for Chain {
     fn default() -> Self {
         Self::new()

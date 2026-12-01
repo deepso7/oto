@@ -1,12 +1,13 @@
 //! The realtime contract of plan 0001, decision 3, checked on the engine's real capture path:
 //! once a stream is running, the audio callbacks never touch the heap.
 //!
-//! - RNNoise and Oto-1 run inline: `CaptureStage::process` (resampling, chain, bypass,
+//! - All Oto-1 models run inline: `CaptureStage::process` (resampling, chain, bypass,
 //!   strength and voice preset changes through `Shared`) and `OutputStage::render` allocate
 //!   nothing from the second callback on. The first callback is the one documented exception:
 //!   it primes the model on the audio thread.
-//! - DeepFilterNet3 runs on the DSP worker: the callback side (rings, dry path, crossfades)
-//!   allocates nothing from the second callback on, while the worker thread may.
+//! - Worker placement (`Placement::Worker`, kept for future allocating models): the callback
+//!   side (rings, dry/fail-closed path, crossfades) allocates nothing from the second callback
+//!   on, while the worker thread may.
 //!
 //! A counting global allocator counts only on the thread that opted in (the "audio thread"
 //! here), so the DSP worker and the test harness do not count. Set `OTO_ALLOC_TRACE=N` to
@@ -184,20 +185,13 @@ impl Path {
     }
 }
 
-#[test]
-fn inline_capture_path_never_allocates_after_the_first_callback() {
-    inline_path_never_allocates(Model::RNNoise);
-}
-
 /// Oto-1 Clean runs inline in the capture callback: zero heap calls per frame.
-#[cfg(feature = "oto1")]
 #[test]
 fn oto1_clean_runs_inline_and_never_allocates() {
     inline_path_never_allocates(Model::Oto1Clean);
 }
 
 /// Oto-1 Isolate (Voice Isolation, fail-closed) runs inline too: zero heap calls per frame.
-#[cfg(feature = "oto1")]
 #[test]
 fn oto1_isolate_runs_inline_and_never_allocates() {
     assert!(
@@ -209,7 +203,6 @@ fn oto1_isolate_runs_inline_and_never_allocates() {
 }
 
 /// Oto-1 Lite Clean and Isolate run inline with zero heap calls per frame.
-#[cfg(feature = "oto1")]
 #[test]
 fn oto1_lite_runs_inline_and_never_allocates() {
     inline_path_never_allocates(Model::Oto1LiteClean);
@@ -227,7 +220,7 @@ fn inline_path_never_allocates(model: Model) {
     for (rate, block) in [(48_000.0, 256), (44_100.0, 441), (16_000.0, 85)] {
         let chain = Chain::with_model(model).unwrap();
         let mut p = Path::new(rate, block, chain, Placement::Inline);
-        // The first callback primes RNNoise on this thread: the documented exception.
+        // The first callback primes the model on this thread: the documented exception.
         p.callback(0);
         let (calls, bytes, ()) = count(|| {
             for i in 1..1500 {
@@ -257,7 +250,7 @@ fn latency_probes_never_allocate_in_the_callback() {
     let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     for stimulus in [Stimulus::Tone, Stimulus::Speech] {
         let probe = Arc::new(Probe::with_stimulus(stimulus));
-        let chain = Chain::with_model(Model::RNNoise).unwrap();
+        let chain = Chain::with_model(Model::Oto1LiteClean).unwrap();
         let mut p = Path::with_probe(44_100.0, 441, chain, Placement::Inline, Some(probe.clone()));
         p.callback(0);
         let (calls, bytes, ()) = count(|| {
@@ -325,26 +318,13 @@ fn worker_callback_side_never_allocates(chain: Chain) {
 }
 
 #[test]
-fn rnnoise_on_the_worker_keeps_the_callback_allocation_free() {
-    worker_callback_side_never_allocates(Chain::with_model(Model::RNNoise).unwrap());
+fn worker_keeps_the_callback_allocation_free() {
+    worker_callback_side_never_allocates(Chain::with_model(Model::Oto1LiteClean).unwrap());
 }
 
-/// DeepFilterNet3 allocates ~1,700 times per frame inside tract; on the worker that is allowed,
-/// in the callback it is not.
-#[cfg(feature = "dfn3")]
 #[test]
-fn dfn3_runs_on_the_worker_and_the_callback_stays_allocation_free() {
-    assert_eq!(placement_for(Model::DeepFilterNet3), Placement::Worker);
-    worker_callback_side_never_allocates(Chain::with_model(Model::DeepFilterNet3).unwrap());
-}
-
-/// Nearfield (Voice Isolation) on the worker, fail-closed: its starvations play silence instead
-/// of the dry signal, still without touching the heap in the callback.
-#[cfg(feature = "nearfield")]
-#[test]
-fn nearfield_runs_on_the_worker_and_the_callback_stays_allocation_free() {
-    assert_eq!(placement_for(Model::Nearfield), Placement::Worker);
-    let chain = Chain::with_model(Model::Nearfield).unwrap();
+fn fail_closed_worker_keeps_the_callback_allocation_free() {
+    let chain = Chain::with_model(Model::Oto1LiteIsolate).unwrap();
     assert!(chain.is_fail_closed());
     worker_callback_side_never_allocates(chain);
 }

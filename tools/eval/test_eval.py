@@ -306,14 +306,17 @@ class GateTests(unittest.TestCase):
         self.assertNotIn("max_flag", by)
 
     def test_ci_gate_layering(self):
-        g = harness.ci_gates(self.gates, "rnnoise", "balanced")
+        g = harness.ci_gates(self.gates, "oto1_clean", "balanced")
         self.assertEqual(g["max_nan_count"], 0)  # shared
         self.assertEqual(g["max_noise_only_model_attenuation_db"], 24.5)  # [ci.balanced]
         self.assertEqual(g["min_noise_only_attenuation_db"], 18.0)
-        self.assertEqual(harness.ci_gates(self.gates, "rnnoise", "strong")["min_noise_only_attenuation_db"], 25.0)  # model override wins
-        self.assertEqual(harness.ci_gates(self.gates, "dfn3", "strong")["min_noise_only_attenuation_db"], 40.0)
-        self.assertEqual(harness.ci_gates(self.gates, "dfn3", "light")["max_noise_only_model_attenuation_db"], 12.5)
-        self.assertNotIn("max_noise_only_model_attenuation_db", harness.ci_gates(self.gates, "dfn3", "strong"))
+        self.assertEqual(harness.ci_gates(self.gates, "oto1_clean", "strong")["min_noise_only_attenuation_db"], 40.0)
+        self.assertEqual(harness.ci_gates(self.gates, "oto1_clean", "light")["max_noise_only_model_attenuation_db"], 12.5)
+        self.assertNotIn("max_noise_only_model_attenuation_db", harness.ci_gates(self.gates, "oto1_clean", "strong"))
+        # Model-specific override wins over shared [ci.<strength>].
+        custom = copy.deepcopy(self.gates)
+        custom["models"]["oto1_lite_clean"]["ci"] = {"strong": {"min_noise_only_attenuation_db": 25.0}}
+        self.assertEqual(harness.ci_gates(custom, "oto1_lite_clean", "strong")["min_noise_only_attenuation_db"], 25.0)
         # Fail-closed Voice Isolation models omit the dry-mix strength floor, so shared upper caps are skipped.
         self.assertNotIn("max_noise_only_model_attenuation_db", harness.ci_gates(self.gates, "oto1_isolate", "light", fail_closed=True))
         self.assertNotIn("max_noise_only_model_attenuation_db", harness.ci_gates(self.gates, "oto1_isolate", "balanced", fail_closed=True))
@@ -323,25 +326,22 @@ class GateTests(unittest.TestCase):
         self.assertTrue(models["oto1_lite_isolate"].fail_closed)
         self.assertIsNone(models["oto1_lite_isolate"].cli_tier)
         self.assertEqual(models["oto1_lite_clean"].cli_tier, "lite")
-        self.assertTrue(models["nearfield_v2_3_fast"].fail_closed)
         self.assertFalse(models["oto1_clean"].fail_closed)
         self.assertFalse(models["oto1_lite_clean"].fail_closed)
         self.assertIn("oto1_clean", harness.DEFAULT_MODELS)
-        self.assertNotIn("dfn3", harness.DEFAULT_MODELS)
+        self.assertIn("oto1_lite_clean", harness.DEFAULT_MODELS)
 
     def test_gates_file_shape(self):
         g = self.gates
         self.assertTrue(g["meta"]["provisional_latency"])
         self.assertIn("before freezing", g["meta"]["note"])
         models = harness.load_toml(REPO / "MODELS.toml")["models"]
-        for key in ("oto1_clean", "oto1_isolate", "oto1_lite_clean", "oto1_lite_isolate", "rnnoise", "dfn3", "dpdfnet2_48khz_hr", "fastenhancer_s_48khz", "nearfield_v2_3_fast"):
+        for key in ("oto1_clean", "oto1_isolate", "oto1_lite_clean", "oto1_lite_isolate"):
             self.assertIn(key, models)
             m = g["models"][key]
             for k in ("chain_latency_ms", "max_macos_e2e_latency_ms", "max_linux_e2e_latency_ms", "max_bench_cpu_percent"):
                 self.assertIn(k, m, f"{key}.{k}")
             self.assertLessEqual(m["chain_latency_ms"], m["max_macos_e2e_latency_ms"])
-        self.assertEqual(g["models"]["dfn3"]["max_macos_e2e_latency_ms"], 65.0)
-        self.assertEqual(g["models"]["dpdfnet2_48khz_hr"]["max_macos_e2e_latency_ms"], 85.0)
         # Every model in MODELS.toml has per-model gates, and Oto-1's match its [oto1.*] bars.
         self.assertEqual(set(models), set(g["models"]))
         for key, profile in (("oto1_clean", "clean"), ("oto1_isolate", "isolate"), ("oto1_lite_clean", "clean"), ("oto1_lite_isolate", "isolate")):
@@ -366,7 +366,7 @@ class GateTests(unittest.TestCase):
 
     def test_fault_report(self):
         fi = self.gates["voice_isolation"]["fault_injection"]
-        cases = [{"case": c, "strength": s, "leaked_samples": 0, "leaked_frames": 0, "fallback_to_other_model": 0, "checked_samples": 4800, "isolator": "nearfield" if c == "inference_error" else "silencer"} for c in fi["cases"] for s in fi["strengths"]]
+        cases = [{"case": c, "strength": s, "leaked_samples": 0, "leaked_frames": 0, "fallback_to_other_model": 0, "checked_samples": 4800, "isolator": "oto1_isolate" if c == "inference_error" else "silencer"} for c in fi["cases"] for s in fi["strengths"]]
         ok = harness.evaluate_fault_report({"cases": cases}, self.gates)
         self.assertTrue(all(c["status"] == "pass" for c in ok["checks"]), ok["checks"])
         # inference_error must run a real isolating model (rejecting silencer, mock, empty, bool) and check >0 samples.
@@ -385,9 +385,9 @@ class GateTests(unittest.TestCase):
         self.assertIn(f"{cases[-1]['case']}/{cases[-1]['strength']}", failed)  # missing case fails
 
 
-    def test_fault_report_accepts_either_real_isolator(self):
+    def test_fault_report_accepts_real_isolator(self):
         fi = self.gates["voice_isolation"]["fault_injection"]
-        self.assertEqual(fi["real_model_isolator"], ["oto1_isolate", "nearfield"])
+        self.assertEqual(fi["real_model_isolator"], ["oto1_isolate"])
 
         def report(real, model):
             return {"model": model, "cases": [{"case": c, "strength": s, "leaked_samples": 0, "leaked_frames": 0, "fallback_to_other_model": 0, "checked_samples": 4800, "isolator": real if c == "inference_error" else "silencer"} for c in fi["cases"] for s in fi["strengths"]]}
@@ -396,21 +396,18 @@ class GateTests(unittest.TestCase):
             return {c["gate"] for c in harness.evaluate_fault_report(rep, gates)["checks"] if c["status"] == "fail"}
 
         real_gates = {f"inference_error/{s}/real_model" for s in fi["strengths"]}
-        # `oto fault-check --json` out of the box: Oto-1 Isolate (oto1) and Nearfield builds.
-        for real, model in (("oto1_isolate", "oto1_isolate"), ("nearfield", "nearfield_v2_3_fast")):
-            self.assertEqual(failed(report(real, model), self.gates), set(), real)
-        # Without the gate set, the default accepts both too.
+        self.assertEqual(failed(report("oto1_isolate", "oto1_isolate"), self.gates), set())
+        # Without the gate set, the default accepts oto1_isolate.
         bare = copy.deepcopy(self.gates)
         del bare["voice_isolation"]["fault_injection"]["real_model_isolator"]
-        for real in ("oto1_isolate", "nearfield"):
-            self.assertEqual(failed(report(real, real), bare), set(), real)
-        for bad in ("silencer", "oto1_clean", "mock", "", None, False, ["nearfield"]):
+        self.assertEqual(failed(report("oto1_isolate", "oto1_isolate"), bare), set())
+        for bad in ("silencer", "oto1_clean", "mock", "", None, False, ["oto1_isolate"]):
             self.assertEqual(failed(report(bad, "x"), bare), real_gates, bad)
         # A single name still works and pins that model.
         pinned = copy.deepcopy(self.gates)
         pinned["voice_isolation"]["fault_injection"]["real_model_isolator"] = "oto1_isolate"
         self.assertEqual(failed(report("oto1_isolate", "oto1_isolate"), pinned), set())
-        self.assertEqual(failed(report("nearfield", "nearfield_v2_3_fast"), pinned), real_gates)
+        self.assertEqual(failed(report("oto1_lite_isolate", "oto1_lite_isolate"), pinned), real_gates)
 
 
 class ModelsManifestTests(unittest.TestCase):
@@ -429,38 +426,32 @@ class ModelsManifestTests(unittest.TestCase):
         rows = harness.verify_hashes(self.models, REPO)
         for r in rows:
             self.assertTrue(r["ok"], r)
-        # Every model with a vendored file is hashed: the ONNX models and Oto-1's .otow weights.
         expected = {k for k, m in self.models.items() if m.path}
         self.assertEqual({r["model"] for r in rows if r["status"] == "ok"}, expected)
-        self.assertLessEqual({"oto1_clean", "oto1_isolate", "oto1_lite_clean", "oto1_lite_isolate", "dpdfnet2_48khz_hr", "fastenhancer_s_48khz", "nearfield_v2_3_fast"}, expected)
+        self.assertEqual(expected, {"oto1_clean", "oto1_isolate", "oto1_lite_clean", "oto1_lite_isolate"})
 
     def test_hash_mismatch_and_missing_file_fail(self):
         with tempfile.TemporaryDirectory() as d:
-            (Path(d) / "m.onnx").write_bytes(b"weights")
-            spec = harness.ModelSpec("x", "x", None, 480, 480, path="m.onnx", sha256="0" * 64)
-            gone = harness.ModelSpec("y", "y", None, 480, 480, path="gone.onnx", sha256="0" * 64)
+            (Path(d) / "m.otow").write_bytes(b"weights")
+            spec = harness.ModelSpec("x", "x", None, 512, 512, path="m.otow", sha256="0" * 64)
+            gone = harness.ModelSpec("y", "y", None, 512, 512, path="gone.otow", sha256="0" * 64)
             rows = {r["model"]: r for r in harness.verify_hashes({"x": spec, "y": gone}, Path(d))}
             self.assertEqual((rows["x"]["status"], rows["x"]["ok"]), ("mismatch", False))
             self.assertEqual((rows["y"]["status"], rows["y"]["ok"]), ("missing-file", False))
 
     def test_entries(self):
         m = self.toml["models"]
-        self.assertEqual((m["rnnoise"]["version"], m["rnnoise"]["license_code"], m["rnnoise"]["frame_samples"], m["rnnoise"]["latency_samples"]), ("0.5.2", "BSD-3-Clause", 480, 480))
-        self.assertTrue(m["rnnoise"]["ship_in_release"])
-        self.assertEqual(m["dfn3"]["commit"], "7b14b895fe7fc42cab72b4a4c1e49c982bd6404b")
-        self.assertEqual((m["dfn3"]["license_code"], m["dfn3"]["frame_samples"], m["dfn3"]["latency_samples"]), ("MIT OR Apache-2.0", 480, 1440))
-        d = m["dpdfnet2_48khz_hr"]
-        self.assertEqual((d["license_weights"], d["frame_samples"], d["latency_samples"]), ("Apache-2.0", 480, 2400))
-        self.assertEqual(d["architectures"], ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"])
-        fe = m["fastenhancer_s_48khz"]
-        self.assertEqual((fe["ship_in_release"], fe["status"], fe["license_weights"]), (False, "evaluation-only", "unstated"))
-        nf = m["nearfield_v2_3_fast"]
-        self.assertEqual((nf["ship_in_release"], nf["status"], nf["tag"], nf["frame_samples"], nf["model_sample_rate"]), (False, "candidate-pending-phase2-gates", "v2.3.0", 384, 16000))
-        self.assertEqual((nf["latency_samples"], nf["cli_model"], nf["cli_tier"], nf["cargo_feature"]), (2014, "nearfield", "isolate", "nearfield"))
-        self.assertTrue(nf["notice_required"])
+        self.assertEqual(set(m), {"oto1_clean", "oto1_isolate", "oto1_lite_clean", "oto1_lite_isolate"})
         for key, spec in m.items():
-            if spec["ship_in_release"]:
-                self.assertNotIn("unstated", spec["license_weights"], key)
+            self.assertTrue(spec["ship_in_release"], key)
+            self.assertEqual((spec["license_code"], spec["license_weights"], spec["frame_samples"], spec["latency_samples"]), ("MIT OR Apache-2.0", "MIT OR Apache-2.0", 512, 512), key)
+            self.assertEqual(spec["placement"], "inline", key)
+            self.assertNotIn("unstated", spec["license_weights"], key)
+        self.assertEqual((m["oto1_clean"]["cli_model"], m["oto1_clean"]["cli_tier"]), ("oto1-clean", "standard"))
+        self.assertEqual((m["oto1_isolate"]["cli_model"], m["oto1_isolate"]["cli_tier"]), ("oto1-isolate", "isolate"))
+        self.assertEqual((m["oto1_lite_clean"]["cli_model"], m["oto1_lite_clean"]["cli_tier"]), ("oto1-lite-clean", "lite"))
+        self.assertEqual(m["oto1_lite_isolate"]["cli_model"], "oto1-lite-isolate")
+        self.assertNotIn("cli_tier", m["oto1_lite_isolate"])
 
     def test_chain_latency_matches_gates(self):
         gates = harness.load_toml(HERE / "gates.toml")
@@ -470,31 +461,31 @@ class ModelsManifestTests(unittest.TestCase):
             self.assertAlmostEqual(got, want, delta=0.5, msg=key)
 
     def test_resolve_by_key_or_cli_name(self):
-        self.assertEqual([m.key for m in harness.resolve_models(["dpdfnet", "dfn3"], self.models)], ["dpdfnet2_48khz_hr", "dfn3"])
+        self.assertEqual([m.key for m in harness.resolve_models(["oto1-clean", "oto1_lite_clean"], self.models)], ["oto1_clean", "oto1_lite_clean"])
         with self.assertRaises(harness.HarnessError):
             harness.resolve_models(["nope"], self.models)
 
 
 class BenchParseTests(unittest.TestCase):
     def test_offline_bench_json(self):
-        text = 'loading\n{"model":"DeepFilterNet3","frames":1000,"block":480,"p50_us":700.5,"p99_us":850,"p999_us":990,"max_us":1200,"mean_us":720,"realtime_factor":14.2,"cpu_percent":7.04,"latency_ms":40,"latency_samples":1920}\n'
+        text = 'loading\n{"model":"Oto-1 Clean","frames":1000,"block":480,"p50_us":350.5,"p99_us":450,"p999_us":590,"max_us":800,"mean_us":360,"realtime_factor":28.0,"cpu_percent":3.57,"latency_ms":21.333,"latency_samples":1024}\n'
         m = harness.parse_bench_json(text)
-        self.assertEqual((m["bench_p50_us"], m["bench_p999_us"], m["bench_realtime_factor"], m["bench_latency_samples"]), (700.5, 990, 14.2, 1920))
-        spec = harness.load_models(REPO / "MODELS.toml")["dfn3"]
+        self.assertEqual((m["bench_p50_us"], m["bench_p999_us"], m["bench_realtime_factor"], m["bench_latency_samples"]), (350.5, 590, 28.0, 1024))
+        spec = harness.load_models(REPO / "MODELS.toml")["oto1_clean"]
         gates = harness.load_toml(HERE / "gates.toml")
         m.pop("raw")
         checks = harness.bench_checks(m, spec, gates, live=False)
         self.assertTrue(checks and all(c["status"] == "pass" for c in checks), checks)
-        m["bench_latency_samples"] = 1919
+        m["bench_latency_samples"] = 1023
         self.assertIn("fail", {c["status"] for c in harness.bench_checks(m, spec, gates, live=False)})
 
     def test_live_bench_json(self):
         cb = lambda p99, misses: {"callbacks": 100, "period_us": 5333, "p50_us": 100, "p99_us": p99, "p999_us": p99 + 50, "max_us": p99 + 100, "first_us": 900, "deadline_misses": misses}
-        obj = {"tier": "standard", "strength": "balanced", "denoise": True, "seconds": 5, "cpu_percent": 3.1, "errors": [], "notices": [], "stats": {"running": True, "stream_starts": 1, "model": "DeepFilterNet3", "estimated_latency_ms": 61.0, "underruns": 0, "resyncs": 0, "overflows": 0, "starvations": 0, "worker_overflows": 0, "capture": cb(200, 0), "output": cb(150, 1), "worker": cb(1300, 0)}}
+        obj = {"tier": "standard", "strength": "balanced", "denoise": True, "seconds": 5, "cpu_percent": 3.1, "errors": [], "notices": [], "stats": {"running": True, "stream_starts": 1, "model": "Oto-1 Clean", "estimated_latency_ms": 36.0, "underruns": 0, "resyncs": 0, "overflows": 0, "starvations": 0, "worker_overflows": 0, "capture": cb(200, 0), "output": cb(150, 1), "worker": {"callbacks": 0, "period_us": 0, "p50_us": 0, "p99_us": 0, "p999_us": 0, "max_us": 0, "first_us": 0, "deadline_misses": 0}}}
         m = harness.parse_bench_json(json.dumps(obj))
-        self.assertEqual((m["live_deadline_misses"], m["live_worker_p999_us"], m["bench_cpu_percent"], m["live_starvations"], m["live_restarts"]), (1, 1350, 3.1, 0, 0))
+        self.assertEqual((m["live_deadline_misses"], m["bench_cpu_percent"], m["live_starvations"], m["live_restarts"]), (1, 3.1, 0, 0))
         m.pop("raw")
-        spec = harness.load_models(REPO / "MODELS.toml")["dfn3"]
+        spec = harness.load_models(REPO / "MODELS.toml")["oto1_clean"]
         gates = harness.load_toml(HERE / "gates.toml")
         failed = {c["gate"] for c in harness.bench_checks(m, spec, gates, live=True) if c["status"] == "fail"}
         self.assertEqual(failed, {"max_live_deadline_misses"})
@@ -519,17 +510,17 @@ class BenchParseTests(unittest.TestCase):
         self.assertIn("max_live_overflows", {c["gate"] for c in harness.bench_checks(ovf, spec, gates, live=True) if c["status"] == "fail"})
 
         obj["stats"]["overflows"] = 0
-        obj["stats"]["model"] = "RNNoise"
+        obj["stats"]["model"] = "Oto-1 Lite Clean"
         wrong = harness.parse_bench_json(json.dumps(obj))
         wrong.pop("raw")
         self.assertIn("live_model", {c["gate"] for c in harness.bench_checks(wrong, spec, gates, live=True) if c["status"] == "fail"})
 
         # Omitted per-stream deadline_misses, errors, or notices must fail, not default to 0.
         stripped = json.loads(json.dumps(obj))
-        stripped["stats"]["model"] = "DeepFilterNet3"
+        stripped["stats"]["model"] = "Oto-1 Clean"
         del stripped["errors"]
         del stripped["notices"]
-        del stripped["stats"]["worker"]["deadline_misses"]
+        del stripped["stats"]["capture"]["deadline_misses"]
         sm = harness.parse_bench_json(json.dumps(stripped))
         sm.pop("raw")
         failed = {c["gate"] for c in harness.bench_checks(sm, spec, gates, live=True) if c["status"] == "fail"}
@@ -549,19 +540,19 @@ class BenchParseTests(unittest.TestCase):
             "detected": 8,
             "missed": 0,
             "miss_rate": 0.0,
-            "min_ms": 62.0,
-            "median_ms": 62.5,
-            "p95_ms": 63.5,
-            "max_ms": 63.5,
+            "min_ms": 34.0,
+            "median_ms": 35.5,
+            "p95_ms": 36.5,
+            "max_ms": 36.5,
             "ok": True,
             "errors": [],
             "notices": [],
-            "stats": {"running": True, "stream_starts": 1, "model": "DeepFilterNet3", "underruns": 0, "resyncs": 0, "overflows": 0, "starvations": 0, "worker_overflows": 0, "capture": cb(), "output": cb(), "worker": cb()},
+            "stats": {"running": True, "stream_starts": 1, "model": "Oto-1 Clean", "underruns": 0, "resyncs": 0, "overflows": 0, "starvations": 0, "worker_overflows": 0, "capture": cb(), "output": cb()},
         }
         models = harness.load_models(REPO / "MODELS.toml")
         gates = harness.load_toml(HERE / "gates.toml")
         row = harness.evaluate_latency_report(obj, models, gates, profile="voice_isolation.opt_in")
-        self.assertEqual((row["model"], row["strength"]), ("dfn3", "balanced"))
+        self.assertEqual((row["model"], row["strength"]), ("oto1_clean", "balanced"))
         self.assertIn("macos_e2e_latency_ms", row["metrics"])
         self.assertTrue(all(c["status"] == "pass" for c in row["checks"]), row["checks"])
 
@@ -570,19 +561,17 @@ class BenchParseTests(unittest.TestCase):
         del no_str["strength"]
         self.assertIn("latency_strength", {c["gate"] for c in harness.evaluate_latency_report(no_str, models, gates)["checks"] if c["status"] == "fail"})
 
-        # S2: removing stats.worker from a worker-placed model (dfn3) must fail.
-        no_worker = json.loads(json.dumps(obj))
-        del no_worker["stats"]["worker"]
-        nw_row = harness.evaluate_latency_report(no_worker, models, gates, profile="voice_isolation.opt_in")
+        # S2: removing stats.worker from a worker-placed model must fail.
+        worker_models = copy.deepcopy(models)
+        worker_models["oto1_clean"].raw["placement"] = "worker"
+        nw_row = harness.evaluate_latency_report(obj, worker_models, gates, profile="voice_isolation.opt_in")
         self.assertIn("live_worker_active", {c["gate"] for c in nw_row["checks"] if c["status"] == "fail"})
 
-        # S12: profile ceiling must not loosen a stricter model ceiling (RNNoise 40 ms vs profile 65 ms).
-        rnn_slow = json.loads(json.dumps(obj))
-        rnn_slow["stats"]["model"] = "RNNoise"
-        del rnn_slow["stats"]["worker"]
-        rnn_slow["median_ms"] = 50.0
-        rnn_row = harness.evaluate_latency_report(rnn_slow, models, gates, profile="voice_isolation.default_promotion")
-        self.assertIn("max_macos_e2e_latency_ms", {c["gate"] for c in rnn_row["checks"] if c["status"] == "fail"})
+        # S12: profile ceiling must not loosen a stricter model ceiling (40 ms vs profile 65 ms).
+        slow = json.loads(json.dumps(obj))
+        slow["median_ms"] = 50.0
+        slow_row = harness.evaluate_latency_report(slow, models, gates, profile="voice_isolation.default_promotion")
+        self.assertIn("max_macos_e2e_latency_ms", {c["gate"] for c in slow_row["checks"] if c["status"] == "fail"})
 
         bad = json.loads(json.dumps(obj))
         bad["stimulus"] = "tone"
@@ -617,18 +606,18 @@ class BenchParseTests(unittest.TestCase):
             write_wav(p / "n.wav", 16000, w, "float32")
             write_wav(p / "c.wav", 16000, w, "float32")
             entries = [{"id": "a", "noisy": str(p / "n.wav"), "clean": str(p / "c.wav"), "kind": "speech"}]
-            models = harness.resolve_models(["dfn3"], harness.load_models(REPO / "MODELS.toml"))
+            models = harness.resolve_models(["oto1_clean"], harness.load_models(REPO / "MODELS.toml"))
             gates = harness.load_toml(HERE / "gates.toml")
             # Without a latency report, max_speech_onset_miss_rate is flagged as missing.
             r_missing = harness.run_manifest(entries, models, ["balanced"], harness.OracleProcessor(), gates, p / "o1", profile="voice_isolation.opt_in", log=quiet_log)
             gates_missing = {c["gate"]: c["status"] for c in r_missing[0]["checks"]}
             self.assertEqual(gates_missing.get("max_speech_onset_miss_rate"), "missing")
             # A passing Light latency report must NOT clear Strong's latency gates.
-            r_wrong_strength = harness.run_manifest(entries, models, ["strong"], harness.OracleProcessor(), gates, p / "o2", profile="voice_isolation.opt_in", log=quiet_log, latency_gates_by_key={("dfn3", "light"): {"max_speech_onset_miss_rate"}})
+            r_wrong_strength = harness.run_manifest(entries, models, ["strong"], harness.OracleProcessor(), gates, p / "o2", profile="voice_isolation.opt_in", log=quiet_log, latency_gates_by_key={("oto1_clean", "light"): {"max_speech_onset_miss_rate"}})
             gates_strong = {c["gate"]: c["status"] for c in r_wrong_strength[0]["checks"]}
             self.assertEqual(gates_strong.get("max_speech_onset_miss_rate"), "missing")
             # A Linux-only balanced report removes max_speech_onset_miss_rate for balanced, NOT max_macos_e2e_latency_ms.
-            r_linux_only = harness.run_manifest(entries, models, ["balanced"], harness.OracleProcessor(), gates, p / "o3", profile="voice_isolation.default_promotion", log=quiet_log, latency_gates_by_key={("dfn3", "balanced"): {"max_speech_onset_miss_rate", "max_linux_e2e_latency_ms"}})
+            r_linux_only = harness.run_manifest(entries, models, ["balanced"], harness.OracleProcessor(), gates, p / "o3", profile="voice_isolation.default_promotion", log=quiet_log, latency_gates_by_key={("oto1_clean", "balanced"): {"max_speech_onset_miss_rate", "max_linux_e2e_latency_ms"}})
             gates_linux = {c["gate"]: c["status"] for c in r_linux_only[0]["checks"]}
             self.assertNotIn("max_speech_onset_miss_rate", gates_linux)
             self.assertEqual(gates_linux.get("max_macos_e2e_latency_ms"), "missing")
@@ -680,12 +669,12 @@ class BenchParseTests(unittest.TestCase):
                 read_wav(short_fmt)
 
     def test_bench_command_uses_tier_when_live(self):
-        spec = harness.load_models(REPO / "MODELS.toml")["dpdfnet2_48khz_hr"]
-        self.assertEqual(harness.bench_command("oto", spec, 5, False)[1:4], ["bench", "--model", "dpdfnet"])
-        self.assertEqual(harness.bench_command("oto", spec, 5, True)[1:5], ["bench", "--live", "--tier", "max"])
-        self.assertEqual(harness.bench_command("oto", harness.load_models(REPO / "MODELS.toml")["nearfield_v2_3_fast"], 5, True)[1:5], ["bench", "--live", "--tier", "isolate"])
+        spec = harness.load_models(REPO / "MODELS.toml")["oto1_clean"]
+        self.assertEqual(harness.bench_command("oto", spec, 5, False)[1:4], ["bench", "--model", "oto1-clean"])
+        self.assertEqual(harness.bench_command("oto", spec, 5, True)[1:5], ["bench", "--live", "--tier", "standard"])
+        self.assertEqual(harness.bench_command("oto", harness.load_models(REPO / "MODELS.toml")["oto1_isolate"], 5, True)[1:5], ["bench", "--live", "--tier", "isolate"])
         with self.assertRaises(ValueError):  # a model with no live tier cannot be benched live
-            harness.bench_command("oto", harness.ModelSpec("x", "x", None, 480, 480), 5, True)
+            harness.bench_command("oto", harness.load_models(REPO / "MODELS.toml")["oto1_lite_isolate"], 5, True)
 
     def test_rejects_garbage(self):
         with self.assertRaises(ValueError):
@@ -698,7 +687,7 @@ a bypassed chain (input delayed by the model's chain latency)."""
 import sys
 sys.path.insert(0, {here!r})
 from wavio import read_wav, write_wav
-LAT = {{"rnnoise": 960, "dfn3": 1920, "dpdfnet": 2880, "fastenhancer": 1024}}
+LAT = {{"oto1-clean": 1024, "oto1-isolate": 1024, "oto1-lite-clean": 1024, "oto1-lite-isolate": 1024}}
 a = sys.argv[1:]
 if a == ["--help"]:
     print("USAGE:\\n    oto process INPUT.wav OUTPUT.wav [--model M]"); sys.exit(0)
@@ -721,11 +710,11 @@ class HarnessEndToEndTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def ci(self, proc, models=("dfn3",), strengths=("balanced",)):
+    def ci(self, proc, models=("oto1_clean",), strengths=("balanced",)):
         return harness.run_ci(harness.resolve_models(list(models), self.models), list(strengths), proc, self.gates, self.out, shared_fixtures(), quiet_log)
 
     def test_oracle_passes_every_ci_gate(self):
-        rows = self.ci(harness.OracleProcessor(), ("rnnoise", "dpdfnet2_48khz_hr"), ("light", "strong"))
+        rows = self.ci(harness.OracleProcessor(), ("oto1_clean", "oto1_lite_clean"), ("light", "strong"))
         self.assertEqual(len(rows), 4)
         for r in rows:
             statuses = {c["status"] for c in r["checks"]}
@@ -753,7 +742,7 @@ class HarnessEndToEndTests(unittest.TestCase):
                 write_wav(out, a.rate, ([0.0] * (model.chain_latency_samples + 48) + a.mono)[: a.frames], "float32")
 
         (r,) = self.ci(Late())
-        self.assertEqual(r["calibration"]["measured_samples"], 1968)
+        self.assertEqual(r["calibration"]["measured_samples"], 1072)
         self.assertIn("max_delay_error_samples", {c["gate"] for c in r["checks"] if c["status"] == "fail"})
 
     def test_strength_cap_is_checked_against_bypass(self):
@@ -794,28 +783,28 @@ class HarnessEndToEndTests(unittest.TestCase):
         self.assertTrue(harness.oto_has(str(fake), "process"))
         buf = io.StringIO()
         with redirect_stdout(buf):
-            code = harness.main(["--suite", "ci", "--oto", str(fake), "--models", "rnnoise", "--strengths", "light", "--fixtures-dir", str(shared_fixtures()), "--out", str(self.out / "run")])
+            code = harness.main(["--suite", "ci", "--oto", str(fake), "--models", "oto1_clean", "--strengths", "light", "--fixtures-dir", str(shared_fixtures()), "--out", str(self.out / "run")])
         self.assertEqual(code, 1)  # a bypassed chain removes no noise
         report = json.loads((self.out / "run/report.json").read_text())
         (row,) = report["results"]
-        self.assertEqual(row["calibration"]["measured_samples"], 960)
+        self.assertEqual(row["calibration"]["measured_samples"], 1024)
         self.assertEqual(row["metrics"]["delay_error_samples"], 0)
         self.assertEqual(report["meta"]["oto"], str(fake))
         md = (self.out / "run/scorecard.md").read_text()
-        self.assertIn("| rnnoise | light |", md)
+        self.assertIn("| oto1_clean | light |", md)
         self.assertIn("min_noise_only_attenuation_db", md)
-        self.assertIn("dpdfnet2_48khz_hr | crates/oto-dsp/models/dpdfnet2_48khz_hr.onnx", md)
+        self.assertIn("oto1_clean | crates/oto-dsp/models/oto1_clean.otow", md)
         # Without --no-delay-comp the output is compensated; the harness accepts and records it.
         with redirect_stdout(io.StringIO()):
-            harness.main(["--suite", "ci", "--oto", str(fake), "--process-template", "{oto} process {input} {output} --model {model} --strength {strength} {bypass}", "--models", "rnnoise", "--strengths", "light", "--fixtures-dir", str(shared_fixtures()), "--out", str(self.out / "comp")])
+            harness.main(["--suite", "ci", "--oto", str(fake), "--process-template", "{oto} process {input} {output} --model {model} --strength {strength} {bypass}", "--models", "oto1_clean", "--strengths", "light", "--fixtures-dir", str(shared_fixtures()), "--out", str(self.out / "comp")])
         row = json.loads((self.out / "comp/report.json").read_text())["results"][0]
         self.assertTrue(row["calibration"]["compensated"])
         self.assertEqual(row["metrics"]["delay_error_samples"], 0)
 
     def test_process_template(self):
         p = harness.OtoProcessor("/path with space/oto")
-        spec = self.models["dpdfnet2_48khz_hr"]
-        self.assertEqual(p.command(spec, "strong", Path("/a b/in.wav"), Path("/o.wav"), True), ["/path with space/oto", "process", "/a b/in.wav", "/o.wav", "--model", "dpdfnet", "--strength", "strong", "--no-denoise", "--no-delay-comp"])
+        spec = self.models["oto1_clean"]
+        self.assertEqual(p.command(spec, "strong", Path("/a b/in.wav"), Path("/o.wav"), True), ["/path with space/oto", "process", "/a b/in.wav", "/o.wav", "--model", "oto1-clean", "--strength", "strong", "--no-denoise", "--no-delay-comp"])
         self.assertNotIn("--no-denoise", p.command(spec, "light", Path("i"), Path("o"), False))
 
     def test_cli_usage_errors(self):
@@ -832,7 +821,7 @@ class HarnessEndToEndTests(unittest.TestCase):
 
     def test_cli_oracle_passes_and_writes_reports(self):
         with redirect_stdout(io.StringIO()):
-            code = harness.main(["--suite", "ci", "--processor", "oracle", "--models", "fastenhancer", "--strengths", "balanced", "--fixtures-dir", str(shared_fixtures()), "--out", str(self.out)])
+            code = harness.main(["--suite", "ci", "--processor", "oracle", "--models", "oto1_lite_clean", "--strengths", "balanced", "--fixtures-dir", str(shared_fixtures()), "--out", str(self.out)])
         self.assertEqual(code, 0)
         report = json.loads((self.out / "report.json").read_text())
         self.assertTrue(report["summary"]["ok"])
@@ -864,7 +853,7 @@ class HarnessEndToEndTests(unittest.TestCase):
                 return "turn on"
             return "uh"
 
-        rows = harness.run_manifest(entries, [self.models["dfn3"]], ["balanced"], harness.OracleProcessor(), self.gates, self.out / "run", "voice_isolation.opt_in", fake_asr, None, quiet_log)
+        rows = harness.run_manifest(entries, [self.models["oto1_clean"]], ["balanced"], harness.OracleProcessor(), self.gates, self.out / "run", "voice_isolation.opt_in", fake_asr, None, quiet_log)
         (row,) = rows
         m = row["metrics"]
         self.assertEqual(m["clips"], 3)
@@ -893,7 +882,7 @@ class HarnessEndToEndTests(unittest.TestCase):
         write_wav(d / "t.wav", rate, target, "float32")
         write_wav(d / "i.wav", rate, itf, "float32")
         write_wav(d / "mix.wav", rate, [a + b for a, b in zip(target, itf)], "float32")
-        spec = self.models["rnnoise"]
+        spec = self.models["oto1_clean"]
         lag = spec.chain_latency_samples
         write_wav(d / "out.wav", rate, ([0.0] * lag + [a + 0.1 * b for a, b in zip(target, itf)])[:rate], "float32")
         e = {"id": "x", "kind": "speech", "noisy": str(d / "mix.wav"), "clean": str(d / "t.wav"), "interferer": str(d / "i.wav")}
@@ -1397,16 +1386,16 @@ class KrispBenchTests(unittest.TestCase):
         self.assertEqual(krisp_bench.cmd_score(args, quiet_log), 1)
 
     def test_eval_command(self):
-        args = krisp_bench.parse_args(["eval", "--data-dir", str(self.root), "--models", "dfn3", "--asr-quantization", "int8", "--", "--strict"])
+        args = krisp_bench.parse_args(["eval", "--data-dir", str(self.root), "--models", "oto1_isolate", "--asr-quantization", "int8", "--", "--strict"])
         calls = []
         self.assertEqual(krisp_bench.cmd_eval(args, quiet_log, lambda cmd: calls.append(cmd) or 0), 0)
         (cmd,) = calls
         self.assertEqual(cmd[1], str(HERE / "eval.py"))
         joined = " ".join(cmd)
-        for part in ("--suite manifest", f"--manifest {self.root.resolve() / 'manifest.jsonl'}", "--models dfn3", "--asr --asr-backend parakeet", f"--asr-cache-dir {self.root.resolve() / 'asr'}", "--gates-profile oto1.isolate", f"--out {self.root.resolve() / 'eval-out'}", "--asr-quantization int8"):
+        for part in ("--suite manifest", f"--manifest {self.root.resolve() / 'manifest.jsonl'}", "--models oto1_isolate", "--asr --asr-backend parakeet", f"--asr-cache-dir {self.root.resolve() / 'asr'}", "--gates-profile oto1.isolate", f"--out {self.root.resolve() / 'eval-out'}", "--asr-quantization int8"):
             self.assertIn(part, joined)
         self.assertEqual(cmd[-1], "--strict")
-        self.assertEqual(krisp_bench.parse_args(["eval"]).models, "dfn3,dpdfnet,nearfield")
+        self.assertEqual(krisp_bench.parse_args(["eval"]).models, "oto1_clean,oto1_isolate")
 
 
 class KrispEvalIntegrationTests(unittest.TestCase):
@@ -1423,7 +1412,7 @@ class KrispEvalIntegrationTests(unittest.TestCase):
         m = krisp_bench.write_manifest(krisp_bench.build_manifest(self.root), self.root / "manifest.jsonl")
         entries = harness.read_manifest(m)
         fake = FakeTimedAsr()
-        rows = harness.run_manifest(entries, [self.models["dfn3"]], ["balanced"], harness.OracleProcessor(), self.gates, Path(self.tmp.name) / "run", "oto1.isolate", fake, None, quiet_log, normalizer=krisp.KrispNormalizer("stdlib"), n_boot=100)
+        rows = harness.run_manifest(entries, [self.models["oto1_isolate"]], ["balanced"], harness.OracleProcessor(), self.gates, Path(self.tmp.name) / "run", "oto1.isolate", fake, None, quiet_log, normalizer=krisp.KrispNormalizer("stdlib"), n_boot=100)
         (row,) = rows
         mt = row["metrics"]
         self.assertEqual(mt["krisp_files"], 3)
@@ -1453,7 +1442,7 @@ class KrispEvalIntegrationTests(unittest.TestCase):
         report["summary"] = harness.summarize(rows, [], strict=False)
         md = harness.markdown(report)
         self.assertIn("### Krisp Voice Isolation Benchmark scoring", md)
-        self.assertIn("| **dfn3 / balanced** | 3 / 2 |", md)
+        self.assertIn("| **oto1_isolate / balanced** | 3 / 2 |", md)
         self.assertIn("↳ Δ vs krisp_default", md)
 
     def test_word_times_are_shifted_by_the_chain_delay(self):
@@ -1486,13 +1475,13 @@ class KrispEvalIntegrationTests(unittest.TestCase):
         cache_dir = self.root / "asr"
 
         fake = FakeTimedAsr()
-        harness.run_manifest(entries, [self.models["dfn3"]], ["balanced"], harness.OracleProcessor(), self.gates, Path(self.tmp.name) / "run1", "oto1.isolate", fake, None, quiet_log, normalizer=krisp.KrispNormalizer("stdlib"), n_boot=50, asr_cache_dir=cache_dir)
+        harness.run_manifest(entries, [self.models["oto1_isolate"]], ["balanced"], harness.OracleProcessor(), self.gates, Path(self.tmp.name) / "run1", "oto1.isolate", fake, None, quiet_log, normalizer=krisp.KrispNormalizer("stdlib"), n_boot=50, asr_cache_dir=cache_dir)
         # Raw (3) and krisp_default (2) came from cache -> only the 3 model outputs were transcribed.
         self.assertEqual(len(fake.calls), 3)
 
         # Second run with identical output audio reuses the model cache too (0 ASR calls).
         fake2 = FakeTimedAsr()
-        harness.run_manifest(entries, [self.models["dfn3"]], ["balanced"], harness.OracleProcessor(), self.gates, Path(self.tmp.name) / "run2", "oto1.isolate", fake2, None, quiet_log, normalizer=krisp.KrispNormalizer("stdlib"), n_boot=50, asr_cache_dir=cache_dir)
+        harness.run_manifest(entries, [self.models["oto1_isolate"]], ["balanced"], harness.OracleProcessor(), self.gates, Path(self.tmp.name) / "run2", "oto1.isolate", fake2, None, quiet_log, normalizer=krisp.KrispNormalizer("stdlib"), n_boot=50, asr_cache_dir=cache_dir)
         self.assertEqual(len(fake2.calls), 0)
 
         # Changing the processed audio (e.g. different processor/checkpoint) invalidates the sha256 cache.
@@ -1502,14 +1491,14 @@ class KrispEvalIntegrationTests(unittest.TestCase):
                 write_wav(out, a.rate, [s * 0.5 for s in a.mono], "float32")
 
         fake3 = FakeTimedAsr()
-        harness.run_manifest(entries, [self.models["dfn3"]], ["balanced"], ScaledProcessor(), self.gates, Path(self.tmp.name) / "run3", "oto1.isolate", fake3, None, quiet_log, normalizer=krisp.KrispNormalizer("stdlib"), n_boot=50, asr_cache_dir=cache_dir)
+        harness.run_manifest(entries, [self.models["oto1_isolate"]], ["balanced"], ScaledProcessor(), self.gates, Path(self.tmp.name) / "run3", "oto1.isolate", fake3, None, quiet_log, normalizer=krisp.KrispNormalizer("stdlib"), n_boot=50, asr_cache_dir=cache_dir)
         self.assertEqual(len(fake3.calls), 3)
 
         # Cold run writes canonical vi_2_5_default.json (so krisp_bench score finds it) and reconstructs
         # cached text from stored timed words (fixing glued currency in older caches).
         cold_cache = Path(self.tmp.name) / "cold-asr"
         fake_cold = FakeTimedAsr()
-        harness.run_manifest(entries, [self.models["dfn3"]], ["balanced"], harness.OracleProcessor(), self.gates, Path(self.tmp.name) / "run4", "oto1.isolate", fake_cold, None, quiet_log, normalizer=krisp.KrispNormalizer("stdlib"), n_boot=50, asr_cache_dir=cold_cache)
+        harness.run_manifest(entries, [self.models["oto1_isolate"]], ["balanced"], harness.OracleProcessor(), self.gates, Path(self.tmp.name) / "run4", "oto1.isolate", fake_cold, None, quiet_log, normalizer=krisp.KrispNormalizer("stdlib"), n_boot=50, asr_cache_dir=cold_cache)
         tag = krisp_bench.asr_tag(fake_cold.config)
         vi_cf = cold_cache / tag / "vi_2_5_default.json"
         self.assertTrue(vi_cf.is_file())
@@ -1534,7 +1523,7 @@ class KrispEvalIntegrationTests(unittest.TestCase):
         alias_cf.write_text(json.dumps({"work/002": partial["work/002"]}))
         vi_cf.write_text(json.dumps({"work/001": partial["work/001"]}))
         fake_merge = FakeTimedAsr()
-        harness.run_manifest(entries, [self.models["dfn3"]], ["balanced"], harness.OracleProcessor(), self.gates, Path(self.tmp.name) / "run4b", "oto1.isolate", fake_merge, None, quiet_log, normalizer=krisp.KrispNormalizer("stdlib"), n_boot=50, asr_cache_dir=cold_cache)
+        harness.run_manifest(entries, [self.models["oto1_isolate"]], ["balanced"], harness.OracleProcessor(), self.gates, Path(self.tmp.name) / "run4b", "oto1.isolate", fake_merge, None, quiet_log, normalizer=krisp.KrispNormalizer("stdlib"), n_boot=50, asr_cache_dir=cold_cache)
         self.assertEqual(len(fake_merge.calls), 0)
         self.assertEqual(set(json.loads(vi_cf.read_text())), {"work/001", "work/002"})
 
@@ -1545,7 +1534,7 @@ class KrispEvalIntegrationTests(unittest.TestCase):
         raw_cached["work/002"]["words"] = 1
         raw_cf.write_text(json.dumps(raw_cached))
         fake_refresh = FakeTimedAsr()
-        harness.run_manifest(entries, [self.models["dfn3"]], ["balanced"], harness.OracleProcessor(), self.gates, Path(self.tmp.name) / "run5", "oto1.isolate", fake_refresh, None, quiet_log, normalizer=krisp.KrispNormalizer("stdlib"), n_boot=50, asr_cache_dir=cold_cache)
+        harness.run_manifest(entries, [self.models["oto1_isolate"]], ["balanced"], harness.OracleProcessor(), self.gates, Path(self.tmp.name) / "run5", "oto1.isolate", fake_refresh, None, quiet_log, normalizer=krisp.KrispNormalizer("stdlib"), n_boot=50, asr_cache_dir=cold_cache)
         self.assertEqual(len(fake_refresh.calls), 2)
 
         # Untrusted baseline names cannot escape --asr-cache-dir or collide with raw.json,
@@ -1565,14 +1554,14 @@ class KrispEvalIntegrationTests(unittest.TestCase):
             "baselines": {"../escape": str(custom_base), "/abs/base": str(custom_base)},
         }]
         fake_safe = FakeTimedAsr()
-        harness.run_manifest(custom_entries, [self.models["dfn3"]], ["balanced"], harness.OracleProcessor(), self.gates, Path(self.tmp.name) / "run6", "oto1.isolate", fake_safe, None, quiet_log, normalizer=krisp.KrispNormalizer("stdlib"), n_boot=20, asr_cache_dir=safe_cache)
+        harness.run_manifest(custom_entries, [self.models["oto1_isolate"]], ["balanced"], harness.OracleProcessor(), self.gates, Path(self.tmp.name) / "run6", "oto1.isolate", fake_safe, None, quiet_log, normalizer=krisp.KrispNormalizer("stdlib"), n_boot=20, asr_cache_dir=safe_cache)
         self.assertFalse((safe_cache / "escape.json").exists())
         self.assertTrue((safe_cache / tag / "raw.json").is_file())
         self.assertEqual(len(list((safe_cache / tag / "baselines").glob("*.json"))), 2)
         # Mutate raw input audio -> must invalidate raw cache and re-transcribe raw (+ changed model output).
         write_wav(custom_noisy, 16000, sine(330, 16000, 1.0, 0.25), "pcm16")
         fake_mut = FakeTimedAsr()
-        harness.run_manifest(custom_entries, [self.models["dfn3"]], ["balanced"], harness.OracleProcessor(), self.gates, Path(self.tmp.name) / "run7", "oto1.isolate", fake_mut, None, quiet_log, normalizer=krisp.KrispNormalizer("stdlib"), n_boot=20, asr_cache_dir=safe_cache)
+        harness.run_manifest(custom_entries, [self.models["oto1_isolate"]], ["balanced"], harness.OracleProcessor(), self.gates, Path(self.tmp.name) / "run7", "oto1.isolate", fake_mut, None, quiet_log, normalizer=krisp.KrispNormalizer("stdlib"), n_boot=20, asr_cache_dir=safe_cache)
         self.assertEqual(len(fake_mut.calls), 2)  # raw + model re-transcribed; 2 unchanged baselines stayed cached
 
         # krisp_bench.run_asr regenerates entries with words=None (untimed) and re-transcribes when audio changes.
@@ -1722,12 +1711,12 @@ def _live_oto():
 
 @unittest.skipUnless(_live_oto(), "no built oto binary with `oto process` (cargo build -p oto-cli)")
 class LiveOtoTests(unittest.TestCase):
-    def test_rnnoise_bypass_delay_matches_models_toml(self):
+    def test_oto1_bypass_delay_matches_models_toml(self):
         with tempfile.TemporaryDirectory() as d:
             proc = harness.OtoProcessor(_live_oto())
             fixtures = shared_fixtures()
             align = next(f for f in json.loads((fixtures / "fixtures.json").read_text())["fixtures"] if f["kind"] == "alignment")
-            spec = harness.load_models(REPO / "MODELS.toml")["rnnoise"]
+            spec = harness.load_models(REPO / "MODELS.toml")["oto1_lite_clean"]
             cal = harness.calibrate_delay(proc, spec, Path(d), align, fixtures, 2)
             self.assertLessEqual(cal["delay_error_samples"], 2, cal)
 

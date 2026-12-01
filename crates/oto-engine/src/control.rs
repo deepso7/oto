@@ -53,68 +53,29 @@ pub fn decide(enabled: bool, clients_active: bool, driver_installed: bool) -> Mo
 
 /// The model this build runs for a tier.
 ///
-/// [`Tier::Light`] ("Low CPU mode") is RNNoise. [`Tier::Lite`] is Oto-1 Lite Clean with the
-/// `oto1` cargo feature, else Standard's model (and [`available_tiers`] does not offer it then).
-/// [`Tier::Standard`] is Oto-1 Clean with the `oto1` cargo feature, else DeepFilterNet3 with
-/// `dfn3`, else RNNoise. [`Tier::Max`] is DPDFNet-2 with the `onnx` feature and [`Tier::Fast`]
-/// FastEnhancer-S with `fastenhancer`; without them they resolve to Standard's model (and
-/// [`available_tiers`] does not offer them).
-/// [`Tier::Isolate`] (Voice Isolation) is Oto-1 Isolate with `oto1`, else Nearfield: without
-/// the `nearfield` feature either, it fails to load, and the engine fails closed (silence,
-/// [`crate::Event::Degraded`]) instead of quietly running another model; [`available_tiers`]
-/// does not offer it then. RNNoise and Oto-1 run inside the audio callback; the other models
-/// allocate during inference and run on a realtime worker thread
-/// ([`crate::pipeline::placement_for`]).
+/// [`Tier::Lite`] is Oto-1 Lite Clean, [`Tier::Standard`] is Oto-1 Clean, and [`Tier::Isolate`]
+/// (Voice Isolation) is Oto-1 Isolate. All Oto-1 models are pure Rust with zero per-frame heap
+/// allocation and run inline inside the audio callback ([`crate::pipeline::placement_for`]).
 pub fn model_for(tier: Tier) -> Model {
-    let standard = if cfg!(feature = "oto1") {
-        Model::Oto1Clean
-    } else if cfg!(feature = "dfn3") {
-        Model::DeepFilterNet3
-    } else {
-        Model::RNNoise
-    };
     match tier {
-        Tier::Light => Model::RNNoise,
-        Tier::Lite if cfg!(feature = "oto1") => Model::Oto1LiteClean,
-        Tier::Standard => standard,
-        Tier::Max if cfg!(feature = "onnx") => Model::DpdfNet,
-        Tier::Fast if cfg!(feature = "fastenhancer") => Model::FastEnhancer,
-        Tier::Isolate if cfg!(feature = "oto1") => Model::Oto1Isolate,
-        Tier::Isolate => Model::Nearfield,
-        Tier::Lite | Tier::Max | Tier::Fast => standard,
+        Tier::Lite => Model::Oto1LiteClean,
+        Tier::Standard => Model::Oto1Clean,
+        Tier::Isolate => Model::Oto1Isolate,
     }
 }
 
-const ALL_TIERS: [Tier; 6] = [
-    Tier::Light,
-    Tier::Lite,
-    Tier::Standard,
-    Tier::Max,
-    Tier::Fast,
-    Tier::Isolate,
-];
+const ALL_TIERS: [Tier; 3] = [Tier::Lite, Tier::Standard, Tier::Isolate];
 
-/// The tiers worth offering: one per distinct model this build has, Light first. Always
+/// The tiers worth offering: one per distinct model this build has, Lite first. Always
 /// contains [`Tier::default`]. With a single entry the tier setting does nothing and a UI
 /// should hide its picker.
 pub fn available_tiers() -> &'static [Tier] {
     static TIERS: std::sync::OnceLock<Vec<Tier>> = std::sync::OnceLock::new();
     TIERS.get_or_init(|| {
-        let mut out: Vec<Tier> = Vec::new();
-        for t in ALL_TIERS {
-            let m = model_for(t);
-            if !m.available() {
-                // Isolate without `oto1` or `nearfield`: requestable (it fails closed), never
-                // offered.
-                continue;
-            }
-            // Folded tiers resolve to Standard's model; offer that once, as Standard.
-            if !out.iter().any(|&o| model_for(o) == m) || t == Tier::Standard {
-                out.retain(|&o| model_for(o) != m);
-                out.push(t);
-            }
-        }
-        out
+        ALL_TIERS
+            .into_iter()
+            .filter(|&t| model_for(t).available())
+            .collect()
     })
 }
 
@@ -127,7 +88,7 @@ pub(crate) type Loader = Box<dyn FnMut(Model) -> Result<Chain, String>>;
 /// What runs when the requested model cannot be loaded. Always compiled in. Never used in place
 /// of an isolating model ([`Model::is_isolating`]) while denoising is on: Voice Isolation that
 /// fails stays silent instead.
-const FALLBACK: Model = Model::RNNoise;
+const FALLBACK: Model = Model::Oto1LiteClean;
 
 /// Why Voice Isolation is degraded ([`Event::Degraded`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1122,13 +1083,7 @@ mod tests {
         // Each tier change restarts audio only if it resolves to another model.
         let mut starts = 1;
         let mut last = model_for(Tier::Standard);
-        for t in [
-            Tier::Lite,
-            Tier::Max,
-            Tier::Fast,
-            Tier::Light,
-            Tier::Standard,
-        ] {
+        for t in [Tier::Lite, Tier::Standard, Tier::Isolate, Tier::Standard] {
             c.handle(Msg::Cmd(Command::SetTier(t)));
             c.reconcile();
             if model_for(t) != last {
@@ -1153,20 +1108,9 @@ mod tests {
         for t in ALL_TIERS {
             assert!(models.contains(&model_for(t)) || !model_for(t).available());
         }
-        let isolate = if cfg!(feature = "oto1") {
-            Model::Oto1Isolate
-        } else {
-            Model::Nearfield
-        };
-        assert_eq!(model_for(Tier::Isolate), isolate, "never folded");
-        assert!(isolate.is_isolating());
-        let expected = 1
-            + cfg!(feature = "oto1") as usize
-            + (cfg!(feature = "oto1") || cfg!(feature = "dfn3")) as usize
-            + cfg!(feature = "onnx") as usize
-            + cfg!(feature = "fastenhancer") as usize
-            + (cfg!(feature = "oto1") || cfg!(feature = "nearfield")) as usize;
-        assert_eq!(tiers.len(), expected);
+        assert_eq!(model_for(Tier::Isolate), Model::Oto1Isolate);
+        assert!(Model::Oto1Isolate.is_isolating());
+        assert_eq!(tiers, &[Tier::Lite, Tier::Standard, Tier::Isolate]);
     }
 
     fn errors_and_recoveries(rx: &mpsc::Receiver<Event>) -> Vec<Event> {
@@ -1384,31 +1328,34 @@ mod tests {
         assert!(c.p.live);
     }
 
-    /// A controller whose Standard/Max tiers ask for DeepFilterNet3 (as with the `dfn3`
-    /// feature) and whose DeepFilterNet3 never loads. Returns the models it tried to load.
-    fn dfn3_fails(c: &mut Control<Fake>) -> std::rc::Rc<std::cell::RefCell<Vec<Model>>> {
+    /// A controller whose Standard tier asks for Oto-1 Clean and whose Oto-1 Clean never loads
+    /// (so it falls back to `FALLBACK` = Oto-1 Lite Clean). Returns the models it tried to load.
+    fn clean_fails(c: &mut Control<Fake>) -> std::rc::Rc<std::cell::RefCell<Vec<Model>>> {
         c.tier_model = |t| match t {
-            Tier::Light => Model::RNNoise,
-            Tier::Lite | Tier::Standard | Tier::Max | Tier::Fast | Tier::Isolate => {
-                Model::DeepFilterNet3
-            }
+            Tier::Lite => Model::Oto1LiteClean,
+            Tier::Standard | Tier::Isolate => Model::Oto1Clean,
         };
         let loads = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let l = loads.clone();
         c.loader = Box::new(move |m| {
             l.borrow_mut().push(m);
             match m {
-                Model::RNNoise => Chain::with_model(m),
+                Model::Oto1LiteClean => Ok(Chain::with_denoiser(
+                    m,
+                    Box::new(oto_dsp::Passthrough::new(512)),
+                )),
                 _ => Err(format!("cannot load {}", m.name())),
             }
         });
         loads
     }
 
-    /// A loader for which every model loads (the Fake ignores the chain, so an RNNoise chain
-    /// stands in for DeepFilterNet3 in builds without it).
-    fn loads_anything(_: Model) -> Result<Chain, String> {
-        Chain::with_model(Model::RNNoise)
+    /// A loader for which every model loads cheaply (the Fake ignores the chain).
+    fn loads_anything(m: Model) -> Result<Chain, String> {
+        Ok(Chain::with_denoiser(
+            m,
+            Box::new(oto_dsp::Passthrough::new(512)),
+        ))
     }
 
     /// What `Stats::model` reports.
@@ -1424,7 +1371,7 @@ mod tests {
 
     #[test]
     fn model_load_failure_falls_back_once_without_restarting() {
-        use Model::{DeepFilterNet3 as Dfn3, RNNoise};
+        use Model::{Oto1Clean as Clean, Oto1LiteClean as Lite};
         let (mut c, rx) = ctl(
             Fake {
                 clients: true,
@@ -1432,17 +1379,17 @@ mod tests {
             },
             true,
         );
-        let loads = dfn3_fails(&mut c);
+        let loads = clean_fails(&mut c);
         c.reconcile();
         assert!(c.p.live);
-        assert_eq!(*loads.borrow(), [Dfn3, RNNoise]);
-        assert_eq!(running_model(&c), Some(RNNoise));
+        assert_eq!(*loads.borrow(), [Clean, Lite]);
+        assert_eq!(running_model(&c), Some(Lite));
         let ev: Vec<_> = rx.try_iter().collect();
         assert!(
             ev.contains(&Event::ModelFallback {
-                requested: Dfn3,
-                effective: RNNoise,
-                reason: "cannot load DeepFilterNet3".into(),
+                requested: Clean,
+                effective: Lite,
+                reason: "cannot load Oto-1 Clean".into(),
             }),
             "{ev:?}"
         );
@@ -1450,7 +1397,7 @@ mod tests {
         assert!(!ev.iter().any(|e| matches!(e, Event::Error(_))));
         assert!(c.retry_at.is_none());
 
-        // The tier still asks for DeepFilterNet3, but nothing retries or restarts.
+        // The tier still asks for Oto-1 Clean, but nothing retries or restarts.
         for _ in 0..10 {
             advance(&c);
             c.tick(Instant::now());
@@ -1460,7 +1407,7 @@ mod tests {
         assert_eq!(c.p.stops, 0);
         assert_eq!(loads.borrow().len(), 2);
 
-        // The app stops recording and starts again: RNNoise, without trying DeepFilterNet3.
+        // The app stops recording and starts again: Lite, without trying Clean.
         c.p.clients = false;
         c.reconcile();
         assert!(!c.p.live);
@@ -1468,8 +1415,8 @@ mod tests {
         c.p.clients = true;
         c.reconcile();
         assert!(c.p.live);
-        assert_eq!(*loads.borrow(), [Dfn3, RNNoise, RNNoise]);
-        assert_eq!(running_model(&c), Some(RNNoise));
+        assert_eq!(*loads.borrow(), [Clean, Lite, Lite]);
+        assert_eq!(running_model(&c), Some(Lite));
         assert_eq!(fallbacks(&rx.try_iter().collect::<Vec<_>>()), 0);
 
         // Re-sending the same tier is not a change: still remembered.
@@ -1481,7 +1428,7 @@ mod tests {
 
     #[test]
     fn changing_tier_clears_the_remembered_failure() {
-        use Model::{DeepFilterNet3 as Dfn3, RNNoise};
+        use Model::{Oto1Clean as Clean, Oto1LiteClean as Lite};
         let (mut c, rx) = ctl(
             Fake {
                 clients: true,
@@ -1489,34 +1436,33 @@ mod tests {
             },
             true,
         );
-        let loads = dfn3_fails(&mut c);
+        let loads = clean_fails(&mut c);
         c.reconcile();
         assert_eq!(fallbacks(&rx.try_iter().collect::<Vec<_>>()), 1);
-        // Standard → Max asks for the same model: tried again, fails again, and since the
-        // fallback already runs, audio is not restarted.
-        c.handle(Msg::Cmd(Command::SetTier(Tier::Max)));
+        // Standard → Isolate (mapped to Clean here) asks for the same model: tried again, fails
+        // again, and since the fallback already runs, audio is not restarted.
+        c.handle(Msg::Cmd(Command::SetTier(Tier::Isolate)));
         c.reconcile();
-        assert_eq!(*loads.borrow(), [Dfn3, RNNoise, Dfn3, RNNoise]);
+        assert_eq!(*loads.borrow(), [Clean, Lite, Clean, Lite]);
         assert_eq!(c.p.started.len(), 1);
         assert_eq!(c.p.stops, 0);
         assert_eq!(fallbacks(&rx.try_iter().collect::<Vec<_>>()), 1);
-        // Light is RNNoise anyway; back to Standard tries DeepFilterNet3 again, which now loads.
-        c.handle(Msg::Cmd(Command::SetTier(Tier::Light)));
+        // Lite is already running; back to Standard tries Clean again, which now loads.
+        c.handle(Msg::Cmd(Command::SetTier(Tier::Lite)));
         c.reconcile();
-        assert_eq!(loads.borrow().len(), 4, "Light is already running");
+        assert_eq!(loads.borrow().len(), 4, "Lite is already running");
         c.loader = Box::new(loads_anything);
         c.handle(Msg::Cmd(Command::SetTier(Tier::Standard)));
         c.reconcile();
-        assert_eq!(running_model(&c), Some(Dfn3));
+        assert_eq!(running_model(&c), Some(Clean));
         assert_eq!(c.p.started.len(), 2);
         assert_eq!(fallbacks(&rx.try_iter().collect::<Vec<_>>()), 0);
     }
 
-    /// Tiers as with `onnx`: Isolate is Nearfield, everything else RNNoise.
     fn isolate_tiers(t: Tier) -> Model {
         match t {
-            Tier::Isolate => Model::Nearfield,
-            _ => Model::RNNoise,
+            Tier::Isolate => Model::Oto1Isolate,
+            _ => Model::Oto1LiteClean,
         }
     }
 
@@ -1535,8 +1481,8 @@ mod tests {
         c.loader = Box::new(move |m| {
             l.borrow_mut().push(m);
             match m {
-                Model::Nearfield => Err("no weights".into()),
-                _ => Chain::with_model(Model::RNNoise),
+                Model::Oto1Isolate => Err("no weights".into()),
+                _ => loads_anything(m),
             }
         });
         c.settings.tier = Tier::Isolate;
@@ -1548,7 +1494,7 @@ mod tests {
         // Nothing runs (Oto Microphone is silent), one attempt, no fallback, no retry timer.
         assert!(!c.p.live);
         assert!(c.p.started.is_empty());
-        assert_eq!(*loads.borrow(), [Model::Nearfield]);
+        assert_eq!(*loads.borrow(), [Model::Oto1Isolate]);
         assert_eq!(running_model(&c), None);
         assert!(c.retry_at.is_none());
         let ev: Vec<_> = rx.try_iter().collect();
@@ -1573,10 +1519,10 @@ mod tests {
         assert_eq!(loads.borrow().len(), 2, "{:?}", loads.borrow());
 
         // Another mode clears it, and that mode runs.
-        c.handle(Msg::Cmd(Command::SetTier(Tier::Light)));
+        c.handle(Msg::Cmd(Command::SetTier(Tier::Lite)));
         c.reconcile();
         assert!(c.p.live);
-        assert_eq!(running_model(&c), Some(Model::RNNoise));
+        assert_eq!(running_model(&c), Some(Model::Oto1LiteClean));
         let ev: Vec<_> = rx.try_iter().collect();
         assert!(ev.contains(&Event::DegradedCleared), "{ev:?}");
         assert!(!ev.contains(&Event::Recovered), "{ev:?}");
@@ -1601,24 +1547,24 @@ mod tests {
         let m2 = muted_at_load.clone();
         c.loader = Box::new(move |m| {
             m2.borrow_mut().push((m, shared.mute_output.load(Relaxed)));
-            Chain::with_model(Model::RNNoise)
+            loads_anything(m)
         });
-        c.settings.tier = Tier::Light;
+        c.settings.tier = Tier::Lite;
         c.reconcile();
         c.handle(Msg::Cmd(Command::SetTier(Tier::Isolate)));
         c.reconcile();
         assert_eq!(
             *muted_at_load.borrow(),
-            [(Model::RNNoise, false), (Model::Nearfield, true)]
+            [(Model::Oto1LiteClean, false), (Model::Oto1Isolate, true)]
         );
-        assert_eq!(running_model(&c), Some(Model::Nearfield));
+        assert_eq!(running_model(&c), Some(Model::Oto1Isolate));
         assert!(!c.shared.mute_output.load(Relaxed), "unmuted once it runs");
         // Leaving Voice Isolation does not mute: the new stream is the user's choice.
-        c.handle(Msg::Cmd(Command::SetTier(Tier::Light)));
+        c.handle(Msg::Cmd(Command::SetTier(Tier::Lite)));
         c.reconcile();
         assert_eq!(
             muted_at_load.borrow().last(),
-            Some(&(Model::RNNoise, false))
+            Some(&(Model::Oto1LiteClean, false))
         );
     }
 
@@ -1637,9 +1583,9 @@ mod tests {
         // (matching real audio callbacks instead of falling back to stop()).
         let sh = c.shared.clone();
         c.mute_wait = Some(Box::new(move || sh.mute_silent.store(true, Release)));
-        c.settings.tier = Tier::Light;
+        c.settings.tier = Tier::Lite;
         c.reconcile();
-        assert_eq!(running_model(&c), Some(Model::RNNoise));
+        assert_eq!(running_model(&c), Some(Model::Oto1LiteClean));
         assert!(!c.shared.mute_output.load(Relaxed));
 
         // Selecting Voice Isolation while driver status is Unknown must mute the non-isolating
@@ -1654,8 +1600,8 @@ mod tests {
         );
         assert_eq!(c.p.started.len(), 1, "reopen deferred while Unknown");
 
-        // Switching back to Light during Unknown clears the transition mute without reopening.
-        c.handle(Msg::Cmd(Command::SetTier(Tier::Light)));
+        // Switching back to Lite during Unknown clears the transition mute without reopening.
+        c.handle(Msg::Cmd(Command::SetTier(Tier::Lite)));
         c.reconcile();
         assert!(
             !c.shared.mute_output.load(Relaxed),
@@ -1674,26 +1620,26 @@ mod tests {
         assert!(!c.shared.denoise.load(Relaxed));
         assert_eq!(c.p.started.len(), 1);
 
-        // Even if the driver returns while matching the already-running Light stream after a
+        // Even if the driver returns while matching the already-running Lite stream after a
         // transition mute, the matching-stream early return must clear mute_output.
         c.handle(Msg::Cmd(Command::SetEnabled(true)));
         c.reconcile();
         assert!(c.shared.mute_output.load(Relaxed));
-        c.handle(Msg::Cmd(Command::SetTier(Tier::Light)));
+        c.handle(Msg::Cmd(Command::SetTier(Tier::Lite)));
         c.p.status = None;
         c.reconcile();
         assert!(!c.shared.mute_output.load(Relaxed));
-        assert_eq!(c.p.started.len(), 1, "no needless stream rebuild for Light");
+        assert_eq!(c.p.started.len(), 1, "no needless stream rebuild for Lite");
 
         // Now select Voice Isolation during Unknown and let the driver return: rebuilds to
-        // Nearfield and unmutes.
+        // Oto-1 Isolate and unmutes.
         c.p.status = Some(DriverStatus::Unknown);
         c.handle(Msg::Cmd(Command::SetTier(Tier::Isolate)));
         c.reconcile();
         assert!(c.shared.mute_output.load(Relaxed));
         c.p.status = None;
         c.reconcile();
-        assert_eq!(running_model(&c), Some(Model::Nearfield));
+        assert_eq!(running_model(&c), Some(Model::Oto1Isolate));
         assert!(!c.shared.mute_output.load(Relaxed));
         assert_eq!(c.p.started.len(), 2);
 
@@ -1728,22 +1674,22 @@ mod tests {
             true,
         );
         c.tier_model = |t| match t {
-            Tier::Isolate => Model::Nearfield,
-            Tier::Standard => Model::DeepFilterNet3,
-            _ => Model::RNNoise,
+            Tier::Isolate => Model::Oto1Isolate,
+            Tier::Standard => Model::Oto1Clean,
+            Tier::Lite => Model::Oto1LiteClean,
         };
         c.loader = Box::new(|m| match m {
-            Model::DeepFilterNet3 => Err("dfn3 unavailable".into()),
-            _ => Chain::with_model(Model::RNNoise),
+            Model::Oto1Clean => Err("clean unavailable".into()),
+            _ => loads_anything(m),
         });
         let sh = c.shared.clone();
         c.mute_wait = Some(Box::new(move || sh.mute_silent.store(true, Release)));
-        c.settings.tier = Tier::Light;
+        c.settings.tier = Tier::Lite;
         c.reconcile();
-        assert_eq!(running_model(&c), Some(Model::RNNoise));
+        assert_eq!(running_model(&c), Some(Model::Oto1LiteClean));
 
         // Mute via Isolate during Unknown, then recover while selecting Standard whose model fails
-        // to load and falls back to the already-running RNNoise stream: must unmute.
+        // to load and falls back to the already-running Lite stream: must unmute.
         c.p.status = Some(DriverStatus::Unknown);
         c.handle(Msg::Cmd(Command::SetTier(Tier::Isolate)));
         c.reconcile();
@@ -1751,7 +1697,7 @@ mod tests {
         c.handle(Msg::Cmd(Command::SetTier(Tier::Standard)));
         c.p.status = None;
         c.reconcile();
-        assert_eq!(running_model(&c), Some(Model::RNNoise));
+        assert_eq!(running_model(&c), Some(Model::Oto1LiteClean));
         assert_eq!(c.p.started.len(), 1, "kept running fallback stream");
         assert!(
             !c.shared.mute_output.load(Relaxed),
@@ -1772,7 +1718,7 @@ mod tests {
         c.loader = Box::new(loads_anything);
         c.settings.tier = Tier::Isolate;
         c.reconcile();
-        assert_eq!(running_model(&c), Some(Model::Nearfield));
+        assert_eq!(running_model(&c), Some(Model::Oto1Isolate));
         assert_eq!(
             rx.try_iter().collect::<Vec<_>>(),
             [Event::ClientsActive(true)]
@@ -1791,40 +1737,12 @@ mod tests {
             "{ev:?}"
         );
         // Non-isolating models do not report starvation as degraded (they fall back to dry).
-        c.handle(Msg::Cmd(Command::SetTier(Tier::Light)));
+        c.handle(Msg::Cmd(Command::SetTier(Tier::Lite)));
         c.reconcile();
         c.shared.starvations.fetch_add(2, Relaxed);
         advance(&c);
         c.tick(Instant::now());
         assert!(!rx.try_iter().any(|e| matches!(e, Event::Degraded(_))));
-    }
-
-    /// Without the `oto1` and `nearfield` features an explicit Isolate request still asks for
-    /// Nearfield, which cannot load: silence and `Degraded`, never Standard's model.
-    #[cfg(not(any(feature = "oto1", feature = "nearfield")))]
-    #[test]
-    fn explicit_isolate_without_nearfield_fails_closed() {
-        assert!(!available_tiers().contains(&Tier::Isolate));
-        let (mut c, rx) = ctl(
-            Fake {
-                clients: true,
-                ..fake()
-            },
-            true,
-        );
-        c.handle(Msg::Cmd(Command::SetTier(Tier::Isolate)));
-        c.reconcile();
-        c.reconcile();
-        assert!(!c.p.live);
-        assert!(c.p.started.is_empty());
-        assert_eq!(running_model(&c), None);
-        let ev: Vec<_> = rx.try_iter().collect();
-        assert_eq!(fallbacks(&ev), 0, "{ev:?}");
-        assert!(
-            ev.iter()
-                .any(|e| matches!(e, Event::Degraded(m) if m.contains("not in this build"))),
-            "{ev:?}"
-        );
     }
 
     #[test]
@@ -1837,8 +1755,8 @@ mod tests {
             },
             true,
         );
-        let loads = dfn3_fails(&mut c);
-        // DeepFilterNet3 loads here; it is the device that fails.
+        let loads = clean_fails(&mut c);
+        // Oto-1 Clean loads here; it is the device that fails.
         c.loader = Box::new(loads_anything);
         c.reconcile();
         let ev: Vec<_> = rx.try_iter().collect();
@@ -1977,11 +1895,11 @@ mod tests {
         let mut c = Control::new(Sim::default(), s, true, Arc::new(sh), tx)
             .with_models(isolate_tiers, loader);
         c.reconcile();
-        assert_eq!(running_model(&c), Some(Model::Nearfield));
-        // Bypass mid-call (streams stay on Nearfield) so bypassed raw audio fills worker and rings.
+        assert_eq!(running_model(&c), Some(Model::Oto1Isolate));
+        // Bypass mid-call (streams stay on Oto-1 Isolate) so bypassed raw audio fills the rings.
         c.handle(Msg::Cmd(Command::SetEnabled(false)));
         c.reconcile();
-        assert_eq!(running_model(&c), Some(Model::Nearfield));
+        assert_eq!(running_model(&c), Some(Model::Oto1Isolate));
         let play = Duration::from_millis(400);
         let wait_deadline = Instant::now() + Duration::from_secs(3);
         std::thread::sleep(play);
@@ -2073,30 +1991,23 @@ mod tests {
         };
         let mut c = Control::new(Sim::default(), s, true, Arc::new(sh), tx);
         c.tier_model = |t| match t {
-            Tier::Light => Model::RNNoise,
-            Tier::Lite | Tier::Standard | Tier::Max | Tier::Fast | Tier::Isolate => {
-                Model::DeepFilterNet3
-            }
+            Tier::Lite => Model::Oto1LiteClean,
+            Tier::Standard | Tier::Isolate => Model::Oto1Clean,
         };
-        if !cfg!(feature = "dfn3") {
-            // No DeepFilterNet3 in this build: an RNNoise chain stands in, on the worker.
-            c.loader = Box::new(loads_anything);
-        }
+        c.loader = Box::new(loads_anything);
         let worker = |c: &mut Control<Sim>, on: bool| {
-            if !cfg!(feature = "dfn3") {
-                c.p.force = Some(if on {
-                    Placement::Worker
-                } else {
-                    Placement::Inline
-                });
-            }
+            c.p.force = Some(if on {
+                Placement::Worker
+            } else {
+                Placement::Inline
+            });
         };
         let play = Duration::from_millis(700);
         worker(&mut c, true);
         c.reconcile();
         std::thread::sleep(play);
         let mut switches = Vec::new();
-        for (tier, to_worker) in [(Tier::Light, false), (Tier::Standard, true)] {
+        for (tier, to_worker) in [(Tier::Lite, false), (Tier::Standard, true)] {
             worker(&mut c, to_worker);
             let t = Instant::now();
             c.handle(Msg::Cmd(Command::SetTier(tier)));

@@ -16,7 +16,7 @@ pub struct Prefs {
     #[serde(with = "StrengthDef")]
     pub strength: Strength,
     /// The tier the engine runs: the Noise Cancellation model, or "isolate" (Voice Isolation).
-    /// Saved as "standard", "lite", "max", "fast", "light" or "isolate".
+    /// Saved as "standard", "lite" or "isolate".
     #[serde(with = "TierDef")]
     pub tier: Tier,
     /// The model Noise Cancellation mode runs, remembered while Voice Isolation is on. Never
@@ -151,11 +151,8 @@ impl Prefs {
 
 fn parse_tier(s: &str) -> Option<Tier> {
     Some(match s {
-        "light" => Tier::Light,
         "lite" => Tier::Lite,
         "standard" => Tier::Standard,
-        "max" => Tier::Max,
-        "fast" => Tier::Fast,
         "isolate" => Tier::Isolate,
         _ => return None,
     })
@@ -172,11 +169,8 @@ enum StrengthDef {
 #[derive(Serialize)]
 #[serde(remote = "Tier", rename_all = "lowercase")]
 enum TierDef {
-    Light,
     Lite,
     Standard,
-    Max,
-    Fast,
     Isolate,
 }
 
@@ -230,8 +224,8 @@ mod tests {
             input_device: Some("BuiltInMicrophoneDevice".into()),
             input_device_name: Some("MacBook Pro Microphone".into()),
             strength: Strength::Strong,
-            tier: Tier::Light,
-            nc_tier: Tier::Light,
+            tier: Tier::Lite,
+            nc_tier: Tier::Lite,
             voice_preset: VoicePreset::Warm,
             start_at_login: true,
             system_microphone: true,
@@ -253,17 +247,8 @@ mod tests {
         let tier = |v: &str| Prefs::parse(&format!("tier = \"{v}\"\n")).0.tier;
         assert_eq!(tier("standard"), Tier::Standard);
         assert_eq!(tier("lite"), Tier::Lite);
-        assert_eq!(tier("light"), Tier::Light);
-        assert_eq!(tier("max"), Tier::Max);
-        assert_eq!(tier("fast"), Tier::Fast);
         assert_eq!(tier("isolate"), Tier::Isolate);
-        for t in [
-            Tier::Light,
-            Tier::Lite,
-            Tier::Standard,
-            Tier::Max,
-            Tier::Fast,
-        ] {
+        for t in [Tier::Lite, Tier::Standard] {
             let p = Prefs {
                 tier: t,
                 nc_tier: t,
@@ -337,8 +322,8 @@ mod tests {
     #[test]
     fn the_noise_cancellation_model_comes_from_older_files() {
         // Before Voice Isolation, `tier` was the Noise Cancellation model.
-        let (p, w) = Prefs::parse("tier = \"max\"\n");
-        assert_eq!((p.tier, p.nc_tier, w.len()), (Tier::Max, Tier::Max, 0));
+        let (p, w) = Prefs::parse("tier = \"lite\"\n");
+        assert_eq!((p.tier, p.nc_tier, w.len()), (Tier::Lite, Tier::Lite, 0));
         // Isolation saved without a model to come back to: the default model.
         let (p, w) = Prefs::parse("tier = \"isolate\"\n");
         assert_eq!(

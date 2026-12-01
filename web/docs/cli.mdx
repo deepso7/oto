@@ -26,9 +26,9 @@ oto run [OPTIONS]
 | --- | --- | --- |
 | `--device ID` | Device ID from `oto devices` | Pin a specific physical input microphone. |
 | `--strength S` | `light` \| `balanced` \| `strong` | Attenuation strength for Noise Cancellation (default `balanced`). |
-| `--tier TIER` | `standard` \| `lite` \| `light` \| `max` \| `isolate` | Model tier (`standard` = Oto-1 Clean; `lite` = Oto-1 Lite Clean; `isolate` = fail-closed Oto-1 Isolate). |
+| `--tier TIER` | `standard` \| `lite` \| `isolate` | Model tier (`standard` = Oto-1 Clean; `lite` = Oto-1 Lite Clean; `isolate` = fail-closed Oto-1 Isolate). Retired `light` and `max` are rejected with an error; use `standard` or `lite`. |
 | `--enhance PRESET` | `off` \| `natural` \| `warm` \| `broadcast` | Presence-gated Voice Enhancer preset (default `off`). |
-| `--no-denoise` | Flag | Bypass denoising suppression while keeping the 80 Hz high-pass filter, limiter, and tier delay (note: a fresh `--tier isolate --no-denoise` run uses RNNoise's delay rather than Oto-1 Isolate's). |
+| `--no-denoise` | Flag | Bypass denoising suppression while keeping the 80 Hz high-pass filter, limiter, and 21.33 ms chain delay. |
 | `--set-default` | Flag | Set **Oto Microphone** as the default system input until `oto run` exits, then restore the previous default. |
 
 ```bash
@@ -68,7 +68,7 @@ oto latency [--seconds N] [--device ID] [--strength S] [--tier TIER] \
             [--enhance PRESET] [--no-denoise] [--stimulus tone|speech] [--json]
 ```
 
-- `--no-denoise` bypasses denoising suppression so the test tone isn't attenuated while keeping the 80 Hz high-pass filter, limiter, and tier delay (on a fresh `--tier isolate --no-denoise` run, the engine uses RNNoise's delay instead of Oto-1 Isolate's).
+- `--no-denoise` bypasses denoising suppression so the test tone isn't attenuated while keeping the 80 Hz high-pass filter, limiter, and 21.33 ms chain delay.
 - `--stimulus speech` injects voiced bursts that denoisers preserve, letting you measure onset latency with denoising active. Exits `1` if fewer than 80% of bursts arrive.
 
 ### `oto bench`
@@ -107,8 +107,5 @@ oto recover-update
 | `isolate` | Oto-1 Isolate *(fail-closed)* | `oto1-isolate` |
 | `lite` | Oto-1 Lite Clean *(compact 374K)* | `oto1-lite-clean` |
 | — | Oto-1 Lite Isolate *(compact 374K, fail-closed)* | `oto1-lite-isolate` |
-| `light` | RNNoise *(Low CPU)* | `rnnoise` |
-| `max` | DPDFNet-2 *(Apple Silicon)* | `dpdfnet` |
-| — | DeepFilterNet3 | `dfn3` |
 
 `oto process`, `oto latency`, `oto bench`, and `oto fault-check` accept `--json` to print a single machine-readable JSON object to stdout.

@@ -5,37 +5,7 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[features]
-default = ["dfn3", "onnx", "fastenhancer", "nearfield", "oto1"]
-# Oto-1: our own model on a dependency-free pure-Rust kernel (`src/oto1/`). Builds for
-# wasm32-unknown-unknown too: `--no-default-features --features oto1`.
-oto1 = []
-# DeepFilterNet3 via upstream libDF + tract, the default model. Without it the build is
-# RNNoise-only and has no tract.
-dfn3 = ["dep:deep_filter", "dep:ndarray", "dep:tract-core", "dep:tract-onnx", "dep:tract-pulse", "dep:tract-hir"]
-# DPDFNet-2 and FastEnhancer-S through ONNX Runtime (`ort`, statically linked from pyke's
-# prebuilt binaries). tract 0.21.4 runs DPDFNet ~3× slower than ORT and cannot load FastEnhancer.
-onnx = ["dep:ort", "dep:realfft"]
-# FastEnhancer-S on top of `onnx`. Its weights licence is unstated upstream, so release builds
-# (scripts/macos/release.sh) leave this out; it is for local evaluation.
-fastenhancer = ["onnx"]
-# Nearfield v2.3 `fast` (Voice Isolation) on top of `onnx`. A Phase 2 candidate whose weights
-# are not cleared to ship yet (MODELS.toml), so release builds leave this out like `fastenhancer`.
-nearfield = ["onnx"]
-
 [dependencies]
-nnnoiseless = { version = "0.5.2", default-features = false }
-# Pinned to the commit that states the weights are MIT OR Apache-2.0 (closes upstream #700).
-deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", rev = "7b14b895fe7fc42cab72b4a4c1e49c982bd6404b", default-features = false, features = ["tract", "default-model"], optional = true }
-ndarray = { version = "0.15", optional = true }
-# libDF only builds against the tract it was written for (0.21.5+ changed the graph API).
-tract-core = { version = "=0.21.4", optional = true }
-tract-onnx = { version = "=0.21.4", optional = true }
-tract-pulse = { version = "=0.21.4", optional = true }
-tract-hir = { version = "=0.21.4", optional = true }
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "api-22"], optional = true }
-realfft = { version = "3.5", optional = true }
 
 [[example]]
 name = "oto1_bench"
-required-features = ["oto1"]

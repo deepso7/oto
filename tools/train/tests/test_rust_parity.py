@@ -32,8 +32,7 @@ HOPS = 200
 
 pytestmark = pytest.mark.skipif(shutil.which("cargo") is None, reason="needs cargo")
 
-_CARGO = ["cargo", "run", "-q", "--release", "-p", "oto-dsp", "--no-default-features", "--features", "oto1",
-          "--example", "oto1_bench", "--"]  # fmt: skip
+_CARGO = ["cargo", "run", "-q", "--release", "-p", "oto-dsp", "--example", "oto1_bench", "--"]
 
 
 def _f32(p: Path) -> torch.Tensor:

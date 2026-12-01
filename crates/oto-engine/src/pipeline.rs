@@ -6,13 +6,14 @@
 //!
 //! # Where the chain runs
 //!
-//! RNNoise and Oto-1 run inside the capture callback ([`Placement::Inline`]). DeepFilterNet3
-//! allocates on every frame, so it runs on a realtime DSP worker thread ([`Placement::Worker`]):
-//! the callback pushes 48 kHz audio into one ring, wakes the worker and pulls processed audio from
-//! a second ring, a fixed [`worker_reserve`] (one capture block + 2 ms) behind. When the worker
-//! has not delivered in time the callback crossfades to the dry signal at the same delay and
-//! counts a starvation; when it catches up, wet audio older than the current position is
-//! discarded before fading back, so audio never jumps backwards.
+//! All Oto-1 models are pure Rust with zero per-frame heap allocation and run directly inside
+//! the capture callback ([`Placement::Inline`]). The engine also keeps a realtime DSP worker
+//! path ([`Placement::Worker`]) for future models that allocate per frame: the callback pushes
+//! 48 kHz audio into one ring, wakes the worker and pulls processed audio from a second ring,
+//! a fixed [`worker_reserve`] (one capture block + 2 ms) behind. When the worker has not
+//! delivered in time the callback crossfades to the dry signal at the same delay and counts a
+//! starvation (or silence for fail-closed models); when it catches up, wet audio older than the
+//! current position is discarded before fading back, so audio never jumps backwards.
 //!
 //! # Drift control and latency
 //!
@@ -386,29 +387,19 @@ impl Shared {
 pub fn encode_model(m: Option<Model>) -> u8 {
     match m {
         None => 0,
-        Some(Model::RNNoise) => 1,
-        Some(Model::DeepFilterNet3) => 2,
-        Some(Model::DpdfNet) => 3,
-        Some(Model::FastEnhancer) => 4,
-        Some(Model::Nearfield) => 5,
-        Some(Model::Oto1Clean) => 6,
-        Some(Model::Oto1Isolate) => 7,
-        Some(Model::Oto1LiteClean) => 8,
-        Some(Model::Oto1LiteIsolate) => 9,
+        Some(Model::Oto1Clean) => 1,
+        Some(Model::Oto1Isolate) => 2,
+        Some(Model::Oto1LiteClean) => 3,
+        Some(Model::Oto1LiteIsolate) => 4,
     }
 }
 
 pub fn decode_model(v: u8) -> Option<Model> {
     match v {
-        1 => Some(Model::RNNoise),
-        2 => Some(Model::DeepFilterNet3),
-        3 => Some(Model::DpdfNet),
-        4 => Some(Model::FastEnhancer),
-        5 => Some(Model::Nearfield),
-        6 => Some(Model::Oto1Clean),
-        7 => Some(Model::Oto1Isolate),
-        8 => Some(Model::Oto1LiteClean),
-        9 => Some(Model::Oto1LiteIsolate),
+        1 => Some(Model::Oto1Clean),
+        2 => Some(Model::Oto1Isolate),
+        3 => Some(Model::Oto1LiteClean),
+        4 => Some(Model::Oto1LiteIsolate),
         _ => None,
     }
 }
@@ -666,26 +657,20 @@ pub fn peak_dbfs(buf: &[f32]) -> f32 {
 /// Where a model's chain runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
-    /// Inside the capture callback. For models that never allocate once primed (RNNoise,
-    /// Oto-1).
+    /// Inside the capture callback. For models that never allocate once primed (all Oto-1
+    /// models).
     Inline,
-    /// On a dedicated DSP thread fed through two rings from the capture callback (design B in
-    /// docs/plans/0001-deepfilternet3-default.md). For models that allocate per frame
-    /// (DeepFilterNet3): the audio callback stays allocation-free, the worker may allocate.
+    /// On a dedicated DSP thread fed through two rings from the capture callback (kept for
+    /// future models that allocate per frame).
     Worker,
 }
 
-/// Where this engine runs `model`'s chain: RNNoise and Oto-1 (allocation-free once primed)
-/// inline, the other neural models on the DSP worker.
+/// Where this engine runs `model`'s chain: all Oto-1 models are pure Rust with zero per-frame
+/// allocation and run inline in the capture callback.
 pub fn placement_for(model: Model) -> Placement {
     match model {
-        Model::RNNoise
-        | Model::Oto1Clean
-        | Model::Oto1Isolate
-        | Model::Oto1LiteClean
-        | Model::Oto1LiteIsolate => Placement::Inline,
-        Model::DeepFilterNet3 | Model::DpdfNet | Model::FastEnhancer | Model::Nearfield => {
-            Placement::Worker
+        Model::Oto1Clean | Model::Oto1Isolate | Model::Oto1LiteClean | Model::Oto1LiteIsolate => {
+            Placement::Inline
         }
     }
 }
@@ -1865,17 +1850,9 @@ mod tests {
     }
 
     #[test]
-    fn rnnoise_and_oto1_run_inline_the_rest_on_the_worker() {
+    fn all_models_run_inline() {
         for m in Model::ALL {
-            let want = match m {
-                Model::RNNoise
-                | Model::Oto1Clean
-                | Model::Oto1Isolate
-                | Model::Oto1LiteClean
-                | Model::Oto1LiteIsolate => Placement::Inline,
-                _ => Placement::Worker,
-            };
-            assert_eq!(placement_for(m), want, "{m:?}");
+            assert_eq!(placement_for(m), Placement::Inline, "{m:?}");
         }
     }
 
@@ -1895,7 +1872,7 @@ mod tests {
         let (prod, _cons) = RingBuffer::new(RING_CAPACITY);
         let mut cap = CaptureStage::new(48_000.0, 256, rnnoise(), prod, sh.clone()).unwrap();
         let ChainRunner::Inline(c) = &cap.runner else {
-            panic!("RNNoise runs inline");
+            panic!("Oto-1 Lite runs inline");
         };
         assert_eq!(c.chain.voice_preset(), VoicePreset::Warm);
         sh.voice_preset
@@ -1924,10 +1901,9 @@ mod tests {
         assert_ne!(off.out, on.out, "the worker's chain ignored the preset");
     }
 
-    /// RNNoise explicitly: `Chain::new()` is DeepFilterNet3 in `dfn3` builds, which would put
-    /// these stages on the worker.
+    /// Fast inline chain for realtime pipeline plumbing tests.
     fn rnnoise() -> Chain {
-        Chain::with_model(Model::RNNoise).unwrap()
+        Chain::with_model(Model::Oto1LiteClean).unwrap()
     }
 
     fn shared() -> Arc<Shared> {
@@ -2387,7 +2363,7 @@ mod tests {
         let sh = shared();
         sh.denoise.store(true, Relaxed);
         let chain =
-            Chain::with_denoiser(Model::Nearfield, Box::new(oto_dsp::Passthrough::new(384)));
+            Chain::with_denoiser(Model::Oto1Isolate, Box::new(oto_dsp::Passthrough::new(512)));
         assert!(chain.is_fail_closed());
         let mut cap =
             CaptureStage::with_placement(rate, 256, chain, prod, sh.clone(), Placement::Worker)
