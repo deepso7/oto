@@ -482,7 +482,7 @@ pub struct Chain {
 
 impl Chain {
     /// Build the chain at [`SAMPLE_RATE`] with the default [`Model`] (embedded weights; native
-    /// targets only — on `wasm32`, load `.otow` weights at runtime via [`oto1::Oto1::from_bytes`]).
+    /// targets only — on `wasm32`, load `.otow` weights at runtime via [`oto1::Oto1::from_otow`]).
     /// Allocates; call off the realtime thread.
     #[cfg(oto1_embedded)]
     pub fn new() -> Self {

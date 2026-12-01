@@ -8,7 +8,9 @@
 //! Set `OTO_ALLOC_TRACE=N` to print a backtrace for each of the first N counted heap calls
 //! (`OTO_ALLOC_TRACE=1` for just the first).
 
-use oto_dsp::{Chain, Model, signal};
+use oto_dsp::signal;
+#[cfg(oto1_embedded)]
+use oto_dsp::{Chain, Model};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Mutex;

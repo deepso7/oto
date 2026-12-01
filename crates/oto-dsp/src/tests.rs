@@ -1,5 +1,7 @@
 use super::*;
-use crate::signal::{db, noisy_speech, pink_noise, rms, sine, speech_like, white_noise};
+#[cfg(oto1_embedded)]
+use crate::signal::pink_noise;
+use crate::signal::{db, noisy_speech, rms, sine, speech_like, white_noise};
 
 const SR: usize = SAMPLE_RATE as usize;
 
@@ -109,6 +111,7 @@ fn limiter_leaves_quiet_signal_alone() {
     assert_eq!(x, y);
 }
 
+#[cfg(oto1_embedded)]
 #[test]
 fn chain_output_never_exceeds_ceiling() {
     let ceiling = 10f32.powf(LIMITER_CEILING_DB / 20.0);
@@ -125,6 +128,7 @@ fn chain_output_never_exceeds_ceiling() {
 }
 
 /// `x` through the chain's high-pass alone: the reference for "how much did denoising remove".
+#[cfg(oto1_embedded)]
 fn high_passed(x: &[f32]) -> Vec<f32> {
     let mut y = x.to_vec();
     HighPass::new(SR as f64, HIGH_PASS_HZ as f64).process(&mut y);
@@ -139,6 +143,7 @@ fn run_chain(chain: &mut Chain, input: &[f32], block: usize) -> Vec<f32> {
     x
 }
 
+#[cfg(oto1_embedded)]
 #[test]
 fn oto1_chain_removes_room_noise() {
     // A -50 dBFS pink noise floor, typical of a laptop mic in a quiet room.
@@ -158,6 +163,7 @@ fn oto1_chain_removes_room_noise() {
     assert!(reductions.iter().all(|&r| r < -5.0), "{reductions:?}");
 }
 
+#[cfg(oto1_embedded)]
 #[test]
 fn oto1_chain_removes_white_noise_and_keeps_speech_like_signal() {
     let mut chain = Chain::with_model(Model::Oto1LiteClean).unwrap();
@@ -180,6 +186,7 @@ fn oto1_chain_removes_white_noise_and_keeps_speech_like_signal() {
     );
 }
 
+#[cfg(oto1_embedded)]
 #[test]
 fn strength_limits_attenuation() {
     let noise = pink_noise(0.003, SR * 4, 12);
@@ -223,6 +230,7 @@ fn disabled_chain_is_transparent_above_the_high_pass_and_runs_no_inference() {
     }
 }
 
+#[cfg(oto1_embedded)]
 #[test]
 fn disabled_chain_is_a_pure_delay_after_the_high_pass() {
     let mut chain = Chain::new();
@@ -270,6 +278,7 @@ fn reported_latency_matches_measured_delay() {
     }
 }
 
+#[cfg(oto1_embedded)]
 #[test]
 fn latency_is_the_same_enabled_or_disabled() {
     let mut chain = Chain::with_model(Model::Oto1LiteClean).unwrap();
@@ -279,6 +288,7 @@ fn latency_is_the_same_enabled_or_disabled() {
     assert_eq!(on, 1024, "Oto-1: 512 buffering + 512 STFT overlap");
 }
 
+#[cfg(oto1_embedded)]
 #[test]
 fn block_size_does_not_change_output() {
     let x = noisy_speech(SR * 2, 8);
@@ -302,6 +312,7 @@ fn block_size_does_not_change_output() {
     assert_eq!(want, y);
 }
 
+#[cfg(oto1_embedded)]
 #[test]
 fn digital_silence_skips_inference_and_stays_silent() {
     let mut chain = Chain::new();
@@ -318,6 +329,7 @@ fn digital_silence_skips_inference_and_stays_silent() {
     assert!(chain.inference_frames() > after_speech + used + 40);
 }
 
+#[cfg(oto1_embedded)]
 #[test]
 fn toggling_is_click_free() {
     let mut chain = Chain::new();
@@ -342,6 +354,7 @@ fn toggling_is_click_free() {
     assert!(max_jump < 0.05, "max sample-to-sample jump {max_jump}");
 }
 
+#[cfg(oto1_embedded)]
 #[test]
 fn bench_reports_sane_numbers() {
     let r = bench(Model::Oto1LiteClean, 0.5);
@@ -649,6 +662,7 @@ fn oto1_clean_denoises_and_isolate_fails_closed() {
 
 /// The enhancer after the denoiser: block size still never changes the output (presence is
 /// handed over per model frame), latency is unchanged and the limiter still holds.
+#[cfg(oto1_embedded)]
 #[test]
 fn chain_with_voice_enhancer_is_block_size_invariant_and_limited() {
     let ceiling = 10f32.powf(LIMITER_CEILING_DB / 20.0);
@@ -682,6 +696,7 @@ fn chain_with_voice_enhancer_is_block_size_invariant_and_limited() {
     }
 }
 
+#[cfg(oto1_embedded)]
 #[test]
 fn chain_voice_preset_off_matches_a_chain_without_one_and_reset_keeps_preset() {
     let x = noisy_speech(SR, 3);
@@ -708,6 +723,7 @@ fn chain_voice_preset_off_matches_a_chain_without_one_and_reset_keeps_preset() {
 /// Quiet speech through the chain comes out louder with an enhancer preset on. `noisy_speech`,
 /// not `speech_like`: Oto-1's presence head (rightly) does not take the bare synthetic
 /// harmonics for a voice, so its gate would keep the auto-gain at 0 dB.
+#[cfg(oto1_embedded)]
 #[test]
 fn chain_voice_enhancer_lifts_quiet_speech() {
     let x: Vec<f32> = noisy_speech(SR * 6, 5).iter().map(|s| s * 0.15).collect();
