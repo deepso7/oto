@@ -152,6 +152,7 @@ impl Prefs {
 fn parse_tier(s: &str) -> Option<Tier> {
     Some(match s {
         "light" => Tier::Light,
+        "lite" => Tier::Lite,
         "standard" => Tier::Standard,
         "max" => Tier::Max,
         "fast" => Tier::Fast,
@@ -172,6 +173,7 @@ enum StrengthDef {
 #[serde(remote = "Tier", rename_all = "lowercase")]
 enum TierDef {
     Light,
+    Lite,
     Standard,
     Max,
     Fast,
@@ -250,11 +252,18 @@ mod tests {
     fn saved_tiers_round_trip() {
         let tier = |v: &str| Prefs::parse(&format!("tier = \"{v}\"\n")).0.tier;
         assert_eq!(tier("standard"), Tier::Standard);
+        assert_eq!(tier("lite"), Tier::Lite);
         assert_eq!(tier("light"), Tier::Light);
         assert_eq!(tier("max"), Tier::Max);
         assert_eq!(tier("fast"), Tier::Fast);
         assert_eq!(tier("isolate"), Tier::Isolate);
-        for t in [Tier::Light, Tier::Standard, Tier::Max, Tier::Fast] {
+        for t in [
+            Tier::Light,
+            Tier::Lite,
+            Tier::Standard,
+            Tier::Max,
+            Tier::Fast,
+        ] {
             let p = Prefs {
                 tier: t,
                 nc_tier: t,

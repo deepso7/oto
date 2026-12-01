@@ -152,24 +152,21 @@ Rather than inventing an unproven custom stack on run 1, train two proven stream
 
 Scores below are on the Krisp VI benchmark (WER / leaked words per minute), which stays **eval-only**: no Krisp audio is ever trained on, tuned on, or used for checkpoint selection. Every mixer change is general acoustics on our permissive corpora (`hf://deepso7/oto-train-v1`).
 
-- **Shipped baseline (`oto1-b`, `C=24, H=128`, 374K params):** Clean `clean-b-001` 12.08% WER; Isolate `isolate-b-002` **5.79% / 1.59** vs Krisp VI Default **5.32% / 1.61**. That was `p_interferer=0.75`, `p_user_far=0.20`, `p_background_only=0.05`.
-- **What didn't work:** `isolate-b-003` widened `p_user_far` to 0.35, which doubled leak. `isolate-b-004` lowered it to 0.15, but `best.pt` froze at step 8k of 20k (LR `6.94e-5`) because 16 validation batches were too noisy to pick a checkpoint.
-- **Path A+ (next run):**
-  - **Model:** `oto1-b` scaled to `C=40, H=224` (1.10M params).
-  - **Weights:** `.otow` per-row Q8 weight packing (~1.0 MB brotli), with no DSP kernel changes.
+- **Shipped Oto-1 Lite (`oto1-b`, `C=24, H=128`, 374K params, f16, 664 KB brotli):** Clean `clean-b-001` 12.08% WER; Isolate `isolate-b-002` **5.79% / 1.59** vs Krisp VI Default **5.32% / 1.61**. That was `p_interferer=0.75`, `p_user_far=0.20`, `p_background_only=0.05`. Kept as `oto1-lite-clean` (live via `--tier lite` and the app's model picker, plus offline `--model` and browser demo) and `oto1-lite-isolate` (offline `--model oto1-lite-isolate` and browser demo) for lowest CPU and tight browser budgets.
+- **What didn't work:** `isolate-b-003` widened `p_user_far` to 0.35, which doubled leak. `isolate-b-004` lowered it to 0.15, but `best.pt` froze at step 8k of 20k (LR `6.94e-5`) because 16 validation batches were too noisy to pick a checkpoint. Path A+ Stage 3 v1 (`isolate-b40-001`, 60 s × `bs=4`, LR `1e-4`, 40k steps, `sir_db=(-8, 15)`) regressed to 6.59% / 3.73 leak due to long-horizon GRU switching/fade on 3 `call_center` clips and `work` deletions (f16 vs q8 SNR was 26.8–36.6 dB, ruling out Q8).
+- **Shipped Oto-1 (Path A+, `oto1-b`, `C=40, H=224`, 1.10M params, Q8, ~927 KB brotli):**
+  - **Weights:** `.otow` per-row Q8 weight packing (`926 KB` Clean / `928 KB` Isolate brotli-11), zero DSP kernel changes.
   - **Mixer (`tools/train/oto_train/data/mixer.py`):**
     - 100–350 Hz device high-pass at `p_hpf=0.30`, applied to both input and target.
-    - SIR range extended down to `-8 dB` (was `-5`).
+    - SIR range `-8..15 dB` in Stage 2 (16 s) and `-5..15 dB` in Stage 3 (`--long-seq` 30 s polish).
     - A second overlapping background talker at `p_second_interferer=0.20`.
     - Bursty background talkers at `p_interferer_pause=0.30`: 20–55% of the clip is silenced, with cosine fades.
-    - `p_user_far` back at 0.20; the 2.8/3.4 kHz HFP cut-offs are kept.
+    - `p_user_far=0.20`; the 2.8/3.4 kHz HFP cut-offs are kept.
   - **Validation:** `--val-batches 64`, 4× lower variance.
-  - **Curriculum, run in [colab_train.ipynb](../../tools/train/colab_train.ipynb):**
-    1. `clean-b40-001`: 4 s × 128, LR `2e-3`, 150k steps.
-    2. `isolate-b40-mid`: 16 s × 16, LR `3e-4`, 40k steps.
-    3. `isolate-b40-001`: 60 s × 4 `--long-seq`, LR `1e-4`, 40k steps.
-
-    Each stage starts from the previous stage's `best.pt`. Both `best.otow` and `latest.otow` (end-of-cosine EMA) are exported and compared.
+  - **Winning 3-stage curriculum (official NeMo TN Krisp VI scores):**
+    1. `clean-b40-001` (`4 s × 128`, LR `2e-3`, 150k steps): **8.94% WER / 8.49 leak** (shipped as `oto1_clean.otow`, down from 12.08% on `oto1-lite-clean` and beating DPDFNet-2 12.07% / DFN3 14.03%).
+    2. `isolate-b40-mid` (`16 s × 16`, LR `2e-4`, 40k steps, from `clean-b40-001/best.pt`): **5.75% WER / 0.79 leak**.
+    3. `isolate-b40-002` (`30 s × 8`, `--long-seq`, LR `5e-5`, 15k steps, `sir_db=(-5, 15)`, from `isolate-b40-mid/best.pt`): **5.49% WER [4.61, 6.39] / 0.29 leak [0.10, 0.54]** (shipped `best.otow` from step 10,000 as `oto1_isolate.otow` — `call_center` 5.35% / 0.27 leak vs Krisp 5.72% / 2.73; 25 leaked words total across 265 clips vs Krisp's 137 and Nearfield's 86).
 - **Path B (follow-up after Path A+):**
   - **Model:** causal temporal convolutions (`k_t = 2–3`) in the encoder/decoder, with `C=40–48, H=224–256`.
   - **Weights:** Q8 (~1.1–1.3 MB brotli).

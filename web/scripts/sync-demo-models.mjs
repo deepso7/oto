@@ -9,7 +9,12 @@ import { fileURLToPath } from "node:url";
 const web = join(dirname(fileURLToPath(import.meta.url)), "..");
 const src = join(web, "..", "crates", "oto-dsp", "models");
 const dst = join(web, "public", "demo", "models");
-const MODELS = ["oto1_clean.otow", "oto1_isolate.otow"];
+const MODELS = [
+  "oto1_clean.otow",
+  "oto1_isolate.otow",
+  "oto1_lite_clean.otow",
+  "oto1_lite_isolate.otow",
+];
 
 let copied = 0, fresh = 0, missing = 0;
 for (const name of MODELS) {

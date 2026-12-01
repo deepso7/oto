@@ -40,6 +40,8 @@ All models run at **48 kHz** on a single CPU thread—no GPU wakeups, no battery
 | --- | --- | --- | --- | --- | --- |
 | **Oto-1 Clean** | Default (Noise Cancellation) | **21.33 ms** | Inline audio callback | Pure Rust (`oto-dsp`), zero deps | MIT / Apache-2.0 |
 | **Oto-1 Isolate** | Voice Isolation (fail-closed) | **21.33 ms** | Inline audio callback | Pure Rust (`oto-dsp`), zero deps | MIT / Apache-2.0 |
+| **Oto-1 Lite Clean** | Lighter Noise Cancellation (`--tier lite`) | **21.33 ms** | Inline audio callback | Pure Rust (`oto-dsp`), zero deps | MIT / Apache-2.0 |
+| **Oto-1 Lite Isolate** | Lighter Voice Isolation (fail-closed) | **21.33 ms** | Inline audio callback | Pure Rust (`oto-dsp`), zero deps | MIT / Apache-2.0 |
 | **DeepFilterNet3** | Classic fullband standard | 40 ms | Realtime worker thread | `libDF` + `tract` | MIT / Apache-2.0 |
 | **DPDFNet-2** | Max tier (stronger suppression) | 60 ms | Realtime worker thread | ONNX Runtime (`ort`, Apple Silicon) | Apache-2.0 |
 | **RNNoise** | Low CPU mode | **20 ms** | Inline audio callback | `nnnoiseless` (pure Rust) | BSD-3-Clause |
@@ -50,7 +52,7 @@ All models run at **48 kHz** on a single CPU thread—no GPU wakeups, no battery
 
 Before Oto-1, getting strong fullband denoising meant accepting DeepFilterNet3's 40 ms chain delay and per-frame heap allocations inside `tract`, which required an extra worker thread and ring reserve (~61–63 ms end-to-end).
 
-**Oto-1** is Oto's own first-party 48 kHz neural architecture (conv U-Net + bottleneck GRU with a complex ratio mask, 512-sample hop, ~733 KiB weights):
+**Oto-1** is Oto's own first-party 48 kHz neural architecture (conv U-Net + bottleneck GRU with a complex ratio mask, 512-sample hop). It ships in two sizes: **Oto-1** (1.10M params, Q8-packed, ~927 KB brotli-11) as the default, and **Oto-1 Lite** (374K params, f16, ~664 KB brotli-11) for lower CPU and tight browser budgets:
 
 - **Allocation-free inline inference.** Runs directly inside the realtime audio callback—no worker thread hop, no extra buffering reserve.
 - **Half the chain delay.** 21.33 ms (1024 samples at 48 kHz) compared to 40 ms for DeepFilterNet3 and 60 ms for DPDFNet-2.
@@ -59,6 +61,7 @@ Before Oto-1, getting strong fullband denoising meant accepting DeepFilterNet3's
 
 ### When to pick another model
 
+- **Oto-1 Lite (`--tier lite`)**: Compact 374K-parameter sibling of Oto-1 with the same 21.33 ms delay and ~2× lower CPU, great for older hardware or battery-constrained calls.
 - **DPDFNet-2 (`--tier max`)**: Available on Apple Silicon Macs when you want maximum steady-noise suppression and don't mind higher latency (60 ms chain delay).
 - **DeepFilterNet3 (`--model dfn3`)**: A proven fullband fallback if you prefer its tonal character on your microphone.
 - **RNNoise (`--tier light`)**: Ultra-lightweight fallback (~0.6% of a core live) for older hardware or battery-constrained sessions.
