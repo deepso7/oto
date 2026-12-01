@@ -452,7 +452,7 @@ def main(argv=None) -> dict:
 
     loader = make_loader(args, "train", data_root, rir_root, seed=args.seed + step)
     last_ckpt = time.time()
-    t0, seen = time.time(), 0
+    t0, seen, bad_batches = time.time(), 0, 0
     result: dict = {}
     model.train()
     for batch in loader:
@@ -462,12 +462,23 @@ def main(argv=None) -> dict:
             g["lr"] = lr_at(step)
         loss, parts = run_batch(fwd_model, mixer, loss_fn, batch, device, bf16)
         if not torch.isfinite(loss):
-            print(f"step {step}: non-finite loss {parts}, skipping batch", flush=True)
+            bad_batches += 1
+            print(f"step {step}: non-finite loss {parts}, skipping batch ({bad_batches}/20)", flush=True)
             opt.zero_grad(set_to_none=True)
+            if bad_batches >= 20:
+                raise RuntimeError(f"step {step}: {bad_batches} consecutive non-finite batches; aborting")
             continue
         opt.zero_grad(set_to_none=True)
         loss.backward()
         gn = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+        if not torch.isfinite(gn):
+            bad_batches += 1
+            print(f"step {step}: non-finite grad_norm {gn}, skipping step ({bad_batches}/20)", flush=True)
+            opt.zero_grad(set_to_none=True)
+            if bad_batches >= 20:
+                raise RuntimeError(f"step {step}: {bad_batches} consecutive non-finite batches; aborting")
+            continue
+        bad_batches = 0
         opt.step()
         ema.update(model)
         step += 1

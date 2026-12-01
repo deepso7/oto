@@ -308,3 +308,33 @@ def test_smoke_export_dtype_q8(tmp_path):
     o = read_otow(otow_path)
     assert o.dtype == DTYPE_Q8 and o.config["channels"] == 40 and o.config["gru_hidden"] == 224
     assert otow_path.stat().st_size < 1_200_000
+
+
+def test_non_finite_grad_skips_step_without_poisoning_weights(tmp_path, monkeypatch):
+    from oto_train import train as T
+
+    orig_clip = torch.nn.utils.clip_grad_norm_
+    calls = {"n": 0}
+
+    def fake_clip(params, max_norm, *a, **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            for p in params:
+                if p.grad is not None:
+                    p.grad.fill_(float("nan"))
+            return torch.tensor(float("nan"))
+        return orig_clip(params, max_norm, *a, **kw)
+
+    monkeypatch.setattr(torch.nn.utils, "clip_grad_norm_", fake_clip)
+    res = T.main(["--smoke", "--arch", "b", "--steps", "2", "--ckpt-dir", str(tmp_path)])
+    assert calls["n"] == 3 and res["step"] == 2 and math.isfinite(res["loss"])
+    ck = torch.load(tmp_path / "latest.pt", map_location="cpu", weights_only=True)
+    assert all(torch.isfinite(v).all() for v in ck["model"].values() if v.dtype.is_floating_point)
+
+
+def test_consecutive_non_finite_grads_abort(tmp_path, monkeypatch):
+    from oto_train import train as T
+
+    monkeypatch.setattr(torch.nn.utils, "clip_grad_norm_", lambda *a, **kw: torch.tensor(float("nan")))
+    with pytest.raises(RuntimeError, match="consecutive non-finite"):
+        T.main(["--smoke", "--arch", "b", "--steps", "2", "--ckpt-dir", str(tmp_path)])
