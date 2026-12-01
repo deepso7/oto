@@ -2166,21 +2166,12 @@ mod tests {
     }
 
     #[test]
-    fn an_unavailable_saved_tier_falls_back() {
-        let Some(unavailable) = [Tier::Lite, Tier::Standard]
-            .into_iter()
-            .find(|t| !oto_engine::available_tiers().contains(t))
-        else {
-            return; // Every tier has its own model in this build.
-        };
-        let s = State::new(
-            Prefs {
-                tier: unavailable,
-                ..Prefs::default()
-            },
-            true,
-        );
+    fn retired_saved_tiers_fall_back_to_default() {
+        let (prefs, warnings) = Prefs::parse("tier = \"light\"\nnc_tier = \"max\"\n");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        let s = State::new(prefs, true);
         assert_eq!(s.prefs.tier, Tier::default());
+        assert_eq!(s.prefs.nc_tier, Tier::default());
     }
 
     fn isolation_state() -> State {

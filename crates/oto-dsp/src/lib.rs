@@ -481,8 +481,10 @@ pub struct Chain {
 }
 
 impl Chain {
-    /// Build the chain at [`SAMPLE_RATE`] with the default [`Model`]. Allocates; call off the
-    /// realtime thread.
+    /// Build the chain at [`SAMPLE_RATE`] with the default [`Model`] (embedded weights; native
+    /// targets only — on `wasm32`, load `.otow` weights at runtime via [`oto1::Oto1::from_bytes`]).
+    /// Allocates; call off the realtime thread.
+    #[cfg(oto1_embedded)]
     pub fn new() -> Self {
         Self::with_model(Model::default()).expect("the default model is always available")
     }
@@ -665,6 +667,7 @@ impl Chain {
     }
 }
 
+#[cfg(oto1_embedded)]
 impl Default for Chain {
     fn default() -> Self {
         Self::new()

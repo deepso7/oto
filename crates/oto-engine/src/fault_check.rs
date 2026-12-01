@@ -1,29 +1,27 @@
 //! Fault injection for Voice Isolation's fail-closed design (plan 0002, Phase 2).
 //!
 //! The check runs for the model this build's [`Tier::Isolate`] resolves to ([`model_for`]):
-//! Oto-1 Isolate, or Nearfield in builds without `oto1`. Every case drives the real realtime
-//! path — [`CaptureStage`] (with the chain where [`placement_for`] puts it: inline for Oto-1,
-//! on the DSP worker for Nearfield), [`OutputStage`] and, for mode switches, the real control
-//! thread logic — with loud speech-like audio (−12 dBFS peak) standing in for the TV or a
-//! colleague, injects one fault and counts what reaches the output:
+//! Oto-1 Isolate. Every case drives the real realtime path — [`CaptureStage`] (running the
+//! chain inline via [`placement_for`]), [`OutputStage`] and, for mode switches, the real
+//! control thread logic — with loud speech-like audio (−12 dBFS peak) standing in for the TV
+//! or a colleague, injects one fault and counts what reaches the output:
 //!
-//! | case | fault, worker placement (Nearfield) | fault, inline placement (Oto-1) |
-//! |---|---|---|
-//! | `startup` | streams start: the worker has no wet audio yet | streams start: the model warms up |
-//! | `starvation` | the DSP worker stalls for a few blocks | capture callbacks stall; the output underruns |
-//! | `overflow_flush` | the worker stalls a whole ring, which is flushed and restarted | the output stalls until the ring overflows, then resyncs |
-//! | `inference_error` | the real model's inferences fail | the same (see below) |
-//! | `load_failure` | Voice Isolation fails to load while a non-isolating model runs | the same |
-//! | `mode_switch_preload` | Voice Isolation loads (slowly) while a non-isolating model runs | the same |
+//! | case | injected fault (inline placement, Oto-1) |
+//! |---|---|
+//! | `startup` | streams start: the model warms up |
+//! | `starvation` | capture callbacks stall; the output underruns |
+//! | `overflow_flush` | the output stalls until the ring overflows, then resyncs |
+//! | `inference_error` | the real model's inferences fail (see below) |
+//! | `load_failure` | Voice Isolation fails to load while a non-isolating model runs |
+//! | `mode_switch_preload` | Voice Isolation loads (slowly) while a non-isolating model runs |
 //!
 //! Inline, there is no worker to starve or flush: the capture callback runs the model itself,
-//! so its stalls are whole-path stalls, which is what the inline column injects.
+//! so its stalls are whole-path stalls.
 //!
-//! Nearfield fails an inference through its own error path ([`Denoiser::inject_fault`]).
-//! Oto-1's pure-Rust kernel has no runtime error path (no allocation, no OS calls), so for it
-//! a wrapper around the real model makes the failed frames behave as Nearfield's contract says
-//! a failed inference does (silence, [`Denoiser::last_frame_failed`]), and the case checks that
-//! the chain around the real model adds nothing during them.
+//! Oto-1's pure-Rust kernel has no runtime error path (no allocation, no OS calls), so a
+//! wrapper around the real model makes injected failed frames behave by contract (silence,
+//! [`Denoiser::last_frame_failed`]), and the case checks that the chain around the real model
+//! adds nothing during them.
 //!
 //! The two mode-switch cases each run twice: with the old stream's output callback answering
 //! the mute late but in time, and with it stalled (the streams are then stopped before the
@@ -36,8 +34,8 @@
 //!
 //! `oto fault-check --json` prints [`Report::to_json`], which `tools/eval/eval.py
 //! --fault-report` checks against `[voice_isolation.fault_injection]` in `gates.toml`. It needs
-//! the real isolating model (the `oto1` or `nearfield` feature): without it, `inference_error`
-//! would only exercise the stand-in, so [`run_all`] refuses instead of reporting a pass.
+//! the real isolating model's embedded weights: without them, `inference_error` would only
+//! exercise the stand-in, so [`run_all`] refuses instead of reporting a pass.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -200,8 +198,8 @@ pub fn run_all() -> Result<Report, String> {
     let model = isolating_model();
     if !model.available() {
         return Err(format!(
-            "fault-check requires the `oto1` or `nearfield` feature to verify the real Voice \
-             Isolation model ({} is not in this build)",
+            "fault-check requires embedded weights to verify the real Voice Isolation model ({} \
+             is not embedded in this build)",
             model.name()
         ));
     }

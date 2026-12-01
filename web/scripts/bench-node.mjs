@@ -3,9 +3,8 @@
 // Without --weights it times random Candidate A and B models (seed 1). With --weights it times that
 // .otow file instead (any arch/width, e.g. a C=24 Candidate B); the row is named --label or the
 // file name, and there is no parity check (the reference vectors are for the random models).
-// Parity: if target/oto1/ref-*.f32 exist (`cargo run --release -p oto-dsp --no-default-features
-// --features oto1 --example oto1_bench -- --write`), each build's output must be within -90 dB
-// of the native scalar reference for the same random model and input.
+// Parity: if target/oto1/ref-*.f32 exist (`cargo run --release -p oto-dsp --example oto1_bench -- --write`),
+// each build's output must be within -90 dB of the native scalar reference for the same random model and input.
 import { readFileSync, existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
