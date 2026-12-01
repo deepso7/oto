@@ -15,7 +15,7 @@ pnpm exec blume validate  # broken links, missing pages
 
 [blume.config.ts](./blume.config.ts) uses Blume's `cloudflare({ site: "https://tryo.to" })` adapter (`@astrojs/cloudflare`), which builds a Cloudflare Workers bundle with static assets and `Accept: text/markdown` content negotiation for AI agents. [wrangler.jsonc](./wrangler.jsonc) sets the Worker name (`oto-web`) and compatibility date; `blume build` writes the generated deploy config into `.wrangler/deploy/` (gitignored). [pnpm-workspace.yaml](./pnpm-workspace.yaml) approves `esbuild` and `workerd` install scripts for pnpm 12.
 
-`.github/workflows/web-deploy.yml` builds the Oto-1 WASM binaries, runs tests/doctor/build/validate, and deploys to Cloudflare Workers on pushes to `main` once `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` are set in GitHub repository secrets.
+Cloudflare Workers Builds (connected to the GitHub repo) builds and deploys on pushes to `main` (root directory `web`, build command `pnpm build`, deploy command `npx wrangler deploy`). Note: `/demo/wasm/*.wasm` binaries are gitignored and not yet fetched/built during Workers Builds.
 
 For a manual local deploy (after building WASM and running `pnpm build`):
 
