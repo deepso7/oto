@@ -13,8 +13,8 @@ use crate::meter::{BAR_H, BAR_W};
 use crate::permission::Mic;
 use crate::state::{
     DRIVER_PAUSE, DriverUiState, EngineState, HEAR_TEST, HearTest, Install, MODES, Open, Page,
-    STRENGTHS, State, UpdateState, VOICE_PRESETS, install_mode_note, openable_url, tier_name,
-    update_driver_note,
+    SETTINGS_TABS, STRENGTHS, SettingsTab, State, UpdateState, VOICE_PRESETS, install_mode_note,
+    openable_url, tier_name, update_driver_note,
 };
 use crate::updater::apply::InstallMode;
 use crate::updater::verify::UNRECOGNIZED_KEY_MESSAGE;
@@ -62,6 +62,11 @@ static CHEVRON_LEFT: Icon = Icon {
     name: "oto-chevron-left",
     view: 16.0,
     body: r#"<path d="M9.5 4L5.5 8L9.5 12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+static CHEVRON_RIGHT: Icon = Icon {
+    name: "oto-chevron-right",
+    view: 16.0,
+    body: r#"<path d="M6.5 4L10.5 8L6.5 12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
 /// The brand colours, swappable while we try palettes. `OTO_SCHEME=ocean` picks Summer Ocean
@@ -219,7 +224,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         onboarding(s, &p)
     } else {
         match s.page {
-            Page::Main => main_page(s, &p, &mut layer),
+            Page::Main => main_page(s, &p),
             Page::Settings => settings_page(s, &p, &mut layer),
         }
     };
@@ -935,107 +940,124 @@ fn degraded_banner(p: &Paint, title: &str, msg: &str) -> El {
         )
 }
 
-/// "Hear the Difference": a button, then the recording, then raw-or-cleaned playback.
+/// "Hear yourself": live mic-to-speakers monitoring toggle. Compact 1-row switch at rest;
+/// expands inline with live In/Out meters and Original/Cleaned switch while active.
 fn hear_card(s: &State, p: &Paint) -> El {
-    let title = text("Hear the difference")
+    let title = text("Hear yourself")
         .key("hear-title")
-        .font(TITLE)
-        .color(p.t.text)
-        .a11y_hidden();
-    let mut c = card(p, "hear").py(TILE_PX).gap(6.0).child(title);
+        .font(TextStyle::new(13.0, 600.0).lh(17.0))
+        .color(p.t.text);
+    let active = s.hear_active();
+    let blocked = s.hear_blocked();
+    let toggle = small_switch(
+        p,
+        "hear-toggle",
+        "Hear yourself",
+        active,
+        active || blocked.is_none(),
+        State::toggle_hear_test,
+    );
     match &s.hear {
         HearTest::Idle | HearTest::Failed(_) => {
-            let blocked = s.hear_blocked();
-            let retry = matches!(s.hear, HearTest::Failed(_));
-            if let HearTest::Failed(msg) = &s.hear {
-                c = c.child(
-                    text(msg.clone())
-                        .key("hear-error")
-                        .font(CAPTION)
-                        .color(p.k.c.danger.fg)
-                        .wrap()
-                        .w_full(),
-                );
-            }
-            c = c.child(caption(
-                p,
-                "hear-about",
-                blocked.unwrap_or(
-                    "Record 5 seconds of your voice, then compare the original with Oto\u{2019}s version.",
-                ),
-            ));
-            c.child(
-                row().w_full().child(
-                    Button::new(if retry { "Try Again" } else { "Record 5 s" })
-                        .variant(ButtonVariant::Outline)
-                        .disabled(blocked.is_some())
-                        .on_press(|s: &mut State| s.start_hear_test())
-                        .build(&p.k)
-                        .key("hear-start"),
-                ),
+            let detail = if let HearTest::Failed(msg) = &s.hear {
+                text(msg.clone())
+                    .key("hear-error")
+                    .font(CAPTION)
+                    .color(p.k.c.danger.fg)
+                    .wrap()
+                    .w_full()
+            } else {
+                caption(
+                    p,
+                    "hear-about",
+                    blocked.unwrap_or("Listen to your mic live."),
+                )
+            };
+            card(p, "hear").py(10.0).child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(10.0)
+                    .child(col().grow(1.0).shrink().gap(2.0).child(title).child(detail))
+                    .child(toggle),
             )
         }
-        HearTest::Recording { processing } => c
-            .child(caption(
-                p,
-                "hear-progress",
-                if *processing {
-                    "Processing\u{2026}"
-                } else {
-                    "Recording 5 s\u{2026} Speak normally, with your usual background."
-                },
-            ))
-            .child(
-                row().w_full().child(
-                    Button::new(if *processing { "Cancel" } else { "Stop" })
-                        .variant(ButtonVariant::Outline)
-                        .on_press(|s: &mut State| s.stop_hear_test())
-                        .build(&p.k)
-                        .key("hear-stop"),
-                ),
-            ),
-        HearTest::Ready {
+        HearTest::Starting { .. } => card(p, "hear").py(10.0).child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(10.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .gap(2.0)
+                        .child(title)
+                        .child(caption(p, "hear-progress", "Starting\u{2026}")),
+                )
+                .child(toggle),
+        ),
+        HearTest::Active {
             cleaned,
             is_bluetooth_hfp,
         } => {
+            let track = if p.dark {
+                Color::BLACK.alpha(0.28)
+            } else {
+                p.well
+            };
+            let raw_c = p.t.text_secondary.alpha(0.5);
+            let clean_c = if *cleaned {
+                p.accent
+            } else {
+                p.t.text.alpha(0.7)
+            };
+            let meters = col()
+                .key("hear-meter")
+                .w_full()
+                .gap(5.0)
+                .child(meter_row_with_track(
+                    "raw",
+                    "In",
+                    "Input level",
+                    &s.hear_meter.raw,
+                    (raw_c, p.t.text_secondary, track),
+                ))
+                .child(meter_row_with_track(
+                    "clean",
+                    "Out",
+                    "Output level",
+                    &s.hear_meter.clean,
+                    (clean_c, p.t.text_secondary, track),
+                ));
             let ab = pills(
                 p,
-                "Playback",
+                "Monitor output",
                 &["Original", "Cleaned"],
                 Some(usize::from(*cleaned)),
                 CARD_INNER,
                 |s, i| s.set_hear_cleaned(i == 1),
             );
-            c = c.child(el().key("hear-ab").w_full().child(ab));
-            if *is_bluetooth_hfp {
-                c = c.child(caption(
-                    p,
-                    "hear-hfp",
-                    "Recorded in Bluetooth hands-free mode, so this take sounds narrower than your headset does for music.",
-                ));
-            }
-            c.child(
-                row()
-                    .key("hear-actions")
-                    .w_full()
-                    .gap(8.0)
-                    .justify_between()
-                    .child(
-                        Button::new("Record Again")
-                            .variant(ButtonVariant::Ghost)
-                            .disabled(s.hear_blocked().is_some())
-                            .on_press(|s: &mut State| s.start_hear_test())
-                            .build(&p.k)
-                            .key("hear-again"),
-                    )
-                    .child(
-                        Button::new("Done")
-                            .variant(ButtonVariant::Outline)
-                            .on_press(|s: &mut State| s.stop_hear_test())
-                            .build(&p.k)
-                            .key("hear-done"),
-                    ),
-            )
+            let note = if *is_bluetooth_hfp {
+                caption(p, "hear-hfp", "Bluetooth hands-free mode (narrowband).")
+            } else {
+                caption(p, "hear-about", "Use headphones to avoid echo.")
+            };
+            card(p, "hear")
+                .py(9.0)
+                .gap(6.0)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .gap(10.0)
+                        .child(title)
+                        .child(toggle),
+                )
+                .child(meters)
+                .child(el().key("hear-ab").w_full().child(ab))
+                .child(note)
         }
     }
 }
@@ -1063,7 +1085,7 @@ fn engine_card(p: &Paint, msg: &str) -> El {
         )
 }
 
-fn main_page(s: &State, p: &Paint, layer: &mut Vec<El>) -> El {
+fn main_page(s: &State, p: &Paint) -> El {
     let on = s.prefs.enabled;
     let gear = IconButton::new(&SLIDERS)
         .variant(IconButtonVariant::GhostMuted)
@@ -1076,7 +1098,7 @@ fn main_page(s: &State, p: &Paint, layer: &mut Vec<El>) -> El {
         let mut page = col()
             .key("main")
             .w_full()
-            .gap(12.0)
+            .gap(10.0)
             .child(header(p, "Oto", None, Some(gear)))
             .child(engine_card(p, msg));
         if let Some(e) = &s.error {
@@ -1092,7 +1114,7 @@ fn main_page(s: &State, p: &Paint, layer: &mut Vec<El>) -> El {
         "Noise Cancellation"
     };
     let state_line = if !on {
-        "Off \u{00b7} your microphone passes through"
+        "Off \u{00b7} microphone passes through"
     } else if s.degraded.is_some() {
         "Muted until it can run again"
     } else if isolating && !s.offers_isolation() {
@@ -1102,83 +1124,15 @@ fn main_page(s: &State, p: &Paint, layer: &mut Vec<El>) -> El {
     } else if s.clients_active {
         "Cleaning your voice"
     } else {
-        "On \u{00b7} ready for your next call"
+        "On \u{00b7} ready for calls"
     };
-    let hero = hero(s, p, hero_title, state_line);
-
-    let options: Vec<String> = s.device_options().into_iter().map(|(_, l)| l).collect();
-    let current = s.device_label();
-    let device = Select::new("device", &options)
-        .appearance(SelectAppearance::Field)
-        .width(CARD_INNER)
-        .label("Microphone")
-        .current(Some(&current))
-        .open(s.open == Some(Open::Device))
-        .on_toggle(|s: &mut State| s.toggle_open(Open::Device))
-        .on_close(|s: &mut State| s.open = None)
-        .on_choose(|s: &mut State, v: &str, _| s.choose_device(v))
-        .placement(Placement::BottomStart)
-        .build(&p.k, layer);
-    if s.open == Some(Open::Device)
-        && let Some(list) = layer.pop()
-    {
-        // As wide as the field, so device names don't truncate in a narrow list.
-        layer.push(list.w(CARD_INNER).radius(MENU_RADIUS).continuous_corners());
-    }
-    let mic_row = labelled(p, "mic-row", "Microphone", device);
-    let labels: Vec<&str> = STRENGTHS.iter().map(|(_, l)| *l).collect();
-    let strength = pills(
-        p,
-        "Strength",
-        &labels,
-        STRENGTHS.iter().position(|(v, _)| *v == s.prefs.strength),
-        CARD_INNER,
-        |s, i| s.set_strength(STRENGTHS[i].0),
-    );
-    let mut controls = card(p, "controls").py(TILE_PX).gap(10.0).child(mic_row);
-    // Two modes only when this build has Voice Isolation. The Noise Cancellation model is a
-    // setting.
-    if s.offers_isolation() {
-        let labels: Vec<&str> = MODES.iter().map(|(_, l)| *l).collect();
-        let mode = pills(
-            p,
-            "Mode",
-            &labels,
-            MODES.iter().position(|(m, _)| *m == s.mode()),
-            CARD_INNER,
-            |s, i| s.set_mode(MODES[i].0),
-        );
-        let mut row = labelled(p, "mode-row", "Mode", mode);
-        if isolating {
-            row = row.child(caption(
-                p,
-                "mode-about",
-                "Removes background noise and nearby voices. If it can\u{2019}t run, your microphone goes silent instead of passing them through.",
-            ));
-        }
-        controls = controls.child(row);
-    }
-    controls = controls.child(labelled(p, "strength-row", "Strength", strength));
-    // The Voice Enhancer shapes the cleaned voice after the model; it applies live.
-    let labels: Vec<&str> = VOICE_PRESETS.iter().map(|v| v.name()).collect();
-    let voice = pills(
-        p,
-        "Voice Enhancer",
-        &labels,
-        VOICE_PRESETS
-            .iter()
-            .position(|v| *v == s.prefs.voice_preset),
-        CARD_INNER,
-        |s, i| s.set_voice_preset(VOICE_PRESETS[i]),
-    );
-    controls = controls.child(labelled(p, "voice-row", "Voice Enhancer", voice));
 
     let mut page = col()
         .key("main")
         .w_full()
-        .gap(12.0)
+        .gap(10.0)
         .child(header(p, "Oto", None, Some(gear)))
-        .child(hero);
+        .child(hero(s, p, hero_title, state_line));
     if !s.driver_installed && s.driver_known {
         page = page.child(notice(
             p,
@@ -1225,29 +1179,14 @@ fn main_page(s: &State, p: &Paint, layer: &mut Vec<El>) -> El {
             Some(("OK", |s| s.model_notice = None)),
         ));
     }
-    page = page.child(controls);
     if let Some(e) = &s.error {
         page = page.child(error_banner(p, e, |s| s.dismiss_error()));
-    }
-    if s.driver_installed && !s.clients_active {
-        page = page.child(caption(
-            p,
-            "hint",
-            if s.prefs.system_microphone {
-                "Oto Microphone is the system microphone. Apps that pick their own need \u{201c}Oto Microphone\u{201d} chosen as the microphone."
-            } else {
-                "In your call app, choose \u{201c}Oto Microphone\u{201d} as the microphone."
-            },
-        ));
-    }
-    if HEAR_TEST {
-        page = page.child(hear_card(s, p));
     }
     page.child(status_line(s, p))
 }
 
-/// The on/off tile. Lit in the app icon's blue while Oto runs, with the noise-in and
-/// voice-out levels; a plain tile while it's off.
+/// The on/off tile. Lit in the app icon's blue while Oto runs; live In/Out meters expand only
+/// while an app is actively recording from Oto Microphone.
 fn hero(s: &State, p: &Paint, title: &str, state_line: &str) -> El {
     let on = s.prefs.enabled;
     // On but muted (Voice Isolation can't run): not lit, and the state line says so in amber.
@@ -1255,7 +1194,7 @@ fn hero(s: &State, p: &Paint, title: &str, state_line: &str) -> El {
     let lit = on && !muted;
     let ink = if lit { p.on_hero } else { p.t.text };
     let ink2 = if lit {
-        p.on_hero
+        p.on_hero.alpha(0.85)
     } else if muted {
         p.amber
     } else {
@@ -1298,12 +1237,12 @@ fn hero(s: &State, p: &Paint, title: &str, state_line: &str) -> El {
             )
             .child(power_button(p, title, on, lit, lit && s.clients_active)),
     );
-    // Muted means no stream feeds the meter, which would hold its last samples, so no levels.
-    if !lit {
+    // Only show live meters when an app is actually recording from Oto Microphone.
+    if !lit || !s.clients_active {
         return t;
     }
     let (raw_c, clean_c, label_c) = (p.hero_in, p.on_hero, p.on_hero.alpha(0.72));
-    let mut levels = col()
+    let levels = col()
         .key("meter")
         .w_full()
         .gap(6.0)
@@ -1323,16 +1262,6 @@ fn hero(s: &State, p: &Paint, title: &str, state_line: &str) -> El {
             &s.meter.clean,
             (clean_c, label_c),
         ));
-    if !s.clients_active {
-        levels = levels.child(
-            text("Levels show while an app is using Oto Microphone.")
-                .key("meter-hint")
-                .font(CAPTION)
-                .color(ink2)
-                .wrap()
-                .w_full(),
-        );
-    }
     t.child(levels)
 }
 
@@ -1343,6 +1272,22 @@ fn meter_row(
     a11y: &str,
     live: &rune::Live<[f32; 4]>,
     (color, ink): (Color, Color),
+) -> El {
+    meter_row_with_track(
+        key,
+        label,
+        a11y,
+        live,
+        (color, ink, Color::BLACK.alpha(0.18)),
+    )
+}
+
+fn meter_row_with_track(
+    key: &str,
+    label: &str,
+    a11y: &str,
+    live: &rune::Live<[f32; 4]>,
+    (color, ink, track): (Color, Color, Color),
 ) -> El {
     row()
         .key(key)
@@ -1363,7 +1308,7 @@ fn meter_row(
                 .label(a11y)
                 .size(BAR_W, BAR_H)
                 .radius(BAR_H / 2.0)
-                .fill(Color::BLACK.alpha(0.18))
+                .fill(track)
                 .child(
                     el().key("fill")
                         .absolute(0.0, 0.0)
@@ -1376,23 +1321,30 @@ fn meter_row(
 }
 
 fn status_line(s: &State, p: &Paint) -> El {
+    let unhealthy = !matches!(s.engine, EngineState::Running)
+        || !s.driver_known
+        || !s.driver_installed
+        || s.mic.blocked()
+        || (s.prefs.enabled && (s.degraded.is_some() || (s.isolating() && !s.offers_isolation())));
     let dot = if !matches!(s.engine, EngineState::Running) || !s.driver_known {
         p.t.text_secondary.alpha(0.5)
-    } else if !s.driver_installed
-        || s.mic.blocked()
-        || (s.prefs.enabled && (s.degraded.is_some() || (s.isolating() && !s.offers_isolation())))
-    {
+    } else if unhealthy {
         p.amber
     } else if s.prefs.enabled && s.clients_active {
         p.green
     } else {
         p.t.text_secondary.alpha(0.5)
     };
+    let label = if unhealthy {
+        s.status()
+    } else {
+        s.device_short_label()
+    };
     let mut r = row()
         .key("status")
         .w_full()
         .px(6.0)
-        .pt(2.0)
+        .py(4.0)
         .gap(7.0)
         .center_y()
         .child(
@@ -1404,7 +1356,7 @@ fn status_line(s: &State, p: &Paint) -> El {
                 .a11y_hidden(),
         )
         .child(
-            text(s.status())
+            text(label)
                 .key("status-text")
                 .font(CAPTION)
                 .color(p.t.text_secondary)
@@ -1420,62 +1372,142 @@ fn status_line(s: &State, p: &Paint) -> El {
                 .font(CAPTION_NUM)
                 .color(p.t.text_secondary.alpha(0.85)),
         );
+    } else if !unhealthy {
+        r = r.child(
+            icon(&CHEVRON_RIGHT, 12.0)
+                .color(p.t.text_secondary.alpha(0.5))
+                .a11y_hidden(),
+        );
+    }
+    if !unhealthy {
+        r = r
+            .role("button")
+            .label("Audio settings")
+            .focusable(true)
+            .focus_ring(2.0, 1.0, p.accent)
+            .radius(10.0)
+            .hover(p.t.hover)
+            .on_press(State::open_settings);
     }
     r
 }
 
-/// The Noise Cancellation model picker, when this build has more than one.
-fn models_card(s: &State, p: &Paint, layer: &mut Vec<El>) -> Option<El> {
-    if !s.offers_tiers() {
-        return None;
-    }
-    let options = s.tier_options();
-    let model = Select::new("model-picker", &options)
+/// Settings → Audio: microphone, mode, strength, voice enhancer, model picker and mic test.
+fn audio_settings(s: &State, p: &Paint, layer: &mut Vec<El>) -> Vec<El> {
+    let options: Vec<String> = s.device_options().into_iter().map(|(_, l)| l).collect();
+    let current = s.device_label();
+    let device = Select::new("device", &options)
         .appearance(SelectAppearance::Field)
         .width(CARD_INNER)
-        .label("Noise Cancellation model")
-        .current(Some(s.tier_label()))
-        .open(s.open == Some(Open::Model))
-        .on_toggle(|s: &mut State| s.toggle_open(Open::Model))
+        .label("Microphone")
+        .current(Some(&current))
+        .open(s.open == Some(Open::Device))
+        .on_toggle(|s: &mut State| s.toggle_open(Open::Device))
         .on_close(|s: &mut State| s.open = None)
-        .on_choose(|s: &mut State, v: &str, _| s.choose_tier(v))
+        .on_choose(|s: &mut State, v: &str, _| s.choose_device(v))
         .placement(Placement::BottomStart)
         .build(&p.k, layer);
-    if s.open == Some(Open::Model)
+    if s.open == Some(Open::Device)
         && let Some(list) = layer.pop()
     {
+        // As wide as the field, so device names don't truncate in a narrow list.
         layer.push(list.w(CARD_INNER).radius(MENU_RADIUS).continuous_corners());
     }
-    Some(
-        card(p, "models")
-            .py(12.0)
+    let mut controls =
+        card(p, "controls")
+            .py(10.0)
             .gap(8.0)
-            .child(labelled(p, "model-row", "Noise Cancellation model", model))
-            .child(caption(
+            .child(labelled(p, "mic-row", "Microphone", device));
+
+    if s.offers_isolation() {
+        let labels: Vec<&str> = MODES.iter().map(|(_, l)| *l).collect();
+        let mode = pills(
+            p,
+            "Mode",
+            &labels,
+            MODES.iter().position(|(m, _)| *m == s.mode()),
+            CARD_INNER,
+            |s, i| s.set_mode(MODES[i].0),
+        );
+        let mut row = labelled(p, "mode-row", "Mode", mode);
+        if s.isolating() {
+            row = row.child(caption(
+                p,
+                "mode-about",
+                "Blocks nearby voices too. Mutes your mic if unavailable.",
+            ));
+        }
+        controls = controls.child(row);
+    }
+
+    let strength_labels: Vec<&str> = STRENGTHS.iter().map(|(_, l)| *l).collect();
+    let strength = pills(
+        p,
+        "Strength",
+        &strength_labels,
+        STRENGTHS.iter().position(|(v, _)| *v == s.prefs.strength),
+        CARD_INNER,
+        |s, i| s.set_strength(STRENGTHS[i].0),
+    );
+    controls = controls.child(labelled(p, "strength-row", "Strength", strength));
+
+    let voice_labels: Vec<&str> = VOICE_PRESETS.iter().map(|v| v.name()).collect();
+    let voice = pills(
+        p,
+        "Voice Enhancer",
+        &voice_labels,
+        VOICE_PRESETS
+            .iter()
+            .position(|v| *v == s.prefs.voice_preset),
+        CARD_INNER,
+        |s, i| s.set_voice_preset(VOICE_PRESETS[i]),
+    );
+    controls = controls.child(labelled(p, "voice-row", "Voice Enhancer", voice));
+
+    if s.offers_tiers() {
+        let model_options = s.tier_options();
+        let model = Select::new("model-picker", &model_options)
+            .appearance(SelectAppearance::Field)
+            .width(CARD_INNER)
+            .label("Noise Cancellation model")
+            .current(Some(s.tier_label()))
+            .open(s.open == Some(Open::Model))
+            .on_toggle(|s: &mut State| s.toggle_open(Open::Model))
+            .on_close(|s: &mut State| s.open = None)
+            .on_choose(|s: &mut State, v: &str, _| s.choose_tier(v))
+            .placement(Placement::BottomStart)
+            .build(&p.k, layer);
+        if s.open == Some(Open::Model)
+            && let Some(list) = layer.pop()
+        {
+            layer.push(list.w(CARD_INNER).radius(MENU_RADIUS).continuous_corners());
+        }
+        let model_note = if s.isolating() {
+            "Used when you switch back to Noise Cancellation.".to_string()
+        } else {
+            format!(
+                "{} for most calls. Lite uses less CPU.",
+                tier_name(oto_engine::Tier::Standard)
+            )
+        };
+        controls = controls.child(separator(p, "sep-model")).child(
+            labelled(p, "model-row", "Noise Cancellation model", model).child(caption(
                 p,
                 "model-about",
-                if s.isolating() {
-                    "Used when you switch back to Noise Cancellation.".to_string()
-                } else {
-                    format!(
-                        "{} suits most calls. Oto-1 Lite uses the least CPU.",
-                        tier_name(oto_engine::Tier::Standard)
-                    )
-                },
+                model_note,
             )),
-    )
+        );
+    }
+
+    let mut out = vec![controls];
+    if HEAR_TEST {
+        out.push(hear_card(s, p));
+    }
+    out
 }
 
-fn settings_page(s: &State, p: &Paint, layer: &mut Vec<El>) -> El {
-    let back = IconButton::new(&CHEVRON_LEFT)
-        .variant(IconButtonVariant::GhostMuted)
-        .label("Back")
-        .on_press(|s: &mut State| {
-            s.open = None;
-            s.page = Page::Main;
-        })
-        .build(&p.k)
-        .key("back");
+/// Settings → General: login item, system microphone, updates and audio driver.
+fn general_settings(s: &State, p: &Paint) -> Vec<El> {
     let login = small_switch(
         p,
         "login",
@@ -1491,7 +1523,7 @@ fn settings_page(s: &State, p: &Paint, layer: &mut Vec<El>) -> El {
     let system_mic = small_switch(
         p,
         "system-mic",
-        "Use Oto as the system microphone",
+        "Use Oto as system microphone",
         s.prefs.system_microphone,
         s.driver_installed,
         |s| s.set_system_mic(!s.prefs.system_microphone),
@@ -1501,7 +1533,7 @@ fn settings_page(s: &State, p: &Paint, layer: &mut Vec<El>) -> El {
         .child(field_row(
             p,
             "system-mic-row",
-            "Use Oto as the system microphone",
+            "Use Oto as system microphone",
             system_mic,
         ))
         .child(
@@ -1509,12 +1541,12 @@ fn settings_page(s: &State, p: &Paint, layer: &mut Vec<El>) -> El {
                 p,
                 "system-mic-about",
                 if s.driver_installed {
-                    "Apps that follow the system setting get Oto Microphone. Your previous microphone comes back when you turn this off or quit Oto."
+                    "Restores your previous mic when turned off or quit."
                 } else {
                     "Needs the audio driver."
                 },
             )
-            .pb(8.0),
+            .pb(6.0),
         );
 
     let busy = s.install.busy();
@@ -1545,7 +1577,7 @@ fn settings_page(s: &State, p: &Paint, layer: &mut Vec<El>) -> El {
         DriverUiState::Unknown => ("Audio driver not installed", None),
     };
     let driver_row = if s.newer_driver_present() {
-        row().key("driver-row").w_full().h(40.0).center_y().child(
+        row().key("driver-row").w_full().h(36.0).center_y().child(
             text(driver_label)
                 .key("label")
                 .font(BODY)
@@ -1560,6 +1592,7 @@ fn settings_page(s: &State, p: &Paint, layer: &mut Vec<El>) -> El {
             _ if present => "Reinstall\u{2026}",
             _ => "Install\u{2026}",
         })
+        .control_size(ControlSize::Small)
         .disabled(busy || blocked.is_some())
         .on_press(|s: &mut State| s.start_install())
         .build(&p.k)
@@ -1567,26 +1600,23 @@ fn settings_page(s: &State, p: &Paint, layer: &mut Vec<El>) -> El {
         field_row(p, "driver-row", driver_label, install)
     };
     let mut driver = card(p, "driver").child(driver_row);
-    // An install's own result says what's left to do.
+    // An install's own result says what's left to do; a healthy installed driver stays quiet.
     let about = if matches!(s.install, Install::Notice(_)) {
         None
     } else {
         driver_about
     };
-    driver = driver.child(
-        caption(
-            p,
-            "driver-about",
-            notes([about, blocked.or(Some(DRIVER_PAUSE))]).unwrap_or_default(),
-        )
-        .pb(8.0),
-    );
+    let pause = (!present || ui.offers_update()).then_some(DRIVER_PAUSE);
+    if let Some(note) = notes([about, blocked.or(pause)]) {
+        driver = driver.child(caption(p, "driver-about", note).pb(6.0));
+    }
     if s.driver_installed || s.driver_on_disk {
         let uninstall = Button::new(if s.install == Install::Removing {
             "Removing\u{2026}"
         } else {
             "Uninstall\u{2026}"
         })
+        .control_size(ControlSize::Small)
         .disabled(busy || blocked.is_some())
         .on_press(|s: &mut State| s.start_uninstall())
         .build(&p.k)
@@ -1607,7 +1637,7 @@ fn settings_page(s: &State, p: &Paint, layer: &mut Vec<El>) -> El {
                     .color(p.k.c.danger.fg)
                     .wrap()
                     .w_full()
-                    .pb(8.0),
+                    .pb(6.0),
             );
         }
         Install::Notice(msg) => {
@@ -1618,25 +1648,16 @@ fn settings_page(s: &State, p: &Paint, layer: &mut Vec<El>) -> El {
                     .color(p.t.text)
                     .wrap()
                     .w_full()
-                    .pb(8.0),
+                    .pb(6.0),
             );
         }
         _ => {}
     }
 
-    let mut page = col()
-        .key("settings-page")
-        .w_full()
-        .gap(12.0)
-        .child(header(p, "Settings", Some(back), None))
-        .children(models_card(s, p, layer))
-        .child(general)
-        .child(updates_card(s, p))
-        .child(driver);
-    if let Some(e) = &s.error {
-        page = page.child(error_banner(p, e, |s| s.dismiss_error()));
-    }
-    page.child(
+    vec![
+        general,
+        updates_card(s, p),
+        driver,
         row()
             .key("about")
             .w_full()
@@ -1646,6 +1667,7 @@ fn settings_page(s: &State, p: &Paint, layer: &mut Vec<El>) -> El {
             .child(
                 Button::new("Quit Oto")
                     .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
                     .on_press_tx(|s: &mut State, tx| {
                         s.shutdown();
                         tx.quit();
@@ -1653,7 +1675,43 @@ fn settings_page(s: &State, p: &Paint, layer: &mut Vec<El>) -> El {
                     .build(&p.k)
                     .key("quit"),
             ),
+    ]
+}
+
+fn settings_page(s: &State, p: &Paint, layer: &mut Vec<El>) -> El {
+    let back = IconButton::new(&CHEVRON_LEFT)
+        .variant(IconButtonVariant::GhostMuted)
+        .label("Back")
+        .on_press(State::close_settings)
+        .build(&p.k)
+        .key("back");
+    let tab_labels: Vec<&str> = SETTINGS_TABS.iter().map(|(_, l)| *l).collect();
+    let tabs = pills(
+        p,
+        "Settings sections",
+        &tab_labels,
+        SETTINGS_TABS.iter().position(|(t, _)| *t == s.settings_tab),
+        WIDTH - 2.0 * PAD,
+        |s, i| s.set_settings_tab(SETTINGS_TABS[i].0),
     )
+    .key("settings-tabs");
+
+    let sections = match s.settings_tab {
+        SettingsTab::Audio => audio_settings(s, p, layer),
+        SettingsTab::General => general_settings(s, p),
+    };
+
+    let mut page = col()
+        .key("settings-page")
+        .w_full()
+        .gap(10.0)
+        .child(header(p, "Settings", Some(back), None))
+        .child(tabs)
+        .children(sections);
+    if let Some(e) = &s.error {
+        page = page.child(error_banner(p, e, |s| s.dismiss_error()));
+    }
+    page
 }
 
 /// Settings' Updates card: automatic checks, the version with the one button that moves the
@@ -2008,6 +2066,42 @@ mod tests {
             .collect()
     }
 
+    fn audio_settings_state() -> State {
+        let mut s = installed();
+        s.page = Page::Settings;
+        s.settings_tab = SettingsTab::Audio;
+        s
+    }
+
+    fn general_settings_state() -> State {
+        let mut s = installed();
+        s.page = Page::Settings;
+        s.settings_tab = SettingsTab::General;
+        s
+    }
+
+    #[test]
+    fn main_page_is_a_pure_toggle_and_hides_idle_meters() {
+        let mut rt = runtime(installed());
+        assert!(rt.find("switch").is_some());
+        assert!(
+            rt.find("controls").is_none(),
+            "tuning controls live in Settings"
+        );
+        assert!(rt.find("hear").is_none(), "mic test lives in Settings");
+        assert!(rt.find("meter").is_none(), "no empty meters while idle");
+        // Clicking the mic footer jumps straight to Audio settings.
+        click(&mut rt, "status");
+        assert_eq!(rt.state.page, Page::Settings);
+        assert_eq!(rt.state.settings_tab, SettingsTab::Audio);
+        click(&mut rt, "back");
+        assert_eq!(rt.state.page, Page::Main);
+        // Live meters expand only when an app is using Oto Microphone.
+        rt.update(|s, _| s.on_event(oto_engine::Event::ClientsActive(true)));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("meter").is_some());
+    }
+
     #[test]
     fn the_big_switch_toggles_the_engine() {
         let mut rt = runtime(installed());
@@ -2022,7 +2116,7 @@ mod tests {
 
     #[test]
     fn strength_segments_send_strength() {
-        let mut rt = runtime(installed());
+        let mut rt = runtime(audio_settings_state());
         click(&mut rt, "strength-row/segment2");
         assert_eq!(rt.state.prefs.strength, Strength::Strong);
         assert_eq!(sent(&rt), [Command::SetStrength(Strength::Strong)]);
@@ -2030,10 +2124,10 @@ mod tests {
 
     #[test]
     fn voice_enhancer_segments_send_the_preset() {
-        let mut rt = runtime(installed());
+        let mut rt = runtime(audio_settings_state());
         assert!(
             rt.find("voice-row").is_some(),
-            "the Voice Enhancer is on the main page"
+            "the Voice Enhancer is in Audio settings"
         );
         // Off is picked by default.
         assert_eq!(rt.state.prefs.voice_preset, VoicePreset::Off);
@@ -2053,7 +2147,7 @@ mod tests {
             ]
         );
         // It shows in Voice Isolation too: the enhancer runs after either model.
-        let mut s = installed();
+        let mut s = audio_settings_state();
         s.tiers = vec![Tier::Lite, Tier::Standard, Tier::Isolate];
         s.set_tier(Tier::Isolate);
         assert!(runtime(s).find("voice-row").is_some());
@@ -2061,7 +2155,7 @@ mod tests {
 
     #[test]
     fn the_model_picker_names_the_model_that_runs() {
-        let mut s = settings();
+        let mut s = audio_settings_state();
         s.tiers = vec![Tier::Lite, Tier::Standard];
         let rt = runtime(s);
         let labels: Vec<String> = rt
@@ -2098,7 +2192,7 @@ mod tests {
                 .map(|e| e.path)
                 .unwrap_or_default()
         };
-        let mut rt = runtime(installed());
+        let mut rt = runtime(audio_settings_state());
         // Tab reaches the group at its selected segment (Balanced).
         for _ in 0..30 {
             if focus(&rt).contains("strength-row") {
@@ -2131,11 +2225,19 @@ mod tests {
     }
 
     #[test]
-    fn settings_and_back() {
+    fn settings_tabs_and_back() {
         let mut rt = runtime(installed());
         click(&mut rt, "settings");
         assert_eq!(rt.state.page, Page::Settings);
+        assert_eq!(rt.state.settings_tab, SettingsTab::Audio);
+        assert!(rt.find("strength-row").is_some());
+        assert!(rt.find("login").is_none());
+        click(&mut rt, "settings-tabs/segment1");
+        assert_eq!(rt.state.settings_tab, SettingsTab::General);
         assert!(rt.find("login").is_some());
+        assert!(rt.find("strength-row").is_none());
+        click(&mut rt, "settings-tabs/segment0");
+        assert_eq!(rt.state.settings_tab, SettingsTab::Audio);
         click(&mut rt, "back");
         assert_eq!(rt.state.page, Page::Main);
     }
@@ -2237,15 +2339,9 @@ mod tests {
         assert_eq!(OPENED.load(Ordering::Relaxed), 1);
     }
 
-    fn settings() -> State {
-        let mut s = installed();
-        s.page = Page::Settings;
-        s
-    }
-
     #[test]
     fn the_model_picker_is_in_settings_only_with_a_choice() {
-        let mut s = settings();
+        let mut s = audio_settings_state();
         s.tiers = vec![Tier::Standard, Tier::Isolate];
         assert!(runtime(s).find("model-row").is_none());
 
@@ -2256,7 +2352,7 @@ mod tests {
             "not on the main page"
         );
 
-        let mut s = settings();
+        let mut s = audio_settings_state();
         s.tiers = vec![Tier::Lite, Tier::Standard];
         let mut rt = runtime(s);
         assert!(rt.find("model-row").is_some());
@@ -2270,7 +2366,7 @@ mod tests {
 
         // What this build offers decides the default state.
         assert_eq!(
-            runtime(settings()).find("model-row").is_some(),
+            runtime(audio_settings_state()).find("model-row").is_some(),
             oto_engine::available_tiers()
                 .iter()
                 .filter(|t| **t != Tier::Isolate)
@@ -2281,11 +2377,11 @@ mod tests {
 
     #[test]
     fn two_modes_show_only_with_voice_isolation() {
-        let mut s = installed();
+        let mut s = audio_settings_state();
         s.tiers = vec![Tier::Lite, Tier::Standard];
         assert!(runtime(s).find("mode-row").is_none());
 
-        let mut s = installed();
+        let mut s = audio_settings_state();
         s.tiers = vec![Tier::Lite, Tier::Standard, Tier::Isolate];
         s.set_tier(Tier::Lite);
         let mut rt = runtime(s);
@@ -2322,13 +2418,12 @@ mod tests {
     }
 
     #[test]
-    fn hear_the_difference_records_compares_and_stops() {
+    fn hear_yourself_starts_compares_and_stops() {
         use crate::state::HearTest;
-        use oto_engine::test_capture::TestRecording;
         static STARTS: AtomicUsize = AtomicUsize::new(0);
         static STOPS: AtomicUsize = AtomicUsize::new(0);
-        static CLEANED: AtomicUsize = AtomicUsize::new(0);
-        let mut s = installed();
+        static RAW_PICKS: AtomicUsize = AtomicUsize::new(0);
+        let mut s = audio_settings_state();
         s.hooks.start_hear_test = |_| {
             STARTS.fetch_add(1, Ordering::Relaxed);
         };
@@ -2336,38 +2431,35 @@ mod tests {
             STOPS.fetch_add(1, Ordering::Relaxed);
         };
         s.hooks.set_hear_cleaned = |on| {
-            CLEANED.fetch_add(usize::from(on), Ordering::Relaxed);
+            if !on {
+                RAW_PICKS.fetch_add(1, Ordering::Relaxed);
+            }
         };
         let mut rt = runtime(s);
-        click(&mut rt, "hear-start");
+        click(&mut rt, "hear-toggle");
         assert_eq!(STARTS.load(Ordering::Relaxed), 1);
-        assert!(rt.find("hear-stop").is_some());
-        let rec = TestRecording {
-            sample_rate: 16_000,
-            raw: vec![0.0; 16_000].into(),
-            cleaned: vec![0.0; 16_000].into(),
-            is_bluetooth_hfp: true,
-        };
+        assert!(rt.find("hear-progress").is_some());
         rt.update(move |s, _| {
             let job = s.hear_job_for_test();
-            s.hear_recorded(&job, Ok(rec));
+            s.hear_started(&job, Ok(true));
         });
         rt.frame(1.0 / 60.0);
+        assert!(rt.find("hear-meter").is_some());
         assert!(rt.find("hear-hfp").is_some());
-        click(&mut rt, "hear-ab/segment1");
-        assert_eq!(CLEANED.load(Ordering::Relaxed), 1);
-        click(&mut rt, "hear-done");
+        click(&mut rt, "hear-ab/segment0");
+        assert_eq!(RAW_PICKS.load(Ordering::Relaxed), 1);
+        click(&mut rt, "hear-toggle");
         assert_eq!(STOPS.load(Ordering::Relaxed), 1);
         assert_eq!(rt.state.hear, HearTest::Idle);
     }
 
     #[test]
-    fn hear_the_difference_waits_for_the_call_to_end() {
-        let mut s = installed();
+    fn hear_yourself_waits_for_the_call_to_end() {
+        let mut s = audio_settings_state();
         s.on_event(oto_engine::Event::ClientsActive(true));
-        s.hooks.start_hear_test = |_| panic!("a disabled button must not start the test");
+        s.hooks.start_hear_test = |_| panic!("a disabled switch must not start monitoring");
         let mut rt = runtime(s);
-        click(&mut rt, "hear-start");
+        click(&mut rt, "hear-toggle");
         assert!(rt.find("hear-about").is_some());
         assert_eq!(rt.state.hear_blocked(), Some(crate::state::HEAR_IN_CALL));
     }
@@ -2395,8 +2487,7 @@ mod tests {
     #[test]
     fn settings_switches_and_uninstall() {
         static UNINSTALLS: AtomicUsize = AtomicUsize::new(0);
-        let mut s = installed();
-        s.page = Page::Settings;
+        let mut s = general_settings_state();
         s.hooks.uninstall = || {
             UNINSTALLS.fetch_add(1, Ordering::Relaxed);
         };
@@ -2417,8 +2508,7 @@ mod tests {
 
     #[test]
     fn start_at_login_is_disabled_with_its_reason_when_unavailable() {
-        let mut s = installed();
-        s.page = Page::Settings;
+        let mut s = general_settings_state();
         s.login_available = false;
         s.hooks.set_login = |_| panic!("a disabled switch must not act");
         let mut rt = runtime(s);
@@ -2579,6 +2669,7 @@ mod tests {
         static CHECKS: AtomicUsize = AtomicUsize::new(0);
         let mut s = updatable();
         s.page = Page::Settings;
+        s.settings_tab = SettingsTab::General;
         s.hooks.check_update = |_| {
             CHECKS.fetch_add(1, Ordering::Relaxed);
         };
@@ -2623,8 +2714,7 @@ mod tests {
             ),
         ];
         for (loaded, on_disk) in cases {
-            let mut s = installed();
-            s.page = Page::Settings;
+            let mut s = general_settings_state();
             s.probed(crate::state::Probe::new(loaded, on_disk, Mic::Authorized));
             let rt = runtime(s);
             assert!(rt.find("driver-row").is_some(), "{loaded:?} / {on_disk:?}");
@@ -2697,12 +2787,12 @@ mod tests {
     }
 
     #[test]
-    fn hear_the_difference_waits_for_the_update_to_commit() {
-        let mut s = installed();
+    fn hear_yourself_waits_for_the_update_to_commit() {
+        let mut s = audio_settings_state();
         s.candidate_pending = true;
         s.hooks.start_hear_test = |_| panic!("blocked until the update commits");
         let mut rt = runtime(s);
-        click(&mut rt, "hear-start");
+        click(&mut rt, "hear-toggle");
         assert_eq!(
             rt.state.hear_blocked(),
             Some(crate::state::FINISHING_UPDATE)

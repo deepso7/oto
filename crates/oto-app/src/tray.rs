@@ -138,12 +138,12 @@ pub fn popover_origin(
 pub const CHECK_FOR_UPDATES: &str = "Check for Updates\u{2026}";
 
 /// The menu's update item: with an offer, the popover shows it; otherwise Settings opens on
-/// the Updates card and a manual check starts.
+/// General (the Updates card) and a manual check starts.
 pub fn update_item(s: &mut State, h: &AppHandle<State>) {
     if s.update.info().is_some() {
-        s.page = crate::state::Page::Main;
+        s.close_settings();
     } else {
-        s.open_settings();
+        s.open_general_settings();
         s.check_for_updates(true);
     }
     show_window(s, h);

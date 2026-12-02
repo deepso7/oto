@@ -274,6 +274,9 @@ impl Default for CallbackTimes {
 pub struct Shared {
     /// Denoise on (true) or bypassed (false). The chain still runs HPF and limiter when bypassed.
     pub denoise: AtomicBool,
+    /// Skip the entire DSP chain (HPF, denoiser, Voice Enhancer, limiter) and forward raw 48 kHz
+    /// mic audio straight to the ring. Used only by live monitoring in "Original" mode.
+    pub raw_monitor: AtomicBool,
     pub max_atten_bits: AtomicU32,
     /// The voice enhancer preset ([`VoicePreset::to_u8`]), applied by the chain's runner at
     /// the next block without restarting streams.
@@ -321,6 +324,7 @@ impl Shared {
     pub fn new(levels: Arc<Levels>, probe: Option<Arc<Probe>>) -> Self {
         Self {
             denoise: AtomicBool::new(true),
+            raw_monitor: AtomicBool::new(false),
             max_atten_bits: AtomicU32::new(24f32.to_bits()),
             voice_preset: AtomicU8::new(VoicePreset::Off.to_u8()),
             levels,
@@ -696,6 +700,9 @@ pub struct CaptureStage {
     source: Option<(Arc<[f32]>, usize)>,
     level_raw: f32,
     level_clean: f32,
+    /// Previous block skipped the DSP chain (`Shared::raw_monitor`); reset the chain before
+    /// resuming so stale buffered audio never replays.
+    was_raw: bool,
 }
 
 impl CaptureStage {
@@ -754,6 +761,7 @@ impl CaptureStage {
             probe,
             level_raw: -120.0,
             level_clean: -120.0,
+            was_raw: false,
         })
     }
 
@@ -827,8 +835,17 @@ impl CaptureStage {
         }
         let buf = &mut self.out48[..len];
         self.level_raw = peak_dbfs(buf);
-        self.chain.process(buf, &self.shared);
-        self.level_clean = peak_dbfs(buf);
+        if self.shared.raw_monitor.load(Relaxed) {
+            self.was_raw = true;
+            self.level_clean = self.level_raw;
+        } else {
+            if self.was_raw {
+                self.chain.chain.reset();
+                self.was_raw = false;
+            }
+            self.chain.process(buf, &self.shared);
+            self.level_clean = peak_dbfs(buf);
+        }
         self.shared.levels.set(self.level_raw, self.level_clean);
         let (_, rest) = self.producer.push_partial_slice(buf);
         if !rest.is_empty() {

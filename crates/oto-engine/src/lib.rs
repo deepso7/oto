@@ -19,7 +19,7 @@ pub mod offline;
 pub mod pipeline;
 mod platform;
 mod state;
-/// "Hear the Difference": record the mic, clean it offline, play raw and cleaned A/B.
+/// "Hear yourself": live microphone-to-speakers monitoring through the real DSP chain.
 pub mod test_capture;
 /// Recovery of an app update whose helper died (shared by oto-app and `oto recover-update`).
 pub mod update_recovery;
@@ -360,7 +360,7 @@ impl Engine {
             // Anything pending here is left over from a run that died.
             let _ = restore.set(open_restore(dir.as_deref(), &uids.mic));
         }
-        let (sh, u, tx2) = (shared.clone(), uids.clone(), tx.clone());
+        let (sh, u, tx2, dir2) = (shared.clone(), uids.clone(), tx.clone(), dir.clone());
         let force = opts.force_clients_active;
         let r = restore.clone();
         let inert2 = inert.clone();
@@ -372,7 +372,7 @@ impl Engine {
         });
         let thread = std::thread::Builder::new()
             .name("oto-control".into())
-            .spawn(move || match platform::sys::Backend::new(u, tx2) {
+            .spawn(move || match platform::sys::Backend::new(u, tx2, dir2) {
                 Ok(p) => {
                     let _ = ready_tx.send(Ok(()));
                     control::Control::new(p, initial, force, sh, etx)
@@ -458,6 +458,12 @@ impl Engine {
     /// Physical inputs, excluding Oto's own devices.
     pub fn input_devices(&self) -> Vec<InputDevice> {
         platform::sys::input_devices(&self.uids)
+    }
+    /// The physical input device the engine captures from for `preferred` (falling back through
+    /// the system default, the remembered pre-Oto default, built-in, or first input).
+    pub fn resolved_input_device(&self, preferred: Option<&str>) -> Option<String> {
+        let last = self.state_dir.as_deref().and_then(state::remembered_input);
+        platform::sys::resolve_physical_input(&self.uids, preferred, last.as_deref())
     }
     /// The Oto HAL driver as Core Audio sees it right now, with its revision.
     pub fn driver_status() -> DriverStatus {

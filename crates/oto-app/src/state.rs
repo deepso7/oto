@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, SyncSender};
 
 use oto_engine::dsp::Model;
-use oto_engine::test_capture::TestRecording;
 use oto_engine::{
     BUNDLED_DRIVER_VERSION, Command, DriverStatus, Event, InputDevice,
     MIN_COMPATIBLE_DRIVER_VERSION, Settings, Strength, Tier, VoicePreset,
@@ -22,12 +21,10 @@ use crate::updater::apply::{InstallMode, NotifyReason, UnsupportedReason};
 use crate::updater::keys::RELEASES_URL;
 use crate::updater::verify::{CheckOutcome, StagedUpdate, UpdateInfo};
 
-/// Shows the "Hear the Difference" test: record a few seconds, then compare raw and cleaned.
+/// Shows "Hear yourself": live mic-to-speakers monitoring.
 pub const HEAR_TEST: bool = true;
-/// How long "Hear the Difference" records, seconds.
-pub const HEAR_SECONDS: f32 = 5.0;
-/// Why "Hear the Difference" can't start during a call: it opens the mic and the speakers.
-pub const HEAR_IN_CALL: &str = "End your call to run the mic test.";
+/// Why "Hear yourself" can't start during a call: it opens the mic and the speakers.
+pub const HEAR_IN_CALL: &str = "End your call to hear yourself.";
 /// Why nothing that touches the audio setup runs while an update candidate waits to commit.
 pub const FINISHING_UPDATE: &str = "Finishing update\u{2026}";
 /// Why "Restart to Update" and driver changes wait during a call.
@@ -80,6 +77,17 @@ pub enum Page {
     Main,
     Settings,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsTab {
+    Audio,
+    General,
+}
+
+pub const SETTINGS_TABS: [(SettingsTab, &str); 2] = [
+    (SettingsTab::Audio, "Audio"),
+    (SettingsTab::General, "General"),
+];
 
 /// The driver install or removal, from the button press to the result.
 #[derive(Clone, Debug, PartialEq)]
@@ -310,30 +318,32 @@ pub enum Open {
     Model,
 }
 
-/// "Hear the Difference", from the button press to the A/B playback.
+/// "Hear yourself": live microphone monitoring through the real DSP chain.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HearTest {
     Idle,
-    /// Recording [`HEAR_SECONDS`] from the mic, then (`processing`) cleaning it offline.
-    Recording {
-        processing: bool,
+    /// Opening the microphone and output device off the UI thread.
+    Starting {
+        cleaned: bool,
     },
-    /// Looping playback; `cleaned` is the side playing.
-    Ready {
+    /// Live monitoring; `cleaned` switches between Oto's output and the raw microphone.
+    Active {
         cleaned: bool,
         is_bluetooth_hfp: bool,
     },
     Failed(String),
 }
 
-/// One "Hear the Difference" take, for [`Hooks::start_hear_test`]. Setting `cancel` stops the
-/// recording and tells the hook its result is no longer wanted.
-#[derive(Clone, Debug)]
+/// One "Hear yourself" session request, for [`Hooks::start_hear_test`]. Setting `cancel`
+/// cancels startup and tells the hook its result is no longer wanted.
+#[derive(Clone)]
 pub struct HearJob {
     pub device: Option<String>,
     pub model: Model,
+    pub cleaned: bool,
     pub strength: Strength,
     pub voice_preset: VoicePreset,
+    pub meter: Meter,
     pub cancel: Arc<AtomicBool>,
 }
 
@@ -406,15 +416,19 @@ pub struct Hooks {
     pub request_mic: fn(),
     /// Opens System Settings at Privacy, Microphone.
     pub open_mic_settings: fn() -> Result<(), String>,
-    /// Records and cleans a "Hear the Difference" take off the UI thread; the result comes back
-    /// through [`State::hear_recorded`] (and [`State::hear_processing`] once recording ends).
+    /// Starts live mic monitoring off the UI thread; the result comes back through
+    /// [`State::hear_started`].
     pub start_hear_test: fn(HearJob),
-    /// Starts looping a take, raw first.
-    pub play_hear_test: fn(&TestRecording) -> Result<(), String>,
-    /// Stops the playback [`Hooks::play_hear_test`] started.
+    /// Unmutes the published live monitor once [`State::hear_started`] commits the session.
+    pub unmute_hear_test: fn(),
+    /// Stops live mic monitoring.
     pub stop_hear_test: fn(),
-    /// Switches the playback between raw (`false`) and cleaned.
+    /// Live-switches monitoring between raw (`false`) and cleaned (`true`).
     pub set_hear_cleaned: fn(bool),
+    /// Live-updates monitoring noise-cancellation strength.
+    pub set_hear_strength: fn(Strength),
+    /// Live-updates monitoring Voice Enhancer preset.
+    pub set_hear_voice_preset: fn(VoicePreset),
     /// Checks for an update off the UI thread; the result comes back through
     /// [`State::update_checked`].
     pub check_update: fn(UpdateJob),
@@ -442,9 +456,11 @@ impl Hooks {
         request_mic: || {},
         open_mic_settings: || Ok(()),
         start_hear_test: |_| {},
-        play_hear_test: |_| Ok(()),
+        unmute_hear_test: || {},
         stop_hear_test: || {},
         set_hear_cleaned: |_| {},
+        set_hear_strength: |_| {},
+        set_hear_voice_preset: |_| {},
         check_update: |_| {},
         download_update: |_, _| {},
         apply_update: |_, _, _| {},
@@ -483,6 +499,9 @@ pub struct State {
     /// Cleared when the user changes the mode, which makes the engine try again.
     pub model_notice: Option<String>,
     pub devices: Vec<InputDevice>,
+    /// The physical input device the engine actually captures from (falls back when Oto is
+    /// system default or a saved device is unplugged).
+    pub active_device: Option<String>,
     /// An app is recording from Oto Microphone.
     pub clients_active: bool,
     /// Share of one core the audio callback uses, while active.
@@ -491,13 +510,16 @@ pub struct State {
     /// Voice Isolation can't run, so Oto Microphone is muted ([`Event::Degraded`]). Cleared by
     /// `Event::DegradedCleared` and by leaving Voice Isolation.
     pub degraded: Option<String>,
-    /// "Hear the Difference".
+    /// "Hear yourself" live monitoring state.
     pub hear: HearTest,
-    /// The take being recorded: its cancel flag, which also identifies it.
+    /// The monitor session being started: its cancel flag, which also identifies it.
     hear_job: Option<Arc<AtomicBool>>,
+    /// Live level meter for "Hear yourself".
+    pub hear_meter: Meter,
     /// `error` came from the engine, so the engine's `Recovered` clears it.
     error_from_engine: bool,
     pub page: Page,
+    pub settings_tab: SettingsTab,
     pub open: Option<Open>,
     pub meter: Meter,
     pub link: Link,
@@ -570,14 +592,17 @@ impl State {
             running: None,
             model_notice: None,
             devices: Vec::new(),
+            active_device: None,
             clients_active: false,
             load: None,
             error: None,
             degraded: None,
             hear: HearTest::Idle,
             hear_job: None,
+            hear_meter: Meter::default(),
             error_from_engine: false,
             page: Page::Main,
+            settings_tab: SettingsTab::Audio,
             open: None,
             meter: Meter::default(),
             link: Link::None,
@@ -674,18 +699,21 @@ impl State {
     pub fn set_strength(&mut self, s: Strength) {
         if self.prefs.strength != s {
             self.prefs.strength = s;
-            self.stop_hear_test();
+            if self.hear_active() {
+                (self.hooks.set_hear_strength)(s);
+            }
             self.command(Command::SetStrength(s));
             self.save();
         }
     }
 
-    /// The Voice Enhancer's preset. Applies live: the engine doesn't restart its streams.
+    /// The Voice Enhancer's preset. Applies live: neither the engine nor live monitoring restarts.
     pub fn set_voice_preset(&mut self, v: VoicePreset) {
         if self.prefs.voice_preset != v {
             self.prefs.voice_preset = v;
-            // A take was cleaned with the old preset.
-            self.stop_hear_test();
+            if self.hear_active() {
+                (self.hooks.set_hear_voice_preset)(v);
+            }
             self.command(Command::SetVoicePreset(v));
             self.save();
         }
@@ -708,7 +736,7 @@ impl State {
             self.prefs.tier = t;
             // The engine forgets a failed load on a tier change and tries again; so does this.
             self.model_notice = None;
-            self.stop_hear_test();
+            self.restart_hear_if_active();
             self.command(Command::SetTier(t));
             changed = true;
         }
@@ -899,6 +927,25 @@ impl State {
             .map_or_else(|| opts[0].1.clone(), |(_, l)| l.clone())
     }
 
+    /// A concise microphone name for the main toggle's footer: prefers the engine's resolved
+    /// physical input so it stays accurate when Oto is the system default or a saved device is
+    /// unplugged, while [`Self::device_label`] keeps showing the saved preference in the picker.
+    pub fn device_short_label(&self) -> String {
+        if let Some(id) = &self.active_device
+            && let Some(d) = self.devices.iter().find(|d| &d.id == id)
+        {
+            return d.name.clone();
+        }
+        match &self.prefs.input_device {
+            None => self
+                .devices
+                .iter()
+                .find(|d| d.is_default)
+                .map_or_else(|| SYSTEM_DEFAULT.to_owned(), |d| d.name.clone()),
+            Some(_) => self.device_label(),
+        }
+    }
+
     pub fn choose_device(&mut self, label: &str) {
         self.open = None;
         let Some((id, _)) = self.device_options().into_iter().find(|(_, l)| l == label) else {
@@ -912,7 +959,7 @@ impl State {
             .and_then(|id| self.devices.iter().find(|d| &d.id == id))
             .map(|d| d.name.clone());
         self.prefs.input_device = id.clone();
-        self.stop_hear_test();
+        self.restart_hear_if_active();
         self.command(Command::SetInputDevice(id));
         self.save();
     }
@@ -932,6 +979,10 @@ impl State {
 
     pub fn set_devices(&mut self, devices: Vec<InputDevice>) {
         self.devices = devices;
+    }
+
+    pub fn set_active_device(&mut self, id: Option<String>) {
+        self.active_device = id;
     }
 
     pub fn on_event(&mut self, e: Event) {
@@ -1081,87 +1132,177 @@ impl State {
         }
     }
 
-    /// Goes to Settings. A take recording or playing stops first: its controls live on the
-    /// main page, and Settings would hide them while the mic or the speakers stay busy.
+    /// Goes to Settings on the Audio tab. Any in-progress mic test stops first.
     pub fn open_settings(&mut self) {
         self.stop_hear_test();
         self.open = None;
         self.page = Page::Settings;
+        self.settings_tab = SettingsTab::Audio;
     }
 
-    /// Records a take (again). Not during a call.
+    /// Goes to Settings on the General tab (e.g. from the menu bar's Check for Updates item).
+    pub fn open_general_settings(&mut self) {
+        self.stop_hear_test();
+        self.open = None;
+        self.page = Page::Settings;
+        self.settings_tab = SettingsTab::General;
+    }
+
+    /// Switches between Settings tabs. Leaving Audio stops any running or playing mic test so
+    /// the mic or speakers aren't held invisibly.
+    pub fn set_settings_tab(&mut self, tab: SettingsTab) {
+        if self.settings_tab != tab {
+            self.open = None;
+            if tab != SettingsTab::Audio {
+                self.stop_hear_test();
+            }
+            self.settings_tab = tab;
+        }
+    }
+
+    /// Returns to the main toggle popover. Stops any running or playing mic test.
+    pub fn close_settings(&mut self) {
+        self.stop_hear_test();
+        self.open = None;
+        self.page = Page::Main;
+    }
+
+    /// True while "Hear yourself" is starting or actively monitoring.
+    pub fn hear_active(&self) -> bool {
+        matches!(
+            self.hear,
+            HearTest::Starting { .. } | HearTest::Active { .. }
+        )
+    }
+
+    /// Toggles "Hear yourself" on or off.
+    pub fn toggle_hear_test(&mut self) {
+        if self.hear_active() {
+            self.stop_hear_test();
+        } else {
+            self.start_hear_test();
+        }
+    }
+
+    /// Starts live mic monitoring (cleaned when Oto is on, raw when off). Not during a call.
     pub fn start_hear_test(&mut self) {
+        self.start_hear_test_with(self.prefs.enabled);
+    }
+
+    fn start_hear_test_with(&mut self, cleaned: bool) {
         if self.hear_blocked().is_some() {
             return;
         }
         self.stop_hear_test();
         let cancel = Arc::new(AtomicBool::new(false));
         self.hear_job = Some(cancel.clone());
-        self.hear = HearTest::Recording { processing: false };
+        self.hear = HearTest::Starting { cleaned };
         (self.hooks.start_hear_test)(HearJob {
             device: self.prefs.input_device.clone(),
             model: oto_engine::model_for(self.prefs.tier),
+            cleaned,
             strength: self.prefs.strength,
             voice_preset: self.prefs.voice_preset,
+            meter: self.hear_meter.clone(),
             cancel,
         });
     }
 
-    /// The take being recorded, for tests that play the hook's part.
+    /// If monitoring is running, seamlessly restart it with the newly picked mic or model,
+    /// keeping the current Original/Cleaned choice.
+    fn restart_hear_if_active(&mut self) {
+        let cleaned = match self.hear {
+            HearTest::Starting { cleaned } | HearTest::Active { cleaned, .. } => cleaned,
+            _ => return,
+        };
+        self.start_hear_test_with(cleaned);
+    }
+
+    /// The session being started, for tests that play the hook's part.
     #[cfg(test)]
     pub fn hear_job_for_test(&self) -> Arc<AtomicBool> {
-        self.hear_job.clone().expect("a take is recording")
+        self.hear_job
+            .clone()
+            .expect("a monitor session is starting")
     }
 
     fn is_hear_job(&self, job: &Arc<AtomicBool>) -> bool {
         self.hear_job.as_ref().is_some_and(|j| Arc::ptr_eq(j, job))
     }
 
-    /// Take `job` is recorded and now being cleaned.
-    pub fn hear_processing(&mut self, job: &Arc<AtomicBool>) {
-        if self.is_hear_job(job) && matches!(self.hear, HearTest::Recording { .. }) {
-            self.hear = HearTest::Recording { processing: true };
-        }
-    }
-
-    /// Take `job` is done. A cancelled or replaced take is dropped unplayed.
-    pub fn hear_recorded(&mut self, job: &Arc<AtomicBool>, r: Result<TestRecording, String>) {
+    /// Live monitoring finished starting (`Ok(is_bluetooth_hfp)`) or failed.
+    /// Keeps `self.hear_job` while active so [`Self::stop_hear_test`] cancels its rate watcher
+    /// and [`Self::hear_interrupted`] can identify the active session.
+    pub fn hear_started(&mut self, job: &Arc<AtomicBool>, r: Result<bool, String>) {
         if !self.is_hear_job(job) || job.load(Ordering::Acquire) {
             return;
         }
-        self.hear_job = None;
-        self.hear = match r {
-            // A call started meanwhile (that cancels the job, so this is belt and braces).
-            Ok(_) if self.clients_active => HearTest::Idle,
-            Ok(rec) => match (self.hooks.play_hear_test)(&rec) {
-                Ok(()) => HearTest::Ready {
-                    cleaned: false,
-                    is_bluetooth_hfp: rec.is_bluetooth_hfp,
-                },
-                Err(e) => HearTest::Failed(format!("Couldn\u{2019}t play the test back: {e}")),
-            },
-            Err(e) => HearTest::Failed(format!("Couldn\u{2019}t record the test: {e}")),
+        let cleaned = match self.hear {
+            HearTest::Starting { cleaned } => cleaned,
+            _ => self.prefs.enabled,
         };
-    }
-
-    /// Plays the cleaned take (`true`) or the original.
-    pub fn set_hear_cleaned(&mut self, on: bool) {
-        if let HearTest::Ready { cleaned, .. } = &mut self.hear
-            && *cleaned != on
-        {
-            *cleaned = on;
-            (self.hooks.set_hear_cleaned)(on);
+        match r {
+            // A call started meanwhile (that cancels the job, so this is belt and braces).
+            Ok(_) if self.clients_active => {
+                self.stop_hear_test();
+            }
+            Ok(is_bluetooth_hfp) => {
+                self.hear = HearTest::Active {
+                    cleaned,
+                    is_bluetooth_hfp,
+                };
+                self.hear_meter.active.store(true, Ordering::Relaxed);
+                // Re-apply in case any control changed while the streams were opening,
+                // then unmute only now that the UI thread has committed this session.
+                (self.hooks.set_hear_cleaned)(cleaned);
+                (self.hooks.set_hear_strength)(self.prefs.strength);
+                (self.hooks.set_hear_voice_preset)(self.prefs.voice_preset);
+                (self.hooks.unmute_hear_test)();
+            }
+            Err(e) => {
+                self.hear_job = None;
+                self.hear_meter.active.store(false, Ordering::Relaxed);
+                self.hear = HearTest::Failed(format!("Couldn\u{2019}t start mic test: {e}"));
+            }
         }
     }
 
-    /// Cancels a recording or stops the playback; back to the button.
+    /// An active monitoring session was interrupted (e.g. a device's sample rate changed and
+    /// silenced playback). Tears down the silent monitor and surfaces a retryable error.
+    pub fn hear_interrupted(&mut self, job: &Arc<AtomicBool>, reason: String) {
+        if !self.is_hear_job(job) || job.load(Ordering::Acquire) {
+            return;
+        }
+        self.stop_hear_test();
+        self.hear = HearTest::Failed(reason);
+    }
+
+    /// Switches live monitoring between cleaned (`true`) and raw (`false`).
+    pub fn set_hear_cleaned(&mut self, on: bool) {
+        match &mut self.hear {
+            HearTest::Active { cleaned, .. } if *cleaned != on => {
+                *cleaned = on;
+                (self.hooks.set_hear_cleaned)(on);
+            }
+            HearTest::Starting { cleaned } => {
+                *cleaned = on;
+            }
+            _ => {}
+        }
+    }
+
+    /// Stops live monitoring or cancels startup; back to idle.
     pub fn stop_hear_test(&mut self) {
         if let Some(job) = self.hear_job.take() {
             job.store(true, Ordering::Release);
         }
-        if matches!(self.hear, HearTest::Ready { .. }) {
+        if matches!(
+            self.hear,
+            HearTest::Starting { .. } | HearTest::Active { .. }
+        ) {
             (self.hooks.stop_hear_test)();
         }
+        self.hear_meter.active.store(false, Ordering::Relaxed);
         self.hear = HearTest::Idle;
     }
 
@@ -1804,7 +1945,9 @@ mod tests {
         s.choose_device("USB Mic 2");
         assert_eq!(s.prefs.input_device.as_deref(), Some("c"));
         assert_eq!(s.device_label(), "USB Mic 2");
+        assert_eq!(s.device_short_label(), "USB Mic 2");
         s.choose_device("Default (MacBook Pro Microphone)");
+        assert_eq!(s.device_short_label(), "MacBook Pro Microphone");
         assert_eq!(
             sent(&s),
             [
@@ -1821,6 +1964,27 @@ mod tests {
         s.set_devices(Vec::new());
         assert_eq!(s.device_label(), "USB Mic (not connected)");
         assert_eq!(s.device_options()[0].1, SYSTEM_DEFAULT);
+    }
+
+    #[test]
+    fn footer_uses_resolved_active_device_while_picker_keeps_saved_preference() {
+        let mut s = state();
+        // When Oto Microphone is the system default, no physical device has `is_default == true`,
+        // but the engine reports its resolved physical input.
+        for d in &mut s.devices {
+            d.is_default = false;
+        }
+        s.set_active_device(Some("a".into()));
+        assert_eq!(s.device_short_label(), "MacBook Pro Microphone");
+        assert_eq!(s.device_label(), SYSTEM_DEFAULT);
+
+        // When a picked USB mic is unplugged, the picker keeps showing "(not connected)" while
+        // the footer shows the fallback physical mic Oto actually captures from.
+        s.choose_device("USB Mic");
+        s.devices.retain(|d| d.id != "b");
+        s.set_active_device(Some("a".into()));
+        assert_eq!(s.device_label(), "USB Mic (not connected)");
+        assert_eq!(s.device_short_label(), "MacBook Pro Microphone");
     }
 
     #[test]
@@ -2122,15 +2286,21 @@ mod tests {
     }
 
     #[test]
-    fn a_voice_preset_change_stops_a_take() {
+    fn a_voice_preset_change_updates_live_monitoring_without_stopping() {
+        static PRESET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
         let mut s = state();
         s.hooks.start_hear_test = |_| {};
+        s.hooks.set_hear_voice_preset = |v| PRESET.store(v.to_u8(), Ordering::Relaxed);
         s.start_hear_test();
-        assert_eq!(s.hear, HearTest::Recording { processing: false });
         let job = s.hear_job_for_test();
+        s.hear_started(&job, Ok(false));
+        assert!(matches!(s.hear, HearTest::Active { .. }));
         s.set_voice_preset(VoicePreset::Warm);
-        assert_eq!(s.hear, HearTest::Idle);
-        assert!(job.load(Ordering::Acquire), "the take was cancelled");
+        assert!(
+            matches!(s.hear, HearTest::Active { .. }),
+            "live monitoring stays active"
+        );
+        assert_eq!(PRESET.load(Ordering::Relaxed), VoicePreset::Warm.to_u8());
     }
 
     #[test]
@@ -2286,127 +2456,157 @@ mod tests {
         assert!(s.status().contains("muted"), "{}", s.status());
     }
 
-    fn take() -> TestRecording {
-        TestRecording {
-            sample_rate: 16_000,
-            raw: vec![0.0; 1600].into(),
-            cleaned: vec![0.0; 1600].into(),
-            is_bluetooth_hfp: false,
-        }
-    }
-
     static HEAR_JOBS: std::sync::Mutex<Vec<HearJob>> = std::sync::Mutex::new(Vec::new());
-    static PLAYING: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    static HEAR_UNMUTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static HEAR_STOPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static CLEANED: AtomicBool = AtomicBool::new(false);
+    static HEAR_STRENGTH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
     fn hear_state() -> State {
         let mut s = state();
         s.hooks.start_hear_test = |job| HEAR_JOBS.lock().unwrap().push(job);
-        s.hooks.play_hear_test = |_| {
-            PLAYING.fetch_add(1, Ordering::Relaxed);
-            Ok(())
+        s.hooks.unmute_hear_test = || {
+            HEAR_UNMUTES.fetch_add(1, Ordering::Relaxed);
         };
         s.hooks.stop_hear_test = || {
-            PLAYING.fetch_sub(1, Ordering::Relaxed);
+            HEAR_STOPS.fetch_add(1, Ordering::Relaxed);
         };
         s.hooks.set_hear_cleaned = |on| CLEANED.store(on, Ordering::Relaxed);
+        s.hooks.set_hear_strength = |st| {
+            let v = match st {
+                Strength::Light => 1,
+                Strength::Balanced => 2,
+                Strength::Strong => 3,
+            };
+            HEAR_STRENGTH.store(v, Ordering::Relaxed);
+        };
         s
     }
 
     /// The one test that uses the hear hooks' statics, so parallel tests can't disturb them.
     #[test]
-    fn hear_the_difference() {
+    fn hear_yourself_live_monitoring() {
+        HEAR_JOBS.lock().unwrap().clear();
+        HEAR_UNMUTES.store(0, Ordering::Relaxed);
+        HEAR_STOPS.store(0, Ordering::Relaxed);
         let mut s = hear_state();
         s.prefs.strength = Strength::Strong;
         s.prefs.voice_preset = VoicePreset::Broadcast;
-        s.start_hear_test();
-        assert_eq!(s.hear, HearTest::Recording { processing: false });
+        s.toggle_hear_test();
+        assert_eq!(s.hear, HearTest::Starting { cleaned: true });
+        assert_eq!(HEAR_UNMUTES.load(Ordering::Relaxed), 0);
         let job = HEAR_JOBS.lock().unwrap().pop().unwrap();
+        assert!(job.cleaned);
         assert_eq!(job.strength, Strength::Strong);
         assert_eq!(job.voice_preset, VoicePreset::Broadcast);
         assert_eq!(job.model, oto_engine::model_for(s.prefs.tier));
-        s.hear_processing(&job.cancel);
-        assert_eq!(s.hear, HearTest::Recording { processing: true });
-        s.hear_recorded(&job.cancel, Ok(take()));
+        s.hear_started(&job.cancel, Ok(false));
+        assert_eq!(HEAR_UNMUTES.load(Ordering::Relaxed), 1);
         assert_eq!(
             s.hear,
-            HearTest::Ready {
-                cleaned: false,
+            HearTest::Active {
+                cleaned: true,
                 is_bluetooth_hfp: false
             }
         );
-        assert_eq!(PLAYING.load(Ordering::Relaxed), 1);
-        s.set_hear_cleaned(true);
+        assert!(s.hear_meter.active.load(Ordering::Relaxed));
         assert!(CLEANED.load(Ordering::Relaxed));
         s.set_hear_cleaned(false);
         assert!(!CLEANED.load(Ordering::Relaxed));
+        s.set_hear_cleaned(true);
+        assert!(CLEANED.load(Ordering::Relaxed));
 
-        // A call stops the playback at once.
+        // Strength updates live without stopping monitoring.
+        s.set_strength(Strength::Light);
+        assert_eq!(HEAR_STRENGTH.load(Ordering::Relaxed), 1);
+        assert!(matches!(s.hear, HearTest::Active { .. }));
+
+        // Switching input device seamlessly restarts monitoring, keeping the cleaned choice.
+        s.choose_device("USB Mic");
+        assert_eq!(s.hear, HearTest::Starting { cleaned: true });
+        let job = HEAR_JOBS.lock().unwrap().pop().unwrap();
+        assert_eq!(job.device.as_deref(), Some("b"));
+        s.hear_started(&job.cancel, Ok(false));
+        assert!(matches!(s.hear, HearTest::Active { cleaned: true, .. }));
+
+        // A call stops live monitoring at once.
+        let stops = HEAR_STOPS.load(Ordering::Relaxed);
         s.on_event(Event::ClientsActive(true));
         assert_eq!(s.hear, HearTest::Idle);
-        assert_eq!(PLAYING.load(Ordering::Relaxed), 0);
+        assert!(!s.hear_meter.active.load(Ordering::Relaxed));
+        assert_eq!(HEAR_STOPS.load(Ordering::Relaxed), stops + 1);
         // And nothing starts during it.
-        s.start_hear_test();
+        s.toggle_hear_test();
         assert_eq!(s.hear, HearTest::Idle);
         assert!(HEAR_JOBS.lock().unwrap().is_empty());
         assert_eq!(s.hear_blocked(), Some(HEAR_IN_CALL));
         s.on_event(Event::ClientsActive(false));
 
-        // A call during the recording cancels it; its late result is dropped unplayed.
+        // A call during startup cancels it; its late result is dropped without unmuting.
+        let unmutes = HEAR_UNMUTES.load(Ordering::Relaxed);
         s.start_hear_test();
         let job = HEAR_JOBS.lock().unwrap().pop().unwrap();
         s.on_event(Event::ClientsActive(true));
         assert!(job.cancel.load(Ordering::Relaxed));
         assert_eq!(s.hear, HearTest::Idle);
-        s.hear_recorded(&job.cancel, Ok(take()));
+        s.hear_started(&job.cancel, Ok(false));
         assert_eq!(s.hear, HearTest::Idle);
-        assert_eq!(PLAYING.load(Ordering::Relaxed), 0);
+        assert_eq!(HEAR_UNMUTES.load(Ordering::Relaxed), unmutes);
         s.on_event(Event::ClientsActive(false));
 
-        // "Record Again" replaces the take; the old one's result is ignored.
+        // Starting again replaces an in-flight start; the old one's result is ignored.
         s.start_hear_test();
         let old = HEAR_JOBS.lock().unwrap().pop().unwrap();
         s.start_hear_test();
         let new = HEAR_JOBS.lock().unwrap().pop().unwrap();
         assert!(old.cancel.load(Ordering::Relaxed));
-        s.hear_recorded(&old.cancel, Err("late".into()));
-        assert_eq!(s.hear, HearTest::Recording { processing: false });
-        s.hear_recorded(&new.cancel, Err("no microphone found".into()));
+        s.hear_started(&old.cancel, Err("late".into()));
+        assert_eq!(s.hear, HearTest::Starting { cleaned: true });
+        s.hear_started(&new.cancel, Err("no microphone found".into()));
         assert!(matches!(&s.hear, HearTest::Failed(m) if m.contains("no microphone found")));
 
-        // Opening Settings stops a recording, and a playing take.
+        // Leaving Audio settings (to General or back to Main) stops live monitoring.
+        s.open_settings();
+        assert_eq!(s.settings_tab, SettingsTab::Audio);
         s.start_hear_test();
         let job = HEAR_JOBS.lock().unwrap().pop().unwrap();
-        s.open_settings();
-        assert_eq!(s.page, Page::Settings);
+        s.set_settings_tab(SettingsTab::General);
+        assert_eq!(s.settings_tab, SettingsTab::General);
         assert!(job.cancel.load(Ordering::Relaxed));
         assert_eq!(s.hear, HearTest::Idle);
-        s.page = Page::Main;
+        s.set_settings_tab(SettingsTab::Audio);
         s.start_hear_test();
         let job = HEAR_JOBS.lock().unwrap().pop().unwrap();
-        s.hear_recorded(&job.cancel, Ok(take()));
-        assert_eq!(PLAYING.load(Ordering::Relaxed), 1);
-        s.open_settings();
-        assert_eq!(PLAYING.load(Ordering::Relaxed), 0);
+        s.hear_started(&job.cancel, Ok(false));
+        let stops = HEAR_STOPS.load(Ordering::Relaxed);
+        s.close_settings();
+        assert_eq!(s.page, Page::Main);
+        assert_eq!(HEAR_STOPS.load(Ordering::Relaxed), stops + 1);
         assert_eq!(s.hear, HearTest::Idle);
-        s.page = Page::Main;
 
-        // Quitting stops a playing test.
+        // Quitting stops live monitoring (and flips its cancel flag so its watcher exits).
         s.start_hear_test();
         let job = HEAR_JOBS.lock().unwrap().pop().unwrap();
-        s.hear_recorded(&job.cancel, Ok(take()));
-        assert_eq!(PLAYING.load(Ordering::Relaxed), 1);
+        s.hear_started(&job.cancel, Ok(false));
+        let stops = HEAR_STOPS.load(Ordering::Relaxed);
         s.shutdown();
-        assert_eq!(PLAYING.load(Ordering::Relaxed), 0);
+        assert!(job.cancel.load(Ordering::Acquire));
+        assert_eq!(HEAR_STOPS.load(Ordering::Relaxed), stops + 1);
         assert_eq!(s.hear, HearTest::Idle);
         assert_eq!(sent(&s).last(), Some(&Command::Shutdown));
 
-        // A playback that can't start is a failure, not a Ready with silence.
-        s.hooks.play_hear_test = |_| Err("no output device".into());
+        // A mid-session rate change interrupts monitoring and tears down the silent stream.
         s.start_hear_test();
         let job = HEAR_JOBS.lock().unwrap().pop().unwrap();
-        s.hear_recorded(&job.cancel, Ok(take()));
-        assert!(matches!(&s.hear, HearTest::Failed(m) if m.contains("no output device")));
+        s.hear_started(&job.cancel, Ok(false));
+        let stops = HEAR_STOPS.load(Ordering::Relaxed);
+        s.hear_interrupted(&job.cancel, "Audio sample rate changed.".into());
+        assert!(job.cancel.load(Ordering::Acquire));
+        assert_eq!(HEAR_STOPS.load(Ordering::Relaxed), stops + 1);
+        assert_eq!(
+            s.hear,
+            HearTest::Failed("Audio sample rate changed.".into())
+        );
 
         // Not without the mic, the driver or the engine.
         s.mic = Mic::Denied;

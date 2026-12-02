@@ -14,25 +14,24 @@ mod tray;
 mod updater;
 mod view;
 
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use oto_engine::test_capture::{self, TestPlayer, TestRecording};
+use oto_engine::test_capture::LiveMonitor;
 use oto_engine::{
     BUNDLED_DRIVER_VERSION, CandidateToken, DriverStatus, Engine, EngineOptions, InputDevice,
-    Nonce, Settings, Tier, UpdatePaths,
+    Nonce, Settings, Strength, Tier, UpdatePaths, VoicePreset,
 };
 use rune::{App, AppHandle, AppSpec, Tx};
 
 use crate::meter::Meter;
 use crate::permission::Mic;
 use crate::state::{
-    EngineState, HEAR_SECONDS, HearJob, HearTest, Hooks, Install, Link, Open, Page, Probe, State,
+    EngineState, HearJob, HearTest, Hooks, Install, Link, Open, Page, Probe, SettingsTab, State,
     UpdateJob, UpdateState,
 };
 use crate::updater::apply::{self, CliMode, InstallMode, PreparedUpdate};
@@ -42,11 +41,15 @@ use crate::updater::verify::{self, StagedUpdate, UpdateInfo};
 static HANDLE: OnceLock<AppHandle<State>> = OnceLock::new();
 /// The current engine host thread, so quitting can wait for it to put things back.
 static HOST: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
-thread_local! {
-    /// "Hear the Difference" playback. Started and stopped only from state hooks, which run on
-    /// the UI thread.
-    static HEAR_PLAYER: RefCell<Option<TestPlayer>> = const { RefCell::new(None) };
-}
+/// "Hear yourself" live monitoring session. Held behind a mutex so off-thread startup and
+/// UI-thread stop/live parameter updates are strictly serialized.
+static HEAR_MONITOR: Mutex<Option<LiveMonitor>> = Mutex::new(None);
+/// Serializes off-thread `LiveMonitor::start` and teardown so a replacement always waits for
+/// any stopped or canceled monitor to finish fading out and releasing hardware before opening
+/// streams again, without ever blocking the UI thread.
+static HEAR_START_LOCK: Mutex<()> = Mutex::new(());
+/// Stopped monitors waiting to fade out and drop off the UI thread under [`HEAR_START_LOCK`].
+static HEAR_DROPS: Mutex<Vec<LiveMonitor>> = Mutex::new(Vec::new());
 /// A [`refresh`] is under way.
 static REFRESHING: AtomicBool = AtomicBool::new(false);
 /// This process is an update's new build (`--update-ack`) that hasn't committed yet: engines it
@@ -190,14 +193,24 @@ const SCENES: &[Scene] = &[
     ("main-mic-restricted", |s| s.mic = Mic::Restricted),
     ("engine-failed", |s| s.engine_failed("no audio hardware")),
     ("engine-starting", |s| s.engine = EngineState::Starting),
-    ("device-picker", |s| s.open = Some(Open::Device)),
+    ("device-picker", |s| {
+        s.page = Page::Settings;
+        s.settings_tab = SettingsTab::Audio;
+        s.open = Some(Open::Device);
+    }),
     ("settings", |s| {
         s.page = Page::Settings;
+        s.settings_tab = SettingsTab::Audio;
+    }),
+    ("settings-general", |s| {
+        s.page = Page::Settings;
+        s.settings_tab = SettingsTab::General;
         s.prefs.start_at_login = true;
         s.prefs.system_microphone = true;
     }),
     ("settings-no-driver", |s| {
         s.page = Page::Settings;
+        s.settings_tab = SettingsTab::General;
         s.driver_installed = false;
         s.driver_on_disk = false;
         s.skipped_onboarding = true;
@@ -205,10 +218,12 @@ const SCENES: &[Scene] = &[
     }),
     ("settings-uninstalling", |s| {
         s.page = Page::Settings;
+        s.settings_tab = SettingsTab::General;
         s.install = Install::Removing;
     }),
     ("settings-restart", |s| {
         s.page = Page::Settings;
+        s.settings_tab = SettingsTab::General;
         s.uninstalled(
             driver::UninstallOutcome::RemovedNeedsReboot,
             Probe::new(
@@ -220,6 +235,7 @@ const SCENES: &[Scene] = &[
     }),
     ("settings-low-cpu", |s| {
         s.page = Page::Settings;
+        s.settings_tab = SettingsTab::Audio;
         s.tiers = vec![Tier::Lite, Tier::Standard];
         s.prefs.tier = Tier::Lite;
     }),
@@ -230,7 +246,8 @@ const SCENES: &[Scene] = &[
         s.set_running(Some((oto_engine::model_for(Tier::Isolate), 42.0)));
     }),
     ("main-voice-enhancer", |s| {
-        active(s);
+        s.page = Page::Settings;
+        s.settings_tab = SettingsTab::Audio;
         s.prefs.voice_preset = oto_engine::VoicePreset::Broadcast;
     }),
     ("main-degraded", |s| {
@@ -242,17 +259,32 @@ const SCENES: &[Scene] = &[
             "Voice Isolation couldn\u{2019}t load, so Oto Microphone is muted.".into(),
         ));
     }),
-    ("main-hear-recording", |s| {
-        s.hear = HearTest::Recording { processing: false };
+    ("settings-hear-starting", |s| {
+        s.page = Page::Settings;
+        s.settings_tab = SettingsTab::Audio;
+        s.hear = HearTest::Starting { cleaned: true };
     }),
-    ("main-hear-ready", |s| {
-        s.hear = HearTest::Ready {
+    ("settings-hear-active", |s| {
+        s.page = Page::Settings;
+        s.settings_tab = SettingsTab::Audio;
+        s.hear = HearTest::Active {
+            cleaned: true,
+            is_bluetooth_hfp: false,
+        };
+        s.hear_meter.show(-14.0, -21.0);
+    }),
+    ("settings-hear-hfp", |s| {
+        s.page = Page::Settings;
+        s.settings_tab = SettingsTab::Audio;
+        s.hear = HearTest::Active {
             cleaned: true,
             is_bluetooth_hfp: true,
         };
+        s.hear_meter.show(-16.0, -24.0);
     }),
     ("settings-models", |s| {
         s.page = Page::Settings;
+        s.settings_tab = SettingsTab::Audio;
         s.tiers = vec![Tier::Lite, Tier::Standard, Tier::Isolate];
         s.set_tier(Tier::Lite);
         s.set_tier(Tier::Isolate);
@@ -298,6 +330,7 @@ const SCENES: &[Scene] = &[
     }),
     ("settings-updates", |s| {
         s.page = Page::Settings;
+        s.settings_tab = SettingsTab::General;
         s.update = UpdateState::Downloading {
             info: demo_update(),
             pct: 42,
@@ -445,64 +478,171 @@ fn request_mic() {
     });
 }
 
-/// Records and cleans a "Hear the Difference" take off the UI thread and reports back. Marks
-/// the switch from recording to cleaning when the recording time is up.
+/// Publishes `mon` into `slot` only if `cancel` is still clear. Leaves output muted so the
+/// UI thread only unmutes it after validating the session in [`State::hear_started`]. Drops
+/// any canceled or replaced monitor outside the lock.
+fn publish_monitor<T>(slot: &Mutex<Option<T>>, cancel: &AtomicBool, mon: T) -> bool {
+    let mut guard = slot.lock().unwrap();
+    if cancel.load(Ordering::Acquire) {
+        drop(guard);
+        drop(mon);
+        return false;
+    }
+    let old = guard.replace(mon);
+    drop(guard);
+    drop(old);
+    true
+}
+
+/// Drains stopped monitors and drops them outside the queue lock (called under
+/// [`HEAR_START_LOCK`] so teardown finishes before any next `LiveMonitor::start` opens hardware).
+fn drain_pending_drops<T>(queue: &Mutex<Vec<T>>) {
+    let drops = std::mem::take(&mut *queue.lock().unwrap());
+    drop(drops);
+}
+
+/// How long live monitoring tolerates zero callback progress from either device before
+/// reporting a stall (e.g. an unplugged USB microphone that sent no rate-change notice).
+const HEAR_STALL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Starts "Hear yourself" live monitoring off the UI thread and reports back, then watches
+/// for mid-session device sample-rate changes or callback stalls until canceled.
 fn start_hear_test(job: HearJob) {
     let Some(h) = HANDLE.get().cloned() else {
         return;
     };
-    let (h_rec, h_err, cancel_err, h_timer, cancel_timer) = (
-        h.clone(),
-        h.clone(),
-        job.cancel.clone(),
-        h,
-        job.cancel.clone(),
-    );
+    let (h_done, h_err, cancel_err) = (h.clone(), h.clone(), job.cancel.clone());
     let spawned = std::thread::Builder::new()
-        .name("oto-hear-test".into())
+        .name("oto-hear-start".into())
         .spawn(move || {
-            let r = test_capture::record_and_process(
-                job.device.as_deref(),
-                job.model,
-                job.strength,
-                job.voice_preset,
-                HEAR_SECONDS,
-                &job.cancel,
-            );
-            h_rec.update(move |s, _| s.hear_recorded(&job.cancel, r));
-        });
-    if let Err(e) = spawned {
-        let msg = format!("Couldn\u{2019}t start the mic test: {e}");
-        h_err.update(move |s, _| s.hear_recorded(&cancel_err, Err(msg)));
-        return;
-    }
-    let _ = std::thread::Builder::new()
-        .name("oto-hear-timer".into())
-        .spawn(move || {
-            std::thread::sleep(Duration::from_secs_f32(HEAR_SECONDS));
-            if !cancel_timer.load(Ordering::Acquire) {
-                h_timer.update(move |s, _| s.hear_processing(&cancel_timer));
+            let health = {
+                let _op = HEAR_START_LOCK.lock().unwrap();
+                drain_pending_drops(&HEAR_DROPS);
+                if job.cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                match LiveMonitor::start(
+                    job.device.as_deref(),
+                    job.model,
+                    job.cleaned,
+                    job.strength,
+                    job.voice_preset,
+                    &job.cancel,
+                ) {
+                    Ok(mon) => {
+                        let hfp = mon.is_bluetooth_hfp();
+                        let levels = mon.levels();
+                        let health = mon.health();
+                        if !publish_monitor(&HEAR_MONITOR, &job.cancel, mon) {
+                            return;
+                        }
+                        let h_vis = h_done.clone();
+                        meter::spawn(Arc::downgrade(&levels), job.meter, move || {
+                            h_vis.is_visible()
+                        });
+                        let cancel_ui = job.cancel.clone();
+                        h_done.update(move |s, _| s.hear_started(&cancel_ui, Ok(hfp)));
+                        Some(health)
+                    }
+                    Err(e) => {
+                        let cancel_ui = job.cancel.clone();
+                        h_done.update(move |s, _| s.hear_started(&cancel_ui, Err(e)));
+                        None
+                    }
+                }
+            };
+            // Watch for device sample-rate changes or stalled callbacks (e.g. unplugged USB mic)
+            // so a silent stream never leaves the UI showing monitoring as active.
+            if let Some(health) = health {
+                let (mut last_in, mut last_out) = health.cycles();
+                let mut last_in_at = Instant::now();
+                let mut last_out_at = Instant::now();
+                while !job.cancel.load(Ordering::Acquire) {
+                    if health.rate_changed() {
+                        let cancel_ui = job.cancel.clone();
+                        h_done.update(move |s, _| {
+                            s.hear_interrupted(
+                                &cancel_ui,
+                                "Audio sample rate changed. Turn on again to retry.".into(),
+                            );
+                        });
+                        return;
+                    }
+                    let (in_c, out_c) = health.cycles();
+                    let now = Instant::now();
+                    if in_c > last_in {
+                        last_in = in_c;
+                        last_in_at = now;
+                    }
+                    if out_c > last_out {
+                        last_out = out_c;
+                        last_out_at = now;
+                    }
+                    if now.duration_since(last_in_at) >= HEAR_STALL_TIMEOUT
+                        || now.duration_since(last_out_at) >= HEAR_STALL_TIMEOUT
+                    {
+                        let cancel_ui = job.cancel.clone();
+                        h_done.update(move |s, _| {
+                            s.hear_interrupted(
+                                &cancel_ui,
+                                "Audio device stopped responding. Turn on again to retry.".into(),
+                            );
+                        });
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
             }
         });
+    if let Err(e) = spawned {
+        let msg = format!("Couldn\u{2019}t start mic test: {e}");
+        h_err.update(move |s, _| s.hear_started(&cancel_err, Err(msg)));
+    }
 }
 
-fn play_hear_test(r: &TestRecording) -> Result<(), String> {
-    let player = TestPlayer::start(r, false)?;
-    HEAR_PLAYER.with(|p| *p.borrow_mut() = Some(player));
-    Ok(())
+fn unmute_hear_test() {
+    if let Some(m) = HEAR_MONITOR.lock().unwrap().as_ref() {
+        m.unmute();
+    }
 }
 
 fn stop_hear_test() {
-    // Dropping the player stops the output.
-    HEAR_PLAYER.with(|p| p.borrow_mut().take());
+    // Take under lock and hand teardown to a worker under `HEAR_START_LOCK` so the 40 ms
+    // fade-out and Core Audio teardown never block the UI thread, while any subsequent
+    // `start_hear_test` still waits for teardown to complete before reopening hardware.
+    let Some(old) = HEAR_MONITOR.lock().unwrap().take() else {
+        return;
+    };
+    HEAR_DROPS.lock().unwrap().push(old);
+    if std::thread::Builder::new()
+        .name("oto-hear-stop".into())
+        .spawn(|| {
+            let _op = HEAR_START_LOCK.lock().unwrap();
+            drain_pending_drops(&HEAR_DROPS);
+        })
+        .is_err()
+    {
+        let _op = HEAR_START_LOCK.lock().unwrap();
+        drain_pending_drops(&HEAR_DROPS);
+    }
 }
 
 fn set_hear_cleaned(on: bool) {
-    HEAR_PLAYER.with(|p| {
-        if let Some(p) = p.borrow().as_ref() {
-            p.set_cleaned(on);
-        }
-    });
+    if let Some(m) = HEAR_MONITOR.lock().unwrap().as_ref() {
+        m.set_cleaned(on);
+    }
+}
+
+fn set_hear_strength(s: Strength) {
+    if let Some(m) = HEAR_MONITOR.lock().unwrap().as_ref() {
+        m.set_strength(s);
+    }
+}
+
+fn set_hear_voice_preset(v: VoicePreset) {
+    if let Some(m) = HEAR_MONITOR.lock().unwrap().as_ref() {
+        m.set_voice_preset(v);
+    }
 }
 
 /// Starts an engine on a new host thread; `started` hears how `Engine::start_with` went. An
@@ -704,9 +844,11 @@ fn live(h: AppHandle<State>) -> State {
         request_mic,
         open_mic_settings: permission::open_settings,
         start_hear_test,
-        play_hear_test,
+        unmute_hear_test,
         stop_hear_test,
         set_hear_cleaned,
+        set_hear_strength,
+        set_hear_voice_preset,
         check_update,
         download_update,
         apply_update,
@@ -895,5 +1037,46 @@ fn main() {
         while !host.is_finished() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canceled_monitor_publication_never_replaces_active_session() {
+        let slot = Mutex::new(Some("replacement"));
+        let canceled = AtomicBool::new(true);
+        assert!(!publish_monitor(&slot, &canceled, "stale"));
+        assert_eq!(*slot.lock().unwrap(), Some("replacement"));
+
+        let active = AtomicBool::new(false);
+        assert!(publish_monitor(&slot, &active, "fresh"));
+        assert_eq!(*slot.lock().unwrap(), Some("fresh"));
+    }
+
+    #[test]
+    fn drain_pending_drops_releases_queued_monitors_without_holding_queue_lock() {
+        struct DropRecorder {
+            queue_unlocked: Arc<AtomicBool>,
+            queue: Arc<Mutex<Vec<DropRecorder>>>,
+        }
+        impl Drop for DropRecorder {
+            fn drop(&mut self) {
+                if self.queue.try_lock().is_ok() {
+                    self.queue_unlocked.store(true, Ordering::Release);
+                }
+            }
+        }
+        let queue = Arc::new(Mutex::new(Vec::new()));
+        let queue_unlocked = Arc::new(AtomicBool::new(false));
+        queue.lock().unwrap().push(DropRecorder {
+            queue_unlocked: queue_unlocked.clone(),
+            queue: queue.clone(),
+        });
+        drain_pending_drops(&queue);
+        assert!(queue_unlocked.load(Ordering::Acquire));
+        assert!(queue.lock().unwrap().is_empty());
     }
 }

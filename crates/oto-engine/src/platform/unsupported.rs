@@ -16,7 +16,11 @@ const UNSUPPORTED: &str = "no audio backend for this platform yet";
 pub(crate) struct Unsupported;
 
 impl Unsupported {
-    pub fn new(_uids: Uids, _tx: Sender<Msg>) -> Result<Self, String> {
+    pub fn new(
+        _uids: Uids,
+        _tx: Sender<Msg>,
+        _state_dir: Option<std::path::PathBuf>,
+    ) -> Result<Self, String> {
         Err(UNSUPPORTED.into())
     }
 }
@@ -88,6 +92,9 @@ pub fn is_bluetooth(_uid: &str) -> bool {
 pub fn nominal_rate(_uid: &str) -> Option<f64> {
     None
 }
+pub fn buffer_frames(_uid: &str) -> usize {
+    256
+}
 pub struct MonoRecorder;
 
 impl MonoRecorder {
@@ -98,14 +105,21 @@ impl MonoRecorder {
     ) -> Result<Self, String> {
         Err(UNSUPPORTED.into())
     }
+
+    pub fn watch_rate(&mut self, _flag: Arc<std::sync::atomic::AtomicBool>) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 pub struct Player;
 
 impl Player {
-    pub fn start<B>(_build: B) -> Result<Self, String>
+    pub fn start<B>(
+        _rate_changed: Arc<std::sync::atomic::AtomicBool>,
+        _build: B,
+    ) -> Result<Self, String>
     where
-        B: FnOnce(f64) -> Result<Box<dyn FnMut(&mut [f32]) + Send>, String>,
+        B: FnOnce(f64, usize) -> Result<Box<dyn FnMut(&mut [f32]) + Send>, String>,
     {
         Err(UNSUPPORTED.into())
     }
