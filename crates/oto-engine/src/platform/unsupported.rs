@@ -16,7 +16,11 @@ const UNSUPPORTED: &str = "no audio backend for this platform yet";
 pub(crate) struct Unsupported;
 
 impl Unsupported {
-    pub fn new(_uids: Uids, _tx: Sender<Msg>) -> Result<Self, String> {
+    pub fn new(
+        _uids: Uids,
+        _tx: Sender<Msg>,
+        _state_dir: Option<std::path::PathBuf>,
+    ) -> Result<Self, String> {
         Err(UNSUPPORTED.into())
     }
 }

@@ -800,6 +800,7 @@ pub(crate) type Backend = Mac;
 pub(crate) struct Mac {
     uids: Uids,
     tx: Sender<Msg>,
+    state_dir: Option<std::path::PathBuf>,
     streams: Option<Streams>,
     mic_watch: Option<(AudioObjectID, Listener)>,
     _global: Vec<Listener>,
@@ -807,7 +808,11 @@ pub(crate) struct Mac {
 }
 
 impl Mac {
-    pub fn new(uids: Uids, tx: Sender<Msg>) -> Result<Self, String> {
+    pub fn new(
+        uids: Uids,
+        tx: Sender<Msg>,
+        state_dir: Option<std::path::PathBuf>,
+    ) -> Result<Self, String> {
         use_hal_notification_thread();
         let sys = kAudioObjectSystemObject;
         let global = [
@@ -826,6 +831,7 @@ impl Mac {
         let mut m = Self {
             uids,
             tx,
+            state_dir,
             streams: None,
             mic_watch: None,
             _global: global,
@@ -862,9 +868,11 @@ impl Platform for Mac {
                 .unwrap_or_else(|e| e.into_inner()) = Some(d.dev.id.clone());
         }
         // Prefer the persisted restore target when Oto is the system default so live capture
-        // and Hear the Difference pick the same physical mic even after an idle default change.
-        let remembered =
-            crate::state::default_dir().and_then(|d| crate::state::remembered_input(&d));
+        // and Engine::resolved_input_device pick the same physical mic.
+        let remembered = self
+            .state_dir
+            .as_deref()
+            .and_then(crate::state::remembered_input);
         let last = remembered.or_else(|| self.last_physical_default.borrow().clone());
         pick(&c, preferred, last.as_deref()).map(|c| c.dev.id.clone())
     }

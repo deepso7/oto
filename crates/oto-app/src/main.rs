@@ -44,9 +44,12 @@ static HOST: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 /// "Hear yourself" live monitoring session. Held behind a mutex so off-thread startup and
 /// UI-thread stop/live parameter updates are strictly serialized.
 static HEAR_MONITOR: Mutex<Option<LiveMonitor>> = Mutex::new(None);
-/// Serializes off-thread `LiveMonitor::start` calls so a replacement waits for a canceled
-/// startup to release hardware before opening it again, without ever blocking the UI thread.
+/// Serializes off-thread `LiveMonitor::start` and teardown so a replacement always waits for
+/// any stopped or canceled monitor to finish fading out and releasing hardware before opening
+/// streams again, without ever blocking the UI thread.
 static HEAR_START_LOCK: Mutex<()> = Mutex::new(());
+/// Stopped monitors waiting to fade out and drop off the UI thread under [`HEAR_START_LOCK`].
+static HEAR_DROPS: Mutex<Vec<LiveMonitor>> = Mutex::new(Vec::new());
 /// A [`refresh`] is under way.
 static REFRESHING: AtomicBool = AtomicBool::new(false);
 /// This process is an update's new build (`--update-ack`) that hasn't committed yet: engines it
@@ -491,6 +494,13 @@ fn publish_monitor<T>(slot: &Mutex<Option<T>>, cancel: &AtomicBool, mon: T) -> b
     true
 }
 
+/// Drains stopped monitors and drops them outside the queue lock (called under
+/// [`HEAR_START_LOCK`] so teardown finishes before any next `LiveMonitor::start` opens hardware).
+fn drain_pending_drops<T>(queue: &Mutex<Vec<T>>) {
+    let drops = std::mem::take(&mut *queue.lock().unwrap());
+    drop(drops);
+}
+
 /// How long live monitoring tolerates zero callback progress from either device before
 /// reporting a stall (e.g. an unplugged USB microphone that sent no rate-change notice).
 const HEAR_STALL_TIMEOUT: Duration = Duration::from_secs(2);
@@ -507,6 +517,7 @@ fn start_hear_test(job: HearJob) {
         .spawn(move || {
             let health = {
                 let _op = HEAR_START_LOCK.lock().unwrap();
+                drain_pending_drops(&HEAR_DROPS);
                 if job.cancel.load(Ordering::Acquire) {
                     return;
                 }
@@ -596,9 +607,24 @@ fn unmute_hear_test() {
 }
 
 fn stop_hear_test() {
-    // Take under lock and drop outside lock so fade-out doesn't block other callers.
-    let old = HEAR_MONITOR.lock().unwrap().take();
-    drop(old);
+    // Take under lock and hand teardown to a worker under `HEAR_START_LOCK` so the 40 ms
+    // fade-out and Core Audio teardown never block the UI thread, while any subsequent
+    // `start_hear_test` still waits for teardown to complete before reopening hardware.
+    let Some(old) = HEAR_MONITOR.lock().unwrap().take() else {
+        return;
+    };
+    HEAR_DROPS.lock().unwrap().push(old);
+    if std::thread::Builder::new()
+        .name("oto-hear-stop".into())
+        .spawn(|| {
+            let _op = HEAR_START_LOCK.lock().unwrap();
+            drain_pending_drops(&HEAR_DROPS);
+        })
+        .is_err()
+    {
+        let _op = HEAR_START_LOCK.lock().unwrap();
+        drain_pending_drops(&HEAR_DROPS);
+    }
 }
 
 fn set_hear_cleaned(on: bool) {
@@ -1028,5 +1054,29 @@ mod tests {
         let active = AtomicBool::new(false);
         assert!(publish_monitor(&slot, &active, "fresh"));
         assert_eq!(*slot.lock().unwrap(), Some("fresh"));
+    }
+
+    #[test]
+    fn drain_pending_drops_releases_queued_monitors_without_holding_queue_lock() {
+        struct DropRecorder {
+            queue_unlocked: Arc<AtomicBool>,
+            queue: Arc<Mutex<Vec<DropRecorder>>>,
+        }
+        impl Drop for DropRecorder {
+            fn drop(&mut self) {
+                if self.queue.try_lock().is_ok() {
+                    self.queue_unlocked.store(true, Ordering::Release);
+                }
+            }
+        }
+        let queue = Arc::new(Mutex::new(Vec::new()));
+        let queue_unlocked = Arc::new(AtomicBool::new(false));
+        queue.lock().unwrap().push(DropRecorder {
+            queue_unlocked: queue_unlocked.clone(),
+            queue: queue.clone(),
+        });
+        drain_pending_drops(&queue);
+        assert!(queue_unlocked.load(Ordering::Acquire));
+        assert!(queue.lock().unwrap().is_empty());
     }
 }

@@ -360,7 +360,7 @@ impl Engine {
             // Anything pending here is left over from a run that died.
             let _ = restore.set(open_restore(dir.as_deref(), &uids.mic));
         }
-        let (sh, u, tx2) = (shared.clone(), uids.clone(), tx.clone());
+        let (sh, u, tx2, dir2) = (shared.clone(), uids.clone(), tx.clone(), dir.clone());
         let force = opts.force_clients_active;
         let r = restore.clone();
         let inert2 = inert.clone();
@@ -372,7 +372,7 @@ impl Engine {
         });
         let thread = std::thread::Builder::new()
             .name("oto-control".into())
-            .spawn(move || match platform::sys::Backend::new(u, tx2) {
+            .spawn(move || match platform::sys::Backend::new(u, tx2, dir2) {
                 Ok(p) => {
                     let _ = ready_tx.send(Ok(()));
                     control::Control::new(p, initial, force, sh, etx)

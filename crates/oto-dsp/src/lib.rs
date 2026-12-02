@@ -439,7 +439,7 @@ impl Denoiser for Stage {
         self.floor_now = self.floor;
     }
 
-    /// Resets the model too, which may allocate.
+    /// Resets the model and gate state in place without allocating.
     fn reset(&mut self) {
         self.model.reset();
         self.dry.reset();
@@ -454,8 +454,8 @@ impl Denoiser for Stage {
 
 /// The full signal chain: high-pass (80 Hz) → denoise → voice enhancer → limiter (−1 dBFS).
 ///
-/// Mono, 48 kHz, any block size, in place. `process`, `set_enabled`, `set_max_attenuation_db`
-/// and `set_voice_preset` never allocate. Construction and [`reset`](Self::reset) allocate.
+/// Mono, 48 kHz, any block size, in place. `process`, `reset`, `set_enabled`,
+/// `set_max_attenuation_db` and `set_voice_preset` never allocate. Only construction allocates.
 ///
 /// - **High-pass**: 4th-order Butterworth at 80 Hz, zero latency.
 /// - **Denoise**: the model behind a [`FrameAdapter`]. Disabled = dry signal through a matching
@@ -654,8 +654,8 @@ impl Chain {
         self.limiter.process(buf);
     }
 
-    /// Drop state after a device change or a long gap. Allocates (rebuilds model state); call
-    /// off the realtime thread.
+    /// Clears buffered state in place (filters, denoiser, voice enhancer, limiter) without
+    /// allocating, safe to call on the realtime thread (verified by `oto-engine`'s `no_alloc`).
     pub fn reset(&mut self) {
         self.hp.reset();
         self.denoise.reset();
