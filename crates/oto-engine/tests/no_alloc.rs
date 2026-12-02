@@ -154,6 +154,9 @@ impl Path {
             // Voice Isolation's preload mute, on and off.
             40 => s.mute_output.store(true, Relaxed),
             45 => s.mute_output.store(false, Relaxed),
+            // Live monitoring's Cleaned -> Original -> Cleaned toggle (triggers chain.reset()).
+            12 => s.raw_monitor.store(true, Relaxed),
+            18 => s.raw_monitor.store(false, Relaxed),
             _ => {}
         }
         let n = self.block;

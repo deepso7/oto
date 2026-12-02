@@ -145,8 +145,15 @@ fn track(settings: &mut Settings, cmd: &Command) {
 }
 
 /// Reports a started engine to the UI and starts its meter.
-fn announce(engine: &Engine, h: &AppHandle<State>, meter: &Meter, restarted: bool) {
+fn announce(
+    engine: &Engine,
+    preferred_input: Option<&str>,
+    h: &AppHandle<State>,
+    meter: &Meter,
+    restarted: bool,
+) {
     let devices = engine.input_devices();
+    let active_device = engine.resolved_input_device(preferred_input);
     let mode = install_mode(engine);
     h.update(move |s, _| {
         if restarted {
@@ -156,6 +163,7 @@ fn announce(engine: &Engine, h: &AppHandle<State>, meter: &Meter, restarted: boo
         }
         s.set_install_mode(mode);
         s.set_devices(devices);
+        s.set_active_device(active_device);
     });
     let visible = h.clone();
     meter::spawn(Arc::downgrade(&engine.levels()), meter.clone(), move || {
@@ -206,7 +214,7 @@ fn run(
             return;
         }
     };
-    announce(&engine, &h, &meter, false);
+    announce(&engine, settings.input_device.as_deref(), &h, &meter, false);
     let h2 = h.clone();
     h.update(move |s, _| crate::apply_probe(s, probe, &h2));
     let mut running = None;
@@ -216,8 +224,13 @@ fn run(
             // Dropping the engine stops it and restores the default input if Oto changed it.
             Ok(Request::Cmd(Command::Shutdown)) | Err(RecvTimeoutError::Disconnected) => return,
             Ok(Request::Cmd(cmd)) => {
+                let device_changed = matches!(cmd, Command::SetInputDevice(_));
                 track(&mut settings, &cmd);
                 engine.send(cmd);
+                if device_changed {
+                    let active = engine.resolved_input_device(settings.input_device.as_deref());
+                    h.update(move |s, _| s.set_active_device(active));
+                }
             }
             Ok(Request::SystemMic(on)) => {
                 let r = if on {
@@ -227,6 +240,13 @@ fn run(
                 };
                 if let Err(e) = r {
                     h.update(move |s, _| s.system_mic_failed(on, e));
+                } else {
+                    let devices = engine.input_devices();
+                    let active = engine.resolved_input_device(settings.input_device.as_deref());
+                    h.update(move |s, _| {
+                        s.set_devices(devices);
+                        s.set_active_device(active);
+                    });
                 }
             }
             Ok(Request::CommitCandidate(ack)) => {
@@ -247,7 +267,7 @@ fn run(
                     AfterCommit::Restarted(e) => {
                         engine = e;
                         running = None;
-                        announce(&engine, &h, &meter, true);
+                        announce(&engine, settings.input_device.as_deref(), &h, &meter, true);
                     }
                     AfterCommit::Failed(e) => {
                         h.update(move |s, _| s.engine_failed(&e));
@@ -271,15 +291,19 @@ fn run(
         if events.is_empty() {
             continue;
         }
-        let devices = events
-            .contains(&Event::DevicesChanged)
-            .then(|| engine.input_devices());
+        let devices = events.contains(&Event::DevicesChanged).then(|| {
+            (
+                engine.input_devices(),
+                engine.resolved_input_device(settings.input_device.as_deref()),
+            )
+        });
         h.update(move |s, _| {
             for e in events {
                 s.on_event(e);
             }
-            if let Some(d) = devices {
+            if let Some((d, active)) = devices {
                 s.set_devices(d);
+                s.set_active_device(active);
             }
         });
     }

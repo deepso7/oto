@@ -10,7 +10,7 @@ mod ffi;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{self, Relaxed};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Once, OnceLock};
 
@@ -1068,6 +1068,63 @@ static LAST_PHYSICAL_DEFAULT: std::sync::Mutex<Option<String>> = std::sync::Mute
 /// capture, until dropped. Checks `cancel` right before starting hardware IO.
 pub struct MonoRecorder {
     _io: IoProc<MonoCtx>,
+    dev: AudioObjectID,
+    rate_addr: AudioObjectPropertyAddress,
+    rate_ctx: *mut Arc<std::sync::atomic::AtomicBool>,
+}
+
+// `MonoCtx` is `Send` and `IoProc::drop` stops and destroys the Core Audio IO proc before
+// freeing it, so `MonoRecorder` can be moved across threads (just like `Player`).
+unsafe impl Send for MonoRecorder {}
+
+/// Core Audio sample-rate listener callback. Each registration passes its own boxed
+/// `Arc<AtomicBool>` address as `clientData` so input and output registrations on the same
+/// combo device ID never collide under ThinLTO/ICF.
+unsafe extern "C" fn on_rate_change(
+    _obj: AudioObjectID,
+    _n: u32,
+    _addrs: *const AudioObjectPropertyAddress,
+    data: *mut c_void,
+) -> OSStatus {
+    let flag = unsafe { &*(data as *const Arc<std::sync::atomic::AtomicBool>) };
+    flag.store(true, Ordering::Release);
+    0
+}
+
+fn add_rate_listener(
+    dev: AudioObjectID,
+    rate_addr: &AudioObjectPropertyAddress,
+    flag: Arc<std::sync::atomic::AtomicBool>,
+    what: &str,
+) -> Result<*mut Arc<std::sync::atomic::AtomicBool>, String> {
+    use_hal_notification_thread();
+    // Leaked per registration (same pattern as Listener) so a racing HAL notification never
+    // touches freed memory, and each registration gets a unique `clientData` pointer.
+    let ctx = Box::into_raw(Box::new(flag));
+    let st = unsafe {
+        AudioObjectAddPropertyListener(dev, rate_addr, on_rate_change, ctx as *mut c_void)
+    };
+    if st != 0 {
+        // Registration failed, so Core Audio will never invoke `on_rate_change` with `ctx`.
+        unsafe { drop(Box::from_raw(ctx)) };
+        return Err(format!("cannot watch {what} ({})", status_str(st)));
+    }
+    Ok(ctx)
+}
+
+impl Drop for MonoRecorder {
+    fn drop(&mut self) {
+        if !self.rate_ctx.is_null() {
+            unsafe {
+                AudioObjectRemovePropertyListener(
+                    self.dev,
+                    &self.rate_addr,
+                    on_rate_change,
+                    self.rate_ctx as *mut c_void,
+                );
+            }
+        }
+    }
 }
 
 impl MonoRecorder {
@@ -1090,7 +1147,25 @@ impl MonoRecorder {
             return Err("cancelled".into());
         }
         io.start(uid)?;
-        Ok(Self { _io: io })
+        Ok(Self {
+            _io: io,
+            dev,
+            rate_addr: addr(
+                kAudioDevicePropertyNominalSampleRate,
+                kAudioObjectPropertyScopeGlobal,
+            ),
+            rate_ctx: ptr::null_mut(),
+        })
+    }
+
+    /// Sets `flag` if this input device's nominal sample rate changes from now on.
+    pub fn watch_rate(&mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Result<(), String> {
+        if !self.rate_ctx.is_null() {
+            return Ok(());
+        }
+        self.rate_ctx =
+            add_rate_listener(self.dev, &self.rate_addr, flag, "microphone sample rate")?;
+        Ok(())
     }
 }
 
@@ -1130,6 +1205,21 @@ pub fn nominal_rate(uid: &str) -> Option<f64> {
         .filter(|r| r.is_finite() && *r > 0.0)
 }
 
+/// The device's current IO buffer size, in device frames.
+pub fn buffer_frames(uid: &str) -> usize {
+    device_for_uid(uid)
+        .and_then(|d| {
+            get::<u32>(
+                d,
+                kAudioDevicePropertyBufferFrameSize,
+                kAudioObjectPropertyScopeGlobal,
+            )
+            .ok()
+        })
+        .filter(|&n| n > 0)
+        .unwrap_or(256) as usize
+}
+
 fn default_output() -> Result<AudioObjectID, String> {
     get::<AudioObjectID>(
         kAudioObjectSystemObject,
@@ -1148,17 +1238,6 @@ struct PlayCtx {
     f: PlayFn,
     mono: Box<[f32]>,
     rate_changed: Arc<std::sync::atomic::AtomicBool>,
-}
-
-unsafe extern "C" fn on_player_rate_change(
-    _obj: AudioObjectID,
-    _n: u32,
-    _addrs: *const AudioObjectPropertyAddress,
-    data: *mut c_void,
-) -> OSStatus {
-    let flag = unsafe { &*(data as *const std::sync::atomic::AtomicBool) };
-    flag.store(true, Relaxed);
-    0
 }
 
 unsafe extern "C" fn play_proc(
@@ -1215,20 +1294,20 @@ pub struct Player {
     _io: IoProc<PlayCtx>,
     dev: AudioObjectID,
     rate_addr: AudioObjectPropertyAddress,
-    rate_flag_ptr: *const std::sync::atomic::AtomicBool,
+    rate_ctx: *mut Arc<std::sync::atomic::AtomicBool>,
 }
 
 unsafe impl Send for Player {}
 
 impl Drop for Player {
     fn drop(&mut self) {
-        if !self.rate_flag_ptr.is_null() {
+        if !self.rate_ctx.is_null() {
             unsafe {
                 AudioObjectRemovePropertyListener(
                     self.dev,
                     &self.rate_addr,
-                    on_player_rate_change,
-                    self.rate_flag_ptr as *mut c_void,
+                    on_rate_change,
+                    self.rate_ctx as *mut c_void,
                 );
             }
         }
@@ -1236,9 +1315,12 @@ impl Drop for Player {
 }
 
 impl Player {
-    pub fn start<B>(build: B) -> Result<Self, String>
+    pub fn start<B>(
+        rate_changed: Arc<std::sync::atomic::AtomicBool>,
+        build: B,
+    ) -> Result<Self, String>
     where
-        B: FnOnce(f64) -> Result<PlayFn, String>,
+        B: FnOnce(f64, usize) -> Result<PlayFn, String>,
     {
         use_hal_notification_thread();
         let dev = default_output()?;
@@ -1247,13 +1329,15 @@ impl Player {
         if !(rate.is_finite() && rate > 0.0) {
             return Err("cannot read the output device's sample rate".into());
         }
-        let f = build(rate)?;
-        // Verify the device's rate didn't shift while resampling.
-        let now_rate = rate_of(dev);
-        if (now_rate - rate).abs() > 1.0 {
-            return Err("the output device's sample rate changed; try again".into());
-        }
-        let rate_changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let out_frames = get::<u32>(
+            dev,
+            kAudioDevicePropertyBufferFrameSize,
+            kAudioObjectPropertyScopeGlobal,
+        )
+        .ok()
+        .filter(|&n| n > 0)
+        .unwrap_or(256) as usize;
+        let f = build(rate, out_frames)?;
         let ctx = PlayCtx {
             f,
             mono: vec![0.0; MAX_BLOCK].into(),
@@ -1264,25 +1348,25 @@ impl Player {
             kAudioDevicePropertyNominalSampleRate,
             kAudioObjectPropertyScopeGlobal,
         );
-        // Leaked atomic flag (same pattern as Listener) so a racing HAL notification never touches freed memory.
-        let leaked = Box::leak(Box::new(rate_changed));
-        let flag_ptr = Arc::as_ptr(leaked);
-        let registered = unsafe {
-            AudioObjectAddPropertyListener(
-                dev,
-                &rate_addr,
-                on_player_rate_change,
-                flag_ptr as *mut c_void,
-            )
-        } == 0;
+        let rate_ctx = add_rate_listener(
+            dev,
+            &rate_addr,
+            Arc::clone(&rate_changed),
+            "output sample rate",
+        )?;
         let mut player = Self {
             _io: io,
             dev,
             rate_addr,
-            rate_flag_ptr: if registered { flag_ptr } else { ptr::null() },
+            rate_ctx,
         };
         // Construct `Player` before `start` so Drop always removes the listener if starting fails.
         player._io.start("output device")?;
+        // Verify the device's rate didn't shift before the listener was registered or during start.
+        let now_rate = rate_of(dev);
+        if (now_rate - rate).abs() > 1.0 || rate_changed.load(Ordering::Acquire) {
+            return Err("the output device's sample rate changed; try again".into());
+        }
         Ok(player)
     }
 }
