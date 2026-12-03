@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Per-thread fault injection for the update code's fsyncs and exchanges
+# (`update_state::durable::faults`), for oto-app's updater tests. Never enable it in a build that
+# ships.
+test-hooks = []
+
 [dependencies]
 oto-dsp.workspace = true
 rtrb = "0.4"
@@ -16,4 +22,6 @@ serde_json = "1"
 # Linux: the in-process PipeWire backend (Plan 0005). Links the system libpipewire-0.3 (>= 1.0).
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+# AppImage identity by digest in update recovery (update_linux.rs).
+sha2 = "0.11"
 pipewire = { version = "0.10.1", features = ["v1_0_0"] }

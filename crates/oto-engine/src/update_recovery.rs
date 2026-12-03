@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::update_state::{
-    self as us, Nonce, TxControlState, TxPhase, UpdatePaths, UpdateTx, UpdatingLock,
+    self as us, Nonce, ProcId, TxControlState, TxPhase, UpdatePaths, UpdateTx, UpdatingLock,
+    durable,
 };
 
 /// Seconds after the swap by which the candidate must have written `ack-<nonce>-started`.
@@ -38,7 +39,49 @@ pub const STAGING_PREFIX: &str = ".Oto-update-";
 /// to clear before starting its engine.
 pub const WAIT_UPDATE_RELEASE_ARG: &str = "--wait-update-release";
 
+/// Which way an exchange of the installed app goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exchange {
+    /// Staging holds the new build and the target the old one: install the new build.
+    Forward,
+    /// Staging holds the old build and the target the new one: put the old build back.
+    Back,
+}
+
+/// The exchange itself happened but could not be made durable (`fsync` of the directory
+/// failed afterwards): both files and the journal must be kept, and nothing cleaned up, until
+/// recovery has decided by digest which build is where (Plan 0005, Decision 6).
+#[derive(Debug)]
+pub struct UncertainDurability(pub String);
+
+impl std::fmt::Display for UncertainDurability {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the exchange happened but may not be durable: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for UncertainDurability {}
+
+/// An [`UncertainDurability`] error.
+pub fn uncertain_durability(why: impl Into<String>) -> io::Error {
+    io::Error::other(UncertainDurability(why.into()))
+}
+
+/// Whether `e` is an [`UncertainDurability`] error (the exchange happened).
+pub fn is_uncertain_durability(e: &io::Error) -> bool {
+    e.get_ref()
+        .is_some_and(|inner| inner.is::<UncertainDurability>())
+}
+
 /// Everything recovery does outside the state directory.
+///
+/// The defaults of the newer methods are the macOS behaviour (bundle versions from
+/// `Info.plist`, `renamex_np`, `proc_pidpath`); Linux overrides them with digest identity,
+/// `renameat2(RENAME_EXCHANGE)` with re-verification, `/proc` identity and `pidfd` signals.
 pub trait RecoveryOps {
     /// Atomically exchanges two directory entries (`renamex_np(a, b, RENAME_SWAP)`).
     fn swap(&self, a: &Path, b: &Path) -> io::Result<()>;
@@ -61,6 +104,43 @@ pub trait RecoveryOps {
     }
     fn log(&self, msg: &str) {
         eprintln!("oto-update: {msg}");
+    }
+
+    /// Which of the transaction's builds is at `path`: `Some(tx.old_version)`,
+    /// `Some(tx.new_version)`, or anything else (`None`, another version). The default reads the
+    /// bundle version; Linux compares the file's SHA-256 with `tx.old_sha256`/`tx.new_sha256`.
+    fn installed_version(&self, path: &Path, tx: &UpdateTx) -> Option<String> {
+        let _ = tx;
+        self.bundle_version(path)
+    }
+
+    /// Exchanges `tx.staging_path` and `tx.target_path`. Implementations re-verify, right
+    /// before exchanging, that each side is the build `direction` expects. An `Err` for which
+    /// [`is_uncertain_durability`] holds means the exchange did happen.
+    fn exchange(&self, tx: &UpdateTx, direction: Exchange) -> io::Result<()> {
+        let _ = direction;
+        self.swap(&tx.staging_path, &tx.target_path)
+    }
+
+    /// The target already holds the old build during a rollback, but the exchange that put it
+    /// there may not be durable: make it durable before the rollback is recorded as done.
+    /// Called under both locks.
+    fn establish_rollback_durability(&self, tx: &UpdateTx) -> io::Result<()> {
+        let _ = tx;
+        Ok(())
+    }
+
+    /// Whether `who` is a live process running the app installed at `target`.
+    fn runs_from(&self, who: ProcId, target: &Path) -> bool {
+        self.pid_exe(who.pid)
+            .is_some_and(|p| p.starts_with(exe_dir(target)))
+    }
+
+    /// Stops `who` (`SIGTERM`, up to `grace`, `SIGKILL`), but only if it still is that process
+    /// running the app at `target`. True once it is gone.
+    fn terminate_verified(&self, who: ProcId, target: &Path, grace: Duration) -> bool {
+        let _ = target;
+        self.terminate(who.pid, grace)
     }
 }
 
@@ -94,13 +174,122 @@ pub enum RecoveryOutcome {
     /// The old app was put back, but launching it failed; the journal keeps
     /// `relaunch_pending` so a later recovery launches it.
     RelaunchFailed(String),
+    /// The update is committed but the commit or its cleanup could not be made durable (for
+    /// example a directory `fsync` failed): the `committed` journal stays, and with it (on Linux)
+    /// the block on engines, until a later recovery finishes it.
+    CommitPending(String),
 }
 
 impl RecoveryOutcome {
-    /// Whether a normally starting `oto-app` should exit instead of starting its engine.
+    /// Whether a normally starting `oto-app` should exit instead of starting its engine. On
+    /// Linux that includes an unfinished commit: its journal still blocks every engine.
     pub fn startup_should_exit(&self) -> bool {
         matches!(self, Self::Relaunched | Self::RelaunchFailed(_))
+            || (cfg!(target_os = "linux") && matches!(self, Self::CommitPending(_)))
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The two-phase commit
+
+/// Why [`commit_two_phase`] stopped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommitError {
+    /// Recording the commit (journal `committed`, then `tx-<nonce>-state = committed`) failed:
+    /// nothing was cleaned up and the transaction stays unresolved.
+    Record(String),
+    /// The commit is durable, but removing the old build at the staging path durably failed:
+    /// the journal stays so admission stays blocked and recovery retries the cleanup.
+    Cleanup(String),
+}
+
+impl std::fmt::Display for CommitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Record(e) | Self::Cleanup(e) => f.write_str(e),
+        }
+    }
+}
+
+/// The one commit sequence every path uses (the helper, the candidate committing on its own or
+/// taking over a retained journal, and recovery). The caller holds `updating.lock`.
+///
+/// - **Phase A**, the commit: a fresh, fully synced atomic write of the journal in `committed`,
+///   then of `tx-<nonce>-state = committed`. Both are rewritten even if they already say so: on
+///   Linux a writeback error is reported once per open file description, so an earlier failed
+///   directory `fsync` is never taken as settled by a bare second `fsync` that returns `Ok`.
+/// - **Phase B**, ordered cleanup, only after Phase A: the old build at the staging path is
+///   removed and its directory synced first ([`remove_staging_durably`]); only then is the
+///   journal unlinked, last. A failure to sync the state directory after that unlink is only
+///   logged: the commit and the cleanup are durable, and a journal that comes back after power
+///   loss is `committed`, which recovery finishes again.
+///
+/// `tx-<nonce>-state` and the acks stay for the candidate.
+pub fn commit_two_phase(
+    paths: &UpdatePaths,
+    ops: &dyn RecoveryOps,
+    tx: &UpdateTx,
+) -> Result<(), CommitError> {
+    let mut c = tx.clone();
+    c.phase = TxPhase::Committed;
+    us::write_tx(paths, &c)
+        .map_err(|e| CommitError::Record(format!("couldn't record the commit durably: {e}")))?;
+    us::write_tx_state(paths, &tx.nonce, TxControlState::Committed)
+        .map_err(|e| CommitError::Record(format!("couldn't publish the commit durably: {e}")))?;
+    remove_staging_durably(&tx.staging_path).map_err(|e| {
+        CommitError::Cleanup(format!(
+            "couldn't remove the previous version at {} durably: {e}",
+            tx.staging_path.display()
+        ))
+    })?;
+    if let Err(e) = us::remove_durably(&paths.tx_journal()) {
+        ops.log(&format!(
+            "the commit is durable, but removing the journal wasn't confirmed: {e}"
+        ));
+    }
+    let _ = remove_path(&tx.helper_path);
+    Ok(())
+}
+
+/// Removes the old build at `staging` and syncs its directory. If it is already gone (an
+/// earlier attempt removed it but its directory `fsync` failed), the removal's durability is
+/// established on a fresh writeback-error epoch instead: a probe file is created, synced and
+/// unlinked in that directory, which is then synced.
+pub fn remove_staging_durably(staging: &Path) -> io::Result<()> {
+    let dir = staging.parent().unwrap_or(Path::new("."));
+    match fs::symlink_metadata(staging) {
+        Ok(_) => {
+            remove_path(staging)?;
+            durable::sync_dir(dir)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => probe_dir_durability(dir),
+        Err(e) => Err(e),
+    }
+}
+
+/// Creates, syncs and unlinks a probe file in `dir`, then syncs `dir`.
+pub fn probe_dir_durability(dir: &Path) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let probe = dir.join(format!(
+        ".oto-sync-probe-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut o = OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    let f = o.open(&probe)?;
+    let synced = durable::sync_file(&f, &probe);
+    drop(f);
+    let removed = fs::remove_file(&probe);
+    synced?;
+    removed?;
+    durable::sync_dir(dir)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -188,17 +377,34 @@ pub fn remove_state_and_acks(paths: &UpdatePaths, nonce: &Nonce) {
     }
 }
 
-/// The journal's paths must be exactly what a helper writes: an absolute `.app` target, the
-/// staging sibling for this nonce, and the helper copy in the state directory. Anything else is
-/// treated as a corrupt journal, so a tampered journal can never point recovery at other files.
+/// The extension of the installed app: `.app` bundles on macOS, `.AppImage` files on Linux.
+pub const TARGET_EXTENSION: &str = if cfg!(target_os = "linux") {
+    "AppImage"
+} else {
+    "app"
+};
+
+/// The journal's paths must be exactly what a helper writes: an absolute `.app` (macOS) or
+/// non-symlink `.AppImage` (Linux, with both digests recorded) target, the staging sibling for
+/// this nonce, and the helper copy in the state directory. Anything else is treated as a corrupt
+/// journal, so a tampered journal can never point recovery at other files.
 pub fn validate_tx_paths(paths: &UpdatePaths, tx: &UpdateTx) -> Result<(), String> {
     let t = &tx.target_path;
-    let is_app = t.extension().is_some_and(|e| e == "app");
-    if !t.is_absolute() || !is_app || t.parent().is_none() {
+    let ext_ok = t.extension().is_some_and(|e| e == TARGET_EXTENSION);
+    if !t.is_absolute() || !ext_ok || t.parent().is_none() {
         return Err(format!(
-            "target {} is not an absolute .app path",
+            "target {} is not an absolute .{TARGET_EXTENSION} path",
             t.display()
         ));
+    }
+    if cfg!(target_os = "linux") {
+        if fs::symlink_metadata(t).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!("target {} is a symlink", t.display()));
+        }
+        let digest_ok = |d: &Option<String>| d.as_deref().is_some_and(is_sha256_hex);
+        if !digest_ok(&tx.old_sha256) || !digest_ok(&tx.new_sha256) {
+            return Err("the journal lacks the AppImage digests".into());
+        }
     }
     let expected_staging = t
         .parent()
@@ -218,17 +424,34 @@ pub fn validate_tx_paths(paths: &UpdatePaths, tx: &UpdateTx) -> Result<(), Strin
     Ok(())
 }
 
+/// 64 lowercase hex digits.
+pub fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn exe_dir(target: &Path) -> PathBuf {
     target.join("Contents/MacOS")
 }
 
-/// `pid` is alive and runs an executable inside `target`.
-fn pid_runs_from(ops: &dyn RecoveryOps, pid: u32, target: &Path) -> bool {
-    pid != 0
-        && pid != std::process::id()
-        && ops
-            .pid_exe(pid)
-            .is_some_and(|p| p.starts_with(exe_dir(target)))
+/// `who` is another live process running the app at `target`.
+pub fn pid_runs_from(ops: &dyn RecoveryOps, who: ProcId, target: &Path) -> bool {
+    who.pid != 0 && who.pid != std::process::id() && ops.runs_from(who, target)
+}
+
+/// The candidate as recorded: the journal's launch record, else its started ack.
+fn recorded_candidate(paths: &UpdatePaths, tx: &UpdateTx) -> Option<ProcId> {
+    match tx.candidate_pid {
+        Some(pid) => Some(ProcId {
+            pid,
+            start_ticks: tx.candidate_start_ticks,
+        }),
+        None => us::read_ack(paths, &tx.nonce, false).map(|a| ProcId {
+            pid: a.pid,
+            start_ticks: a.start_ticks,
+        }),
+    }
 }
 
 fn is_restored_target(mode: &RecoveryMode, tx: &UpdateTx) -> bool {
@@ -297,19 +520,16 @@ pub fn recover_locked(
             RecoveryOutcome::Resolved
         }
         TxPhase::Committed => {
-            // The helper may have died between the journal's `committed` and publishing it to
-            // the candidate: publish it now. Never delete the candidate's state or acks here.
-            if us::read_tx_state(paths, &tx.nonce) == Some(TxControlState::Active)
-                && let Err(e) = us::write_tx_state(paths, &tx.nonce, TxControlState::Committed)
-            {
-                return RecoveryOutcome::Deferred(format!("couldn't publish the commit: {e}"));
+            // The helper (or candidate) may have died anywhere in the two-phase commit: redo it
+            // from Phase A, which also publishes `committed` to a candidate still waiting. Never
+            // delete the candidate's state or acks here.
+            match commit_two_phase(paths, ops, &tx) {
+                Ok(()) => RecoveryOutcome::Resolved,
+                Err(e) => {
+                    ops.log(&format!("the commit is still unfinished: {e}"));
+                    RecoveryOutcome::CommitPending(e.to_string())
+                }
             }
-            best_effort_remove(ops, &tx.staging_path);
-            if let Err(e) = us::remove_tx(paths) {
-                return RecoveryOutcome::Deferred(format!("couldn't remove the journal: {e}"));
-            }
-            let _ = remove_path(&tx.helper_path);
-            RecoveryOutcome::Resolved
         }
         TxPhase::RolledBack => recover_rolled_back(paths, ops, mode, tx),
         TxPhase::Swapping | TxPhase::Verifying | TxPhase::RollingBack => {
@@ -371,8 +591,8 @@ fn recover_rolled_back(
     match EngineLockGuard::try_acquire(paths) {
         Ok(None) => {
             // Someone runs an engine: only if it is the restored app is the relaunch done.
-            let restored = us::read_lock_holder_pid(paths)
-                .is_some_and(|pid| pid_runs_from(ops, pid, &tx.target_path));
+            let restored = us::read_lock_holder(paths)
+                .is_some_and(|who| pid_runs_from(ops, who, &tx.target_path));
             if restored {
                 finish()
             } else {
@@ -424,8 +644,8 @@ fn recover_unresolved(
         Err(e) => return RecoveryOutcome::Deferred(format!("engine.lock: {e}")),
     };
     // Both locks held from here.
-    let tv = ops.bundle_version(&tx.target_path);
-    let sv = ops.bundle_version(&tx.staging_path);
+    let tv = ops.installed_version(&tx.target_path, &tx);
+    let sv = ops.installed_version(&tx.staging_path, &tx);
     let old = Some(tx.old_version.as_str());
     let new = Some(tx.new_version.as_str());
     match tx.phase {
@@ -440,11 +660,14 @@ fn recover_unresolved(
             }
             if tv.as_deref() == new && sv.as_deref() == old {
                 if us::read_tx_state(paths, &tx.nonce) == Some(TxControlState::Committed) {
-                    best_effort_remove(ops, &tx.staging_path);
-                    remove_state_and_acks(paths, &tx.nonce);
-                    let _ = us::remove_tx(paths);
-                    let _ = remove_path(&tx.helper_path);
-                    return RecoveryOutcome::Resolved;
+                    // Committed, and the candidate is gone: finish the commit.
+                    return match commit_two_phase(paths, ops, &tx) {
+                        Ok(()) => {
+                            remove_state_and_acks(paths, &tx.nonce);
+                            RecoveryOutcome::Resolved
+                        }
+                        Err(e) => RecoveryOutcome::CommitPending(e.to_string()),
+                    };
                 }
                 return roll_back(paths, ops, mode, tx, engine);
             }
@@ -466,11 +689,20 @@ fn recover_unresolved(
         }
         TxPhase::RollingBack => {
             if tv.as_deref() == new && sv.as_deref() == old {
-                if let Err(e) = ops.swap(&tx.staging_path, &tx.target_path) {
+                if let Err(e) = ops.exchange(&tx, Exchange::Back) {
                     return RecoveryOutcome::Deferred(format!("couldn't swap back: {e}"));
                 }
                 ops.register(&tx.target_path);
-            } else if tv.as_deref() != old {
+            } else if tv.as_deref() == old {
+                // The old build is back, but the exchange that put it there may not have been
+                // durable (its directory sync failed, or we died right after it): make it so
+                // before recording the rollback, deleting the staging copy or relaunching.
+                if let Err(e) = ops.establish_rollback_durability(&tx) {
+                    return RecoveryOutcome::Deferred(format!(
+                        "couldn't make the rollback durable: {e}"
+                    ));
+                }
+            } else {
                 return RecoveryOutcome::Deferred(format!(
                     "unexpected bundle versions while rolling back (target {tv:?}, staging {sv:?})"
                 ));
@@ -489,24 +721,28 @@ fn take_over_from_candidate(
     ops: &dyn RecoveryOps,
     tx: &UpdateTx,
 ) -> Result<EngineLockGuard, RecoveryOutcome> {
-    let holder = us::read_lock_holder_pid(paths);
-    let cand = tx
-        .candidate_pid
-        .or_else(|| us::read_ack(paths, &tx.nonce, false).map(|a| a.pid));
-    let verified = tx.phase == TxPhase::Verifying
-        && holder.is_some()
-        && holder == cand
-        && holder.is_some_and(|pid| pid_runs_from(ops, pid, &tx.target_path));
-    let Some(pid) = holder.filter(|_| verified) else {
+    let holder = us::read_lock_holder(paths);
+    let cand = recorded_candidate(paths, tx);
+    let verified = match (holder, cand) {
+        (Some(h), Some(c)) => {
+            tx.phase == TxPhase::Verifying
+                && c.matches(&h)
+                && pid_runs_from(ops, h, &tx.target_path)
+        }
+        _ => false,
+    };
+    let Some(who) = holder.filter(|_| verified) else {
         return Err(RecoveryOutcome::Deferred(
             "engine.lock is held by a process that is not this update's candidate".into(),
         ));
     };
+    let pid = who.pid;
     if us::read_tx_state(paths, &tx.nonce) == Some(TxControlState::Committed) {
-        // Durable already: leave the live candidate alone, finish the helper's cleanup.
-        best_effort_remove(ops, &tx.staging_path);
-        let _ = us::remove_tx(paths);
-        return Err(RecoveryOutcome::Resolved);
+        // Committed already: leave the live candidate alone and finish the commit.
+        return Err(match commit_two_phase(paths, ops, tx) {
+            Ok(()) => RecoveryOutcome::Resolved,
+            Err(e) => RecoveryOutcome::CommitPending(e.to_string()),
+        });
     }
     let now = ops.now();
     let (stage2, commit) = deadlines(tx);
@@ -524,7 +760,7 @@ fn take_over_from_candidate(
     if let Err(e) = us::write_tx_state(paths, &tx.nonce, TxControlState::Revoked) {
         return Err(RecoveryOutcome::Deferred(format!("couldn't revoke: {e}")));
     }
-    ops.terminate(pid, TERMINATE_GRACE);
+    ops.terminate_verified(who, &tx.target_path, TERMINATE_GRACE);
     match EngineLockGuard::acquire_timeout(paths, ENGINE_LOCK_WAIT) {
         Ok(Some(g)) => Ok(g),
         Ok(None) => Err(RecoveryOutcome::Deferred(
@@ -561,17 +797,21 @@ fn roll_back(
     if let Err(e) = us::write_tx_state(paths, &tx.nonce, TxControlState::Revoked) {
         return RecoveryOutcome::Deferred(format!("couldn't revoke: {e}"));
     }
-    if let Some(pid) = tx.candidate_pid
-        && ops.pid_alive(pid)
-        && pid_runs_from(ops, pid, &tx.target_path)
+    if let Some(who) = tx.candidate_pid.map(|pid| ProcId {
+        pid,
+        start_ticks: tx.candidate_start_ticks,
+    }) && ops.pid_alive(who.pid)
+        && pid_runs_from(ops, who, &tx.target_path)
     {
-        ops.terminate(pid, TERMINATE_GRACE);
+        ops.terminate_verified(who, &tx.target_path, TERMINATE_GRACE);
     }
     tx.phase = TxPhase::RollingBack;
     if let Err(e) = us::write_tx(paths, &tx) {
         return RecoveryOutcome::Deferred(format!("couldn't write the journal: {e}"));
     }
-    if let Err(e) = ops.swap(&tx.staging_path, &tx.target_path) {
+    if let Err(e) = ops.exchange(&tx, Exchange::Back) {
+        // Either nothing moved, or the exchange happened without being durable: the journal
+        // (`rolling_back`) and both files stay, and the next recovery decides by identity.
         return RecoveryOutcome::Deferred(format!("couldn't swap back: {e}"));
     }
     ops.register(&tx.target_path);
@@ -606,11 +846,53 @@ fn finish_rollback(
 // ---------------------------------------------------------------------------------------------
 // The real side effects
 
-/// The real [`RecoveryOps`]: `renamex_np`, `LSRegisterURL`, `plutil`, `proc_pidpath`, signals
-/// and `/usr/bin/open -n`.
+/// The real [`RecoveryOps`]: on macOS `renamex_np`, `LSRegisterURL`, `plutil`, `proc_pidpath`,
+/// signals and `/usr/bin/open -n`; on Linux the AppImage operations of
+/// [`crate::update_linux`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemOps;
 
+#[cfg(target_os = "linux")]
+impl RecoveryOps for SystemOps {
+    fn swap(&self, a: &Path, b: &Path) -> io::Result<()> {
+        crate::update_linux::exchange_paths(a, b)
+    }
+    fn register(&self, _app: &Path) {}
+    fn bundle_version(&self, _app: &Path) -> Option<String> {
+        None
+    }
+    fn pid_exe(&self, pid: u32) -> Option<PathBuf> {
+        sys::pid_path(pid)
+    }
+    fn pid_alive(&self, pid: u32) -> bool {
+        sys::pid_alive(pid)
+    }
+    fn terminate(&self, pid: u32, grace: Duration) -> bool {
+        sys::terminate(pid, grace)
+    }
+    fn launch_restored(&self, target: &Path) -> Result<(), String> {
+        crate::update_linux::launch_detached(target, &[WAIT_UPDATE_RELEASE_ARG.as_ref()])
+            .map(|_| ())
+            .map_err(|e| format!("couldn't start {}: {e}", target.display()))
+    }
+    fn installed_version(&self, path: &Path, tx: &UpdateTx) -> Option<String> {
+        crate::update_linux::installed_version(path, tx)
+    }
+    fn exchange(&self, tx: &UpdateTx, direction: Exchange) -> io::Result<()> {
+        crate::update_linux::exchange_tx(tx, direction)
+    }
+    fn establish_rollback_durability(&self, tx: &UpdateTx) -> io::Result<()> {
+        crate::update_linux::repair_rollback(tx)
+    }
+    fn runs_from(&self, who: ProcId, target: &Path) -> bool {
+        crate::update_linux::runs_appimage(who, target)
+    }
+    fn terminate_verified(&self, who: ProcId, target: &Path, grace: Duration) -> bool {
+        crate::update_linux::terminate_verified(who, target, grace)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 impl RecoveryOps for SystemOps {
     fn swap(&self, a: &Path, b: &Path) -> io::Result<()> {
         sys::rename_swap(a, b)
@@ -709,7 +991,9 @@ pub mod sys {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))
     }
 
-    /// `renamex_np(a, b, RENAME_SWAP)`: both must exist; they trade places in one step.
+    /// `renamex_np(a, b, RENAME_SWAP)` (macOS) or `renameat2(a, b, RENAME_EXCHANGE)` (Linux):
+    /// both must exist; they trade places in one step. No re-verification and no directory
+    /// sync: see [`super::RecoveryOps::exchange`].
     pub fn rename_swap(a: &Path, b: &Path) -> io::Result<()> {
         #[cfg(target_os = "macos")]
         {
@@ -721,7 +1005,11 @@ pub mod sys {
                 Err(io::Error::last_os_error())
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            crate::update_linux::rename_exchange(a, b)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = (a, b);
             Err(io::Error::from(io::ErrorKind::Unsupported))
@@ -791,7 +1079,15 @@ pub mod sys {
             let ok = unsafe { ffi::kill(p, 0) == 0 };
             ok || io::Error::last_os_error().raw_os_error() == Some(ffi::EPERM)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            // A zombie has exited: only its parent's wait is missing.
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|s| crate::update_state::parse_stat_state(&s))
+                .is_some_and(|st| st != 'Z' && st != 'X')
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             Path::new(&format!("/proc/{pid}")).exists()
         }
@@ -807,7 +1103,15 @@ pub mod sys {
             // SAFETY: plain kill(2) on a positive pid.
             p > 0 && unsafe { ffi::kill(p, sig) == 0 }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            let Ok(p) = i32::try_from(pid) else {
+                return false;
+            };
+            // SAFETY: plain kill(2) on a positive pid.
+            p > 0 && unsafe { libc::kill(p, sig) == 0 }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = (pid, sig);
             false
@@ -930,7 +1234,7 @@ pub(crate) mod tests {
             fs::create_dir_all(&paths.dir).unwrap();
             fs::create_dir_all(&apps).unwrap();
             let nonce = Nonce::parse("abc").unwrap();
-            let target = apps.join("Oto.app");
+            let target = apps.join(format!("Oto.{TARGET_EXTENSION}"));
             let tx = UpdateTx {
                 nonce: nonce.clone(),
                 phase,
@@ -945,6 +1249,9 @@ pub(crate) mod tests {
                 helper_path: paths.update_helper(&nonce),
                 candidate_pid: None,
                 relaunch_pending: false,
+                old_sha256: Some("a".repeat(64)),
+                new_sha256: Some("b".repeat(64)),
+                candidate_start_ticks: None,
             };
             fs::write(&tx.helper_path, "helper").unwrap();
             us::write_tx(&paths, &tx).unwrap();
@@ -1000,13 +1307,14 @@ pub(crate) mod tests {
                     nonce: self.nonce.clone(),
                     pid,
                     ready_at: ready.then_some(1),
+                    start_ticks: None,
                 },
             )
             .unwrap();
         }
     }
 
-    fn manual(w: &World, ops: &FakeOps) -> RecoveryOutcome {
+    fn manual(w: &World, ops: &dyn RecoveryOps) -> RecoveryOutcome {
         recover(&w.paths, ops, &RecoveryMode::Manual)
     }
 
@@ -1338,6 +1646,176 @@ pub(crate) mod tests {
         drop(g);
         assert!(EngineLockGuard::try_acquire(&w.paths).unwrap().is_some());
         let _ = w.apps;
+    }
+
+    #[test]
+    fn a_commit_whose_record_cannot_be_made_durable_stays_unresolved() {
+        use crate::update_state::durable::{Op, faults};
+        let w = World::new(TxPhase::Committed);
+        w.bundles(Some("1.1.0"), Some("1.0.0"));
+        us::write_tx_state(&w.paths, &w.nonce, TxControlState::Active).unwrap();
+        let ops = FakeOps::default();
+        // Phase A: the state directory's sync fails.
+        let dir = w.paths.dir.clone();
+        let g = faults::inject(move |op, p| (op == Op::DirSync && p == dir).then(faults::eio));
+        let out = manual(&w, &ops);
+        drop(g);
+        assert!(matches!(out, RecoveryOutcome::CommitPending(ref e) if e.contains("durably")));
+        assert_eq!(out.startup_should_exit(), cfg!(target_os = "linux"));
+        // Nothing was cleaned up: the old build and the journal stay.
+        assert!(w.tx.staging_path.exists());
+        assert_eq!(w.journal().unwrap().phase, TxPhase::Committed);
+        if cfg!(target_os = "linux") {
+            assert!(us::update_blocked(&w.paths).is_some());
+        }
+        // Next time it goes through.
+        assert_eq!(manual(&w, &ops), RecoveryOutcome::Resolved);
+        assert!(!w.tx.staging_path.exists());
+        assert!(w.journal().is_none());
+        assert_eq!(us::update_blocked(&w.paths), None);
+        assert_eq!(w.state(), Some(TxControlState::Committed));
+    }
+
+    #[test]
+    fn staging_cleanup_must_be_durable_before_the_journal_goes() {
+        use crate::update_state::durable::{Op, faults};
+        let w = World::new(TxPhase::Committed);
+        w.bundles(Some("1.1.0"), Some("1.0.0"));
+        let ops = FakeOps::default();
+        // Phase B: the staging directory's sync fails after the old build was removed.
+        let apps = w.apps.clone();
+        let g = faults::inject(move |op, p| (op == Op::DirSync && p == apps).then(faults::eio));
+        let out = manual(&w, &ops);
+        drop(g);
+        assert!(
+            matches!(out, RecoveryOutcome::CommitPending(ref e) if e.contains("previous version"))
+        );
+        assert!(!w.tx.staging_path.exists());
+        // The journal stays, so admission stays blocked (Linux) and recovery retries.
+        assert_eq!(w.journal().unwrap().phase, TxPhase::Committed);
+        // The retry finds the staging path gone (ENOENT) and must not trust a bare second sync:
+        // it probes the folder on a fresh writeback epoch (create, sync, unlink, sync).
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let s2 = seen.clone();
+        let g = faults::inject(move |op, p| {
+            s2.borrow_mut().push((op, p.to_path_buf()));
+            None
+        });
+        assert_eq!(manual(&w, &ops), RecoveryOutcome::Resolved);
+        drop(g);
+        let seen = seen.borrow();
+        let probe = seen.iter().position(|(op, p)| {
+            *op == Op::FileSync
+                && p.parent() == Some(w.apps.as_path())
+                && p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".oto-sync-probe-")
+        });
+        let apps_sync = seen
+            .iter()
+            .rposition(|(op, p)| *op == Op::DirSync && p == &w.apps);
+        let journal_gone = seen
+            .iter()
+            .rposition(|(op, p)| *op == Op::DirSync && p == &w.paths.dir);
+        assert!(probe.is_some(), "{seen:?}");
+        assert!(probe < apps_sync && apps_sync < journal_gone, "{seen:?}");
+        assert!(w.journal().is_none());
+        // No probe file is left behind.
+        assert!(
+            fs::read_dir(&w.apps).unwrap().all(|e| !e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("probe"))
+        );
+    }
+
+    #[test]
+    fn a_rollback_found_done_is_made_durable_first() {
+        #[derive(Default)]
+        struct Repairing {
+            inner: FakeOps,
+            repairs: Cell<u32>,
+            fail: Cell<bool>,
+        }
+        impl RecoveryOps for Repairing {
+            fn swap(&self, a: &Path, b: &Path) -> io::Result<()> {
+                self.inner.swap(a, b)
+            }
+            fn register(&self, app: &Path) {
+                self.inner.register(app)
+            }
+            fn bundle_version(&self, app: &Path) -> Option<String> {
+                self.inner.bundle_version(app)
+            }
+            fn pid_exe(&self, pid: u32) -> Option<PathBuf> {
+                self.inner.pid_exe(pid)
+            }
+            fn pid_alive(&self, pid: u32) -> bool {
+                self.inner.pid_alive(pid)
+            }
+            fn terminate(&self, pid: u32, g: Duration) -> bool {
+                self.inner.terminate(pid, g)
+            }
+            fn launch_restored(&self, t: &Path) -> Result<(), String> {
+                self.inner.launch_restored(t)
+            }
+            fn log(&self, _: &str) {}
+            fn establish_rollback_durability(&self, _: &UpdateTx) -> io::Result<()> {
+                self.repairs.set(self.repairs.get() + 1);
+                if self.fail.get() {
+                    Err(io::Error::other("EIO"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        // Rolling back, target already old (the reverse exchange may not be durable).
+        let w = World::new(TxPhase::RollingBack);
+        w.bundles(Some("1.0.0"), Some("1.1.0"));
+        let ops = Repairing::default();
+        ops.fail.set(true);
+        assert!(matches!(manual(&w, &ops), RecoveryOutcome::Deferred(_)));
+        // Nothing recorded, deleted or launched before the repair succeeds.
+        assert_eq!(w.journal().unwrap().phase, TxPhase::RollingBack);
+        assert!(w.tx.staging_path.exists());
+        assert!(ops.inner.launched.borrow().is_empty());
+        ops.fail.set(false);
+        assert_eq!(manual(&w, &ops), RecoveryOutcome::Relaunched);
+        assert_eq!(ops.repairs.get(), 2);
+        assert!(!w.tx.staging_path.exists());
+        // A rollback that still has to exchange needs no repair (the exchange syncs).
+        let w = World::new(TxPhase::RollingBack);
+        w.bundles(Some("1.1.0"), Some("1.0.0"));
+        let ops = Repairing::default();
+        assert_eq!(manual(&w, &ops), RecoveryOutcome::Relaunched);
+        assert_eq!(ops.repairs.get(), 0);
+    }
+
+    #[test]
+    fn uncertain_durability_is_recognized() {
+        let e = uncertain_durability("fsync: EIO");
+        assert!(is_uncertain_durability(&e));
+        assert!(e.to_string().contains("may not be durable"));
+        assert!(!is_uncertain_durability(&io::Error::other("x")));
+    }
+
+    #[test]
+    fn linux_journals_need_an_appimage_target_and_digests() {
+        let mut w = World::new(TxPhase::Prepared);
+        validate_tx_paths(&w.paths, &w.tx).unwrap();
+        if cfg!(target_os = "linux") {
+            w.tx.old_sha256 = None;
+            assert!(validate_tx_paths(&w.paths, &w.tx).is_err());
+            w.tx.old_sha256 = Some("A".repeat(64));
+            assert!(validate_tx_paths(&w.paths, &w.tx).is_err());
+            w.tx.old_sha256 = Some("a".repeat(64));
+            let real = w.apps.join("real.AppImage");
+            fs::write(&real, "x").unwrap();
+            std::os::unix::fs::symlink(&real, &w.tx.target_path).unwrap();
+            assert!(validate_tx_paths(&w.paths, &w.tx).is_err());
+        }
     }
 
     #[cfg(target_os = "macos")]

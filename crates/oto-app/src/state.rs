@@ -307,9 +307,19 @@ pub fn install_mode_note(mode: &InstallMode) -> Option<&'static str> {
         InstallMode::NotifyOnly(NotifyReason::NotInApplications) => {
             Some("Move Oto to Applications for automatic updates.")
         }
-        InstallMode::NotifyOnly(_) => Some("Download the installer to update Oto."),
+        InstallMode::NotifyOnly(NotifyReason::PackageManaged) => {
+            Some("Update Oto with your package manager.")
+        }
+        InstallMode::NotifyOnly(_) => Some(if cfg!(target_os = "linux") {
+            "Download the new version to update Oto."
+        } else {
+            "Download the installer to update Oto."
+        }),
         InstallMode::Unsupported(UnsupportedReason::DevBuild) => {
             Some("This development build doesn\u{2019}t update itself.")
+        }
+        InstallMode::Unsupported(UnsupportedReason::Disabled) => {
+            Some("Update checks are turned off in this build.")
         }
     }
 }
@@ -3355,8 +3365,26 @@ mod tests {
             install_mode_note(&InstallMode::NotifyOnly(
                 NotifyReason::RequiresManualInstall
             )),
-            Some("Download the installer to update Oto.")
+            Some(if cfg!(target_os = "linux") {
+                "Download the new version to update Oto."
+            } else {
+                "Download the installer to update Oto."
+            })
         );
+        assert_eq!(
+            install_mode_note(&InstallMode::NotifyOnly(NotifyReason::PackageManaged)),
+            Some("Update Oto with your package manager.")
+        );
+        assert_eq!(
+            install_mode_note(&InstallMode::Unsupported(UnsupportedReason::Disabled)),
+            Some("Update checks are turned off in this build.")
+        );
+        // Disabled checks never run on their own.
+        assert!(!update_check_due(
+            &Prefs::default(),
+            &InstallMode::Unsupported(UnsupportedReason::Disabled),
+            u64::MAX
+        ));
     }
 
     #[test]

@@ -565,6 +565,14 @@ fn recover_message(out: oto_engine::update_recovery::RecoveryOutcome) -> Result<
             "The previous version of Oto was put back, but couldn't be reopened ({e}). Open Oto \
              yourself."
         )),
+        R::CommitPending(e) => Err(format!(
+            "The update to the new version is committed, but finishing it failed: {e}. Oto \
+             stays stopped until it is finished; run `oto recover-update` again once the disk \
+             problem is fixed.{}",
+            oto_engine::update_state::updater_log_path()
+                .map(|p| format!(" Details: {}", p.display()))
+                .unwrap_or_default()
+        )),
     }
 }
 
@@ -1750,6 +1758,9 @@ mod tests {
         assert_eq!(args("recover-update").unwrap().0, Cmd::RecoverUpdate);
         assert!(args("recover-update --json").is_err());
         assert!(recover_message(R::NoTransaction).is_ok());
+        let e = recover_message(R::CommitPending("fsync(/x): EIO".into())).unwrap_err();
+        assert!(e.contains("fsync(/x): EIO"), "{e}");
+        assert!(e.contains("updater.log"), "{e}");
         assert!(recover_message(R::Resolved).is_ok());
         assert!(recover_message(R::Relaunched).is_ok());
         assert!(recover_message(R::HelperRunning).is_err());

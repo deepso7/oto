@@ -7,9 +7,19 @@
 //! enforces the byte cap on each chunk as it arrives, so an oversized or endless response is
 //! cut off early. Requests carry `User-Agent: Oto/<version>` and nothing that identifies the
 //! machine or user.
+//!
+//! On Linux it is `ureq` 3 over `rustls` (ring provider) trusting the system's roots through
+//! `rustls-platform-verifier`, with the same invariants: `ureq` follows no redirects itself and
+//! keeps no cookies; [`transfer`] validates every hop, counts them, caps the body as it streams,
+//! and bounds connect, idle and total time, checking the cancel flag between chunks.
+
+// Built without the `updater` feature (distro packages), Linux has no transport: the shared
+// bookkeeping below is then only used by the tests.
+#![cfg_attr(all(target_os = "linux", not(feature = "updater")), allow(dead_code))]
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
+use std::sync::mpsc;
 use std::time::Duration;
 
 /// Connect/request and whole-request timeout for `update.json`.
@@ -58,23 +68,28 @@ pub fn system_transport() -> Box<dyn Transport> {
     {
         Box::new(UrlSessionTransport)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(target_os = "linux", feature = "updater"))]
+    {
+        Box::new(UreqTransport::new())
+    }
+    #[cfg(not(any(target_os = "macos", all(target_os = "linux", feature = "updater"))))]
     {
         Box::new(UnsupportedTransport)
     }
 }
 
 /// Where the received bytes go.
-enum Sink {
+pub(crate) enum Sink {
     Memory(Vec<u8>),
     File(std::fs::File),
 }
 
 /// Transfer bookkeeping shared by the delegate (on the session's queue) and the waiting caller.
-struct Progress {
+pub(crate) struct Progress {
     sink: Sink,
     max_bytes: u64,
     received: u64,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     hops: usize,
     /// The first error; later ones are ignored.
     error: Option<String>,
@@ -100,6 +115,7 @@ impl Progress {
     }
 
     /// Redirect hop to `url`: true if it may be followed.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn redirect(&mut self, url: Option<&str>) -> bool {
         self.hops += 1;
         if self.hops > oto_sign::manifest::MAX_REDIRECTS {
@@ -172,10 +188,10 @@ impl Progress {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", feature = "updater"))))]
 pub struct UnsupportedTransport;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", feature = "updater"))))]
 impl Transport for UnsupportedTransport {
     fn get_bytes(&self, _: &str, _: usize, _: &AtomicBool) -> Result<Vec<u8>, String> {
         Err("Checking for updates isn't supported on this platform yet.".into())
@@ -195,6 +211,422 @@ impl Transport for UnsupportedTransport {
 
 #[cfg(target_os = "macos")]
 pub use macos::UrlSessionTransport;
+
+// ---------------------------------------------------------------------------------------------
+// Redirects, caps, timeouts and cancellation over any one-request fetcher (Linux)
+
+/// One HTTP response, with no redirect followed.
+#[cfg_attr(not(all(target_os = "linux", feature = "updater")), allow(dead_code))]
+pub(crate) struct Response {
+    pub status: u16,
+    /// The `Location` header, for a redirect.
+    pub location: Option<String>,
+    /// The `Content-Length` header, if any.
+    pub content_length: Option<u64>,
+    pub body: Box<dyn std::io::Read + Send>,
+}
+
+/// Makes one GET request to an already validated `https://` URL, following no redirects and
+/// sending no cookies or credentials. [`transfer`] does everything else.
+#[cfg_attr(not(all(target_os = "linux", feature = "updater")), allow(dead_code))]
+pub(crate) trait Fetch: Send + Sync {
+    fn open(&self, url: &str) -> Result<Response, String>;
+}
+
+/// Bounds of one transfer.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(all(target_os = "linux", feature = "updater")), allow(dead_code))]
+pub(crate) struct Limits {
+    pub max_bytes: u64,
+    /// No byte (or response) for this long fails the transfer.
+    pub idle: Duration,
+    /// The whole transfer, redirects included.
+    pub total: Duration,
+}
+
+/// What the request worker reports.
+enum Msg {
+    /// A `200` response announcing this length.
+    Head(Option<u64>),
+    Chunk(Vec<u8>),
+    Done,
+    Failed(String),
+}
+
+/// Resolves a `Location` against the URL that answered with it (absolute, scheme-relative,
+/// absolute-path or relative-path references). The result is validated by the caller.
+#[cfg_attr(not(all(target_os = "linux", feature = "updater")), allow(dead_code))]
+pub(crate) fn resolve_location(base: &str, location: &str) -> String {
+    if location.contains("://") {
+        return location.to_owned();
+    }
+    let scheme_end = base.find("://").map_or(0, |i| i + 3);
+    if let Some(rest) = location.strip_prefix("//") {
+        return format!("{}{rest}", &base[..scheme_end]);
+    }
+    let authority_end = base[scheme_end..]
+        .find(['/', '?', '#'])
+        .map_or(base.len(), |i| scheme_end + i);
+    if location.starts_with('/') {
+        return format!("{}{location}", &base[..authority_end]);
+    }
+    let path_end = base[authority_end..]
+        .find(['?', '#'])
+        .map_or(base.len(), |i| authority_end + i);
+    let dir_end = base[authority_end..path_end]
+        .rfind('/')
+        .map_or(authority_end, |i| authority_end + i);
+    format!("{}/{location}", &base[..dir_end])
+}
+
+/// Follows up to [`oto_sign::manifest::MAX_REDIRECTS`] redirects, validating every hop with
+/// [`oto_sign::manifest::validate_redirect_url`] before requesting it, then streams the `200`
+/// body to `tx`.
+fn request_worker(fetch: &dyn Fetch, first: &str, max_bytes: u64, tx: &mpsc::SyncSender<Msg>) {
+    let mut url = first.to_owned();
+    let mut hops = 0;
+    let fail = |e: String| {
+        let _ = tx.send(Msg::Failed(e));
+    };
+    let mut resp = loop {
+        let r = match fetch.open(&url) {
+            Ok(r) => r,
+            Err(e) => return fail(e),
+        };
+        if !matches!(r.status, 301 | 302 | 303 | 307 | 308) {
+            break r;
+        }
+        hops += 1;
+        if hops > oto_sign::manifest::MAX_REDIRECTS {
+            return fail("Too many redirects.".into());
+        }
+        let Some(loc) = r.location else {
+            return fail("Refused a redirect without a URL.".into());
+        };
+        let next = resolve_location(&url, &loc);
+        if let Err(e) = oto_sign::manifest::validate_redirect_url(&next) {
+            return fail(format!("Refused a redirect: {e}"));
+        }
+        url = next;
+    };
+    if resp.status != 200 {
+        return fail(format!("The server answered HTTP {}.", resp.status));
+    }
+    if resp.content_length.is_some_and(|n| n > max_bytes) {
+        return fail("The download is larger than expected.".into());
+    }
+    if tx.send(Msg::Head(resp.content_length)).is_err() {
+        return;
+    }
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut got = 0u64;
+    loop {
+        match resp.body.read(&mut buf) {
+            Ok(0) => {
+                let _ = tx.send(Msg::Done);
+                return;
+            }
+            Ok(n) => {
+                got += n as u64;
+                // Never read (much) past the cap, even if the caller is slow to notice.
+                if got > max_bytes {
+                    return fail("The download is larger than expected.".into());
+                }
+                if tx.send(Msg::Chunk(buf[..n].to_vec())).is_err() {
+                    return;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return fail(format!("The download failed: {e}")),
+        }
+    }
+}
+
+/// Runs one GET of `url` (validated first) through `fetch` into `sink`. The request runs on a
+/// worker thread; this thread enforces the byte cap per chunk, the idle and total timeouts, and
+/// checks `cancel` between chunks and at least every 100 ms, so cancelling or a stalled server
+/// never blocks the caller beyond that. A worker left behind ends at its own timeouts.
+#[cfg_attr(not(all(target_os = "linux", feature = "updater")), allow(dead_code))]
+pub(crate) fn transfer(
+    fetch: std::sync::Arc<dyn Fetch>,
+    url: &str,
+    sink: Sink,
+    limits: Limits,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(u64),
+) -> Result<Progress, String> {
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+    oto_sign::manifest::validate_redirect_url(url)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CANCELLED.into());
+    }
+    let (tx, rx) = mpsc::sync_channel(8);
+    let first = url.to_owned();
+    let max = limits.max_bytes;
+    std::thread::Builder::new()
+        .name("oto-update-http".into())
+        .spawn(move || request_worker(&*fetch, &first, max, &tx))
+        .map_err(|e| format!("Couldn't start the download: {e}"))?;
+    let mut p = Progress::new(sink, limits.max_bytes);
+    let start = Instant::now();
+    let mut last = start;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED.into());
+        }
+        let now = Instant::now();
+        if now.duration_since(start) >= limits.total || now.duration_since(last) >= limits.idle {
+            return Err("The download timed out.".into());
+        }
+        let wait = Duration::from_millis(100)
+            .min(limits.total.saturating_sub(now.duration_since(start)))
+            .min(limits.idle.saturating_sub(now.duration_since(last)));
+        match rx.recv_timeout(wait) {
+            Ok(Msg::Head(len)) => {
+                let len = len.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
+                if !p.response(Some(200), len) {
+                    return Err(p.error.take().unwrap_or_default());
+                }
+                last = Instant::now();
+            }
+            Ok(Msg::Chunk(c)) => {
+                if !p.data(&c) {
+                    return Err(p.error.take().unwrap_or_default());
+                }
+                last = Instant::now();
+                on_progress(p.received);
+            }
+            Ok(Msg::Done) => {
+                p.complete(None);
+                on_progress(p.received);
+                return Ok(p);
+            }
+            Ok(Msg::Failed(e)) => return Err(e),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("The connection closed unexpectedly.".into());
+            }
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "updater"))]
+pub use linux::UreqTransport;
+
+#[cfg(all(target_os = "linux", feature = "updater"))]
+mod linux {
+    use super::{
+        ARCHIVE_IDLE_TIMEOUT, ARCHIVE_TIMEOUT, Fetch, Limits, MANIFEST_TIMEOUT, Response, Sink,
+        Transport, transfer, user_agent,
+    };
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    /// Connecting (DNS included) may take this long.
+    pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+    /// One `ureq` agent per transfer: HTTPS only, no redirects followed (the caller validates
+    /// each hop), no cookies (the `cookies` feature is off), no credentials (URLs with userinfo
+    /// are refused before any request), `rustls` with the ring provider and the system's roots.
+    pub(crate) struct UreqFetch {
+        agent: ureq::Agent,
+    }
+
+    impl UreqFetch {
+        pub fn new(idle: Duration, total: Duration) -> Self {
+            use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+            // Plan 0005 pins the ring provider (no aws-lc C build). rustls 0.23.48 deprecates its
+            // constructor only for lacking post-quantum key exchange, which these downloads don't
+            // rely on: every byte is checked against the Ed25519-signed manifest anyway.
+            #[allow(deprecated)]
+            let provider = rustls::crypto::ring::default_provider();
+            let tls = TlsConfig::builder()
+                .provider(TlsProvider::Rustls)
+                .root_certs(RootCerts::PlatformVerifier)
+                .unversioned_rustls_crypto_provider(Arc::new(provider))
+                .build();
+            let config = ureq::Agent::config_builder()
+                .https_only(true)
+                .max_redirects(0)
+                .max_redirects_will_error(false)
+                .save_redirect_history(false)
+                .http_status_as_error(false)
+                .user_agent(user_agent())
+                .timeout_resolve(Some(CONNECT_TIMEOUT))
+                .timeout_connect(Some(CONNECT_TIMEOUT))
+                .timeout_send_request(Some(idle))
+                .timeout_recv_response(Some(idle))
+                .timeout_global(Some(total))
+                .tls_config(tls)
+                .build();
+            Self {
+                agent: config.new_agent(),
+            }
+        }
+
+        #[cfg(test)]
+        pub fn config(&self) -> &ureq::config::Config {
+            self.agent.config()
+        }
+    }
+
+    impl Fetch for UreqFetch {
+        fn open(&self, url: &str) -> Result<Response, String> {
+            oto_sign::manifest::validate_redirect_url(url)?;
+            let resp = self
+                .agent
+                .get(url)
+                .call()
+                .map_err(|e| format!("Couldn't reach the update server: {e}"))?;
+            let status = resp.status().as_u16();
+            let header = |name: &str| {
+                resp.headers()
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned)
+            };
+            let location = header("location");
+            let content_length = header("content-length").and_then(|v| v.trim().parse().ok());
+            let body = Box::new(resp.into_body().into_reader());
+            Ok(Response {
+                status,
+                location,
+                content_length,
+                body,
+            })
+        }
+    }
+
+    /// The Linux [`Transport`].
+    pub struct UreqTransport {
+        manifest: Arc<dyn Fetch>,
+        archive: Arc<dyn Fetch>,
+    }
+
+    impl UreqTransport {
+        pub fn new() -> Self {
+            Self {
+                manifest: Arc::new(UreqFetch::new(MANIFEST_TIMEOUT, MANIFEST_TIMEOUT)),
+                archive: Arc::new(UreqFetch::new(ARCHIVE_IDLE_TIMEOUT, ARCHIVE_TIMEOUT)),
+            }
+        }
+    }
+
+    impl Transport for UreqTransport {
+        fn get_bytes(
+            &self,
+            url: &str,
+            max_bytes: usize,
+            cancel: &AtomicBool,
+        ) -> Result<Vec<u8>, String> {
+            let p = transfer(
+                self.manifest.clone(),
+                url,
+                Sink::Memory(Vec::new()),
+                Limits {
+                    max_bytes: max_bytes as u64,
+                    idle: MANIFEST_TIMEOUT,
+                    total: MANIFEST_TIMEOUT,
+                },
+                cancel,
+                &mut |_| {},
+            )?;
+            match p.sink {
+                Sink::Memory(v) => Ok(v),
+                Sink::File(_) => unreachable!(),
+            }
+        }
+
+        fn download_file(
+            &self,
+            url: &str,
+            dest: &Path,
+            expected_size: u64,
+            max_bytes: u64,
+            cancel: &AtomicBool,
+            on_progress: &mut dyn FnMut(u64, u64),
+        ) -> Result<(), String> {
+            super::download_with(
+                self.archive.clone(),
+                url,
+                dest,
+                expected_size,
+                Limits {
+                    max_bytes: max_bytes.min(expected_size),
+                    idle: ARCHIVE_IDLE_TIMEOUT,
+                    total: ARCHIVE_TIMEOUT,
+                },
+                cancel,
+                on_progress,
+            )
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_real_transport_refuses_insecure_urls_before_connecting() {
+            let t = UreqTransport::new();
+            let no = AtomicBool::new(false);
+            for url in [
+                "http://github.com/x",
+                "https://a@github.com/x",
+                "https://a:b@github.com/x",
+                "https://github.com:8443/x",
+                "https://github.com:80/x",
+                "ftp://x/y",
+                "file:///etc/passwd",
+            ] {
+                let e = t.get_bytes(url, 10, &no).unwrap_err();
+                assert!(!e.contains("reach"), "{url}: {e}");
+            }
+            // Fetch itself refuses too, whoever calls it.
+            let f = UreqFetch::new(Duration::from_secs(1), Duration::from_secs(1));
+            assert!(f.open("http://github.com/").is_err());
+        }
+
+        #[test]
+        fn the_agent_follows_nothing_and_keeps_its_bounds() {
+            let f = UreqFetch::new(Duration::from_secs(7), Duration::from_secs(9));
+            let c = f.config();
+            assert!(c.https_only());
+            assert_eq!(c.max_redirects(), 0);
+            assert!(!c.max_redirects_will_error());
+            assert!(!c.http_status_as_error());
+            assert_eq!(c.timeouts().connect, Some(CONNECT_TIMEOUT));
+            assert_eq!(c.timeouts().recv_response, Some(Duration::from_secs(7)));
+            assert_eq!(c.timeouts().global, Some(Duration::from_secs(9)));
+        }
+    }
+}
+
+/// Streams `url` into a new private file `dest` through [`transfer`]; fails, removing `dest`,
+/// unless exactly `expected_size` bytes arrive.
+#[cfg_attr(not(all(target_os = "linux", feature = "updater")), allow(dead_code))]
+pub(crate) fn download_with(
+    fetch: std::sync::Arc<dyn Fetch>,
+    url: &str,
+    dest: &Path,
+    expected_size: u64,
+    limits: Limits,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<(), String> {
+    let file = create_private_file(dest)?;
+    let res = transfer(fetch, url, Sink::File(file), limits, cancel, &mut |n| {
+        on_progress(n, expected_size)
+    })
+    .and_then(|p| finish_file(p.sink, p.received, expected_size));
+    if res.is_err() {
+        let _ = std::fs::remove_file(dest);
+    }
+    res
+}
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -661,6 +1093,387 @@ pub(crate) mod tests {
         assert!(finish_file(Sink::File(f), 3, 4).is_err());
         assert!(finish_file(Sink::Memory(vec![]), 4, 4).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- transfer(): redirects, caps, timeouts and cancellation over a scripted fetcher ---
+
+    /// A body that yields `chunks` one by one, sleeping `delay` before each.
+    struct SlowBody {
+        chunks: std::collections::VecDeque<Vec<u8>>,
+        delay: Duration,
+    }
+
+    impl std::io::Read for SlowBody {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            std::thread::sleep(self.delay);
+            match self.chunks.pop_front() {
+                None => Ok(0),
+                Some(c) => {
+                    let n = c.len().min(buf.len());
+                    buf[..n].copy_from_slice(&c[..n]);
+                    if n < c.len() {
+                        self.chunks.push_front(c[n..].to_vec());
+                    }
+                    Ok(n)
+                }
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    enum Scripted {
+        Redirect(Option<&'static str>, u16),
+        Ok {
+            chunks: Vec<Vec<u8>>,
+            delay: Duration,
+            announce: bool,
+        },
+        Status(u16),
+        Hang(Duration),
+    }
+
+    #[derive(Default)]
+    struct ScriptedFetch {
+        routes: Mutex<HashMap<String, Scripted>>,
+        opened: Mutex<Vec<String>>,
+    }
+
+    impl ScriptedFetch {
+        fn route(self, url: &str, r: Scripted) -> Self {
+            self.routes.lock().unwrap().insert(url.into(), r);
+            self
+        }
+        fn ok(self, url: &str, body: &[u8]) -> Self {
+            self.route(
+                url,
+                Scripted::Ok {
+                    chunks: body.chunks(4).map(<[u8]>::to_vec).collect(),
+                    delay: Duration::ZERO,
+                    announce: true,
+                },
+            )
+        }
+    }
+
+    impl Fetch for ScriptedFetch {
+        fn open(&self, url: &str) -> Result<Response, String> {
+            // The worker only ever asks for validated URLs.
+            oto_sign::manifest::validate_redirect_url(url).expect("validated before fetching");
+            self.opened.lock().unwrap().push(url.into());
+            let r = self.routes.lock().unwrap().get(url).cloned();
+            let empty = || Box::new(std::io::empty()) as Box<dyn std::io::Read + Send>;
+            Ok(match r {
+                None => Response {
+                    status: 404,
+                    location: None,
+                    content_length: None,
+                    body: empty(),
+                },
+                Some(Scripted::Redirect(loc, status)) => Response {
+                    status,
+                    location: loc.map(str::to_owned),
+                    content_length: None,
+                    body: empty(),
+                },
+                Some(Scripted::Status(status)) => Response {
+                    status,
+                    location: None,
+                    content_length: None,
+                    body: empty(),
+                },
+                Some(Scripted::Hang(d)) => {
+                    std::thread::sleep(d);
+                    return Err("hung".into());
+                }
+                Some(Scripted::Ok {
+                    chunks,
+                    delay,
+                    announce,
+                }) => Response {
+                    status: 200,
+                    location: None,
+                    content_length: announce.then(|| chunks.iter().map(|c| c.len() as u64).sum()),
+                    body: Box::new(SlowBody {
+                        chunks: chunks.into(),
+                        delay,
+                    }),
+                },
+            })
+        }
+    }
+
+    const LIMITS: Limits = Limits {
+        max_bytes: 1000,
+        idle: Duration::from_secs(5),
+        total: Duration::from_secs(10),
+    };
+
+    fn get(f: ScriptedFetch, url: &str, limits: Limits) -> (Result<Vec<u8>, String>, Vec<String>) {
+        let f = std::sync::Arc::new(f);
+        let no = AtomicBool::new(false);
+        let r = transfer(
+            f.clone(),
+            url,
+            Sink::Memory(vec![]),
+            limits,
+            &no,
+            &mut |_| {},
+        )
+        .map(|p| match p.sink {
+            Sink::Memory(v) => v,
+            Sink::File(_) => unreachable!(),
+        });
+        let opened = f.opened.lock().unwrap().clone();
+        (r, opened)
+    }
+
+    const A: &str = "https://github.com/deepso7/oto/releases/latest/download/update.json";
+
+    #[test]
+    fn transfer_refuses_bad_urls_before_any_request() {
+        for bad in [
+            "http://github.com/x",
+            "https://user@github.com/x",
+            "https://user:pw@github.com/x",
+            "https://github.com:8443/x",
+            "https://github.com:80/x",
+            "ftp://github.com/x",
+        ] {
+            let (r, opened) = get(ScriptedFetch::default(), bad, LIMITS);
+            assert!(r.is_err(), "{bad}");
+            assert!(opened.is_empty(), "{bad}: {opened:?}");
+        }
+    }
+
+    #[test]
+    fn transfer_follows_up_to_five_validated_hops() {
+        let f = ScriptedFetch::default()
+            .route(
+                A,
+                Scripted::Redirect(Some("https://objects.githubusercontent.com/a"), 302),
+            )
+            .route(
+                "https://objects.githubusercontent.com/a",
+                Scripted::Redirect(Some("/b?sig=1"), 301),
+            )
+            .route(
+                "https://objects.githubusercontent.com/b?sig=1",
+                Scripted::Redirect(Some("c"), 307),
+            )
+            .route(
+                "https://objects.githubusercontent.com/c",
+                Scripted::Redirect(Some("//cdn.example.com:443/d"), 308),
+            )
+            .route(
+                "https://cdn.example.com:443/d",
+                Scripted::Redirect(Some("https://cdn.example.com/e"), 303),
+            )
+            .ok("https://cdn.example.com/e", b"hello world");
+        let (r, opened) = get(f, A, LIMITS);
+        assert_eq!(r.unwrap(), b"hello world");
+        assert_eq!(opened.len(), 6, "{opened:?}");
+
+        // A sixth hop is refused.
+        let mut f = ScriptedFetch::default();
+        let urls: Vec<String> = (0..7)
+            .map(|i| format!("https://h{i}.example.com/"))
+            .collect();
+        for w in urls.windows(2) {
+            let next: &'static str = Box::leak(w[1].clone().into_boxed_str());
+            f = f.route(&w[0], Scripted::Redirect(Some(next), 302));
+        }
+        let (r, opened) = get(f, &urls[0], LIMITS);
+        assert_eq!(r.unwrap_err(), "Too many redirects.");
+        assert_eq!(opened.len(), 6);
+    }
+
+    #[test]
+    fn every_redirect_hop_is_validated_before_it_is_requested() {
+        for (loc, why) in [
+            (Some("http://evil.example.com/x"), "https"),
+            (Some("https://user:pw@evil.example.com/x"), "credentials"),
+            (Some("https://evil.example.com:8443/x"), "port"),
+            (Some("https://evil.example.com/a b"), "whitespace"),
+            (None, "without a URL"),
+        ] {
+            let f = ScriptedFetch::default().route(A, Scripted::Redirect(loc, 302));
+            let (r, opened) = get(f, A, LIMITS);
+            let e = r.unwrap_err();
+            assert!(e.starts_with("Refused a redirect"), "{loc:?}: {e}");
+            assert!(e.contains(why), "{loc:?}: {e}");
+            assert_eq!(opened, [A], "the bad hop was never requested");
+        }
+    }
+
+    #[test]
+    fn transfer_caps_bytes_while_streaming_and_by_announced_length() {
+        let body = vec![7u8; 1001];
+        // Announced too large: refused before the body.
+        let (r, _) = get(ScriptedFetch::default().ok(A, &body), A, LIMITS);
+        assert_eq!(r.unwrap_err(), "The download is larger than expected.");
+        // Not announced: cut off as it streams.
+        let f = ScriptedFetch::default().route(
+            A,
+            Scripted::Ok {
+                chunks: body.chunks(100).map(<[u8]>::to_vec).collect(),
+                delay: Duration::ZERO,
+                announce: false,
+            },
+        );
+        let (r, _) = get(f, A, LIMITS);
+        assert_eq!(r.unwrap_err(), "The download is larger than expected.");
+        // Exactly the cap is fine.
+        let (r, _) = get(ScriptedFetch::default().ok(A, &body[..1000]), A, LIMITS);
+        assert_eq!(r.unwrap().len(), 1000);
+        // Other statuses are errors.
+        let (r, _) = get(
+            ScriptedFetch::default().route(A, Scripted::Status(500)),
+            A,
+            LIMITS,
+        );
+        assert_eq!(r.unwrap_err(), "The server answered HTTP 500.");
+    }
+
+    #[test]
+    fn transfer_bounds_idle_and_total_time() {
+        let quick = Limits {
+            max_bytes: 1000,
+            idle: Duration::from_millis(200),
+            total: Duration::from_secs(5),
+        };
+        // No response at all.
+        let t = std::time::Instant::now();
+        let f = ScriptedFetch::default().route(A, Scripted::Hang(Duration::from_secs(3)));
+        let (r, _) = get(f, A, quick);
+        assert_eq!(r.unwrap_err(), "The download timed out.");
+        assert!(t.elapsed() < Duration::from_secs(2));
+        // A body that stalls between chunks.
+        let f = ScriptedFetch::default().route(
+            A,
+            Scripted::Ok {
+                chunks: vec![b"a".to_vec(), b"b".to_vec()],
+                delay: Duration::from_millis(600),
+                announce: true,
+            },
+        );
+        let (r, _) = get(f, A, quick);
+        assert_eq!(r.unwrap_err(), "The download timed out.");
+        // A body that trickles (never idle) but exceeds the total.
+        let trickle = Limits {
+            max_bytes: 1000,
+            idle: Duration::from_millis(500),
+            total: Duration::from_millis(400),
+        };
+        let f = ScriptedFetch::default().route(
+            A,
+            Scripted::Ok {
+                chunks: vec![b"a".to_vec(); 20],
+                delay: Duration::from_millis(50),
+                announce: true,
+            },
+        );
+        let t = std::time::Instant::now();
+        let (r, _) = get(f, A, trickle);
+        assert_eq!(r.unwrap_err(), "The download timed out.");
+        assert!(t.elapsed() < Duration::from_millis(900));
+    }
+
+    #[test]
+    fn transfer_cancels_between_chunks_and_removes_the_file() {
+        let dir = std::env::temp_dir().join(format!("oto-http-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("x.part");
+        let f = std::sync::Arc::new(ScriptedFetch::default().route(
+            A,
+            Scripted::Ok {
+                chunks: vec![vec![1u8; 10]; 50],
+                delay: Duration::from_millis(20),
+                announce: true,
+            },
+        ));
+        let cancel = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        let t = std::time::Instant::now();
+        let r = download_with(f, A, &dest, 500, LIMITS, &cancel, &mut |got, total| {
+            seen.push(got);
+            assert_eq!(total, 500);
+            if got >= 30 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(r.unwrap_err(), CANCELLED);
+        assert!(t.elapsed() < Duration::from_millis(800));
+        assert!(seen.iter().all(|&n| n <= 50), "{seen:?}");
+        assert!(!dest.exists());
+        // Cancelled before starting: no request at all.
+        let f = std::sync::Arc::new(ScriptedFetch::default().ok(A, b"x"));
+        let r = transfer(
+            f.clone(),
+            A,
+            Sink::Memory(vec![]),
+            LIMITS,
+            &AtomicBool::new(true),
+            &mut |_| {},
+        );
+        assert!(r.is_err());
+        assert!(f.opened.lock().unwrap().is_empty());
+        // A complete download of exactly the expected size, private.
+        let f = std::sync::Arc::new(ScriptedFetch::default().ok(A, b"0123456789"));
+        download_with(
+            f,
+            A,
+            &dest,
+            10,
+            LIMITS,
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"0123456789");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dest).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // A short body is an error.
+        let f = std::sync::Arc::new(ScriptedFetch::default().ok(A, b"01234"));
+        assert!(
+            download_with(
+                f,
+                A,
+                &dest,
+                10,
+                LIMITS,
+                &AtomicBool::new(false),
+                &mut |_, _| {}
+            )
+            .is_err()
+        );
+        assert!(!dest.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn locations_resolve_like_a_browser() {
+        let base = "https://a.example.com/x/y/z?q=1#f";
+        assert_eq!(
+            resolve_location(base, "https://b.example.com/"),
+            "https://b.example.com/"
+        );
+        assert_eq!(
+            resolve_location(base, "//c.example.com/p"),
+            "https://c.example.com/p"
+        );
+        assert_eq!(
+            resolve_location(base, "/p?s=2"),
+            "https://a.example.com/p?s=2"
+        );
+        assert_eq!(resolve_location(base, "w"), "https://a.example.com/x/y/w");
+        assert_eq!(
+            resolve_location("https://a.example.com", "w"),
+            "https://a.example.com/w"
+        );
     }
 
     #[test]

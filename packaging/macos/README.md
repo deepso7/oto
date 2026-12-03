@@ -104,7 +104,7 @@ notarization, but a ticket can only be stapled to the app, not to the driver cop
 
 ## Releasing from CI
 
-`.github/workflows/macos-release.yml` turns a tag into a published release. release-plz
+`.github/workflows/release.yml` turns a tag into a published release. release-plz
 (`release-plz.yml`) calls it after merging a release PR, once it has tagged `vX.Y.Z` and created
 a **draft** release (`git_release_draft = true` in `release-plz.toml`). Because the call comes
 from a push to `main`, the workflow runs on `refs/heads/main`, and so do manual runs. Four jobs:
@@ -263,7 +263,7 @@ Another tap: set the repository variable `HOMEBREW_TAP` to `owner/name`.
 Every case is the same command, run on `main`; the workflow works out what is left to do:
 
 ```sh
-gh workflow run macos-release.yml --ref main -f tag=vX.Y.Z
+gh workflow run release.yml --ref main -f tag=vX.Y.Z
 gh run watch
 ```
 

@@ -20,6 +20,12 @@
 //! 5. Without a timely `ready`, the helper revokes, stops the candidate, swaps the old build
 //!    back and relaunches it with `--wait-update-release`. A helper that dies at any point is
 //!    covered by [`recover_update`] (shared with `oto recover-update`).
+//!
+//! On Linux (Plan 0005, Decision 6) the installed app is the AppImage file this process was
+//! started from, identified by the backing inode the patched runtime hands over
+//! ([`super::appimage`]); the staged copy is a sibling `.Oto-update-<nonce>` file, the swap is
+//! `renameat2(RENAME_EXCHANGE)` with both sides re-verified by SHA-256 right before it, and every
+//! commit path goes through the shared two-phase commit ([`rec::commit_two_phase`]).
 
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -30,15 +36,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use oto_engine::update_recovery::{
-    self as rec, EngineLockGuard, RecoveryMode, RecoveryOps, RecoveryOutcome, STAGING_PREFIX,
-    WAIT_UPDATE_RELEASE_ARG,
+    self as rec, EngineLockGuard, Exchange, RecoveryMode, RecoveryOps, RecoveryOutcome,
+    STAGING_PREFIX, WAIT_UPDATE_RELEASE_ARG,
 };
 use oto_engine::update_state::{
-    self as us, AckRecord, CandidateToken, Nonce, TxControlState, TxPhase, UpdatePaths, UpdateTx,
-    UpdatingLock,
+    self as us, AckRecord, CandidateToken, Nonce, ProcId, TxControlState, TxPhase, UpdatePaths,
+    UpdateTx, UpdatingLock,
 };
 
 use super::verify::{self, StagedUpdate};
+#[cfg(not(target_os = "linux"))]
 use crate::driver;
 
 /// The argument the helper sends the new build.
@@ -51,6 +58,7 @@ pub const RECOVER_UPDATE_ARG: &str = "--recover-update";
 /// How long the old app waits for its helper's "ready".
 const HELPER_READY_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a launched instance (restored app) gets to report that it started.
+#[cfg(not(target_os = "linux"))]
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 // ---------------------------------------------------------------------------------------------
@@ -68,8 +76,13 @@ pub enum InstallMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotifyReason {
-    /// The engine runs without `engine.lock`, so the swap couldn't be serialized.
+    /// The engine runs without `engine.lock`, so the swap couldn't be serialized (macOS; Linux
+    /// folds this into `RequiresManualInstall`, Plan 0005 Decision 6).
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     NoInstanceLock,
+    /// Installed by a package manager (Linux: Flatpak, Snap, Nix, or root-owned in `/usr` or
+    /// `/opt`): *"Update Oto with your package manager."*
+    PackageManaged,
     /// Translocated or on a read-only volume (a mounted DMG): *"Move Oto to Applications for
     /// automatic updates."*
     NotInApplications,
@@ -80,16 +93,116 @@ pub enum NotifyReason {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnsupportedReason {
-    /// Not inside an `.app`, or built without a Developer ID team.
+    /// Not inside an `.app`, or built without a Developer ID team (macOS) or without
+    /// `OTO_OFFICIAL_BUILD=1` (Linux).
     DevBuild,
+    /// Update checks are off: built without the `updater` feature, or `OTO_NO_UPDATE_CHECK` set.
+    Disabled,
 }
 
 /// How this copy of Oto can be updated. `exe` is the canonical path of the running executable.
 /// Touches the file system: call it off the UI thread.
 pub fn classify_install(exe: Option<&Path>, has_instance_lock: bool) -> InstallMode {
-    classify_with(exe, has_instance_lock, driver::TEAM_ID.is_some())
+    if !super::keys::update_checks_enabled() {
+        return InstallMode::Unsupported(UnsupportedReason::Disabled);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let env = LinuxInstall::from_env(exe, has_instance_lock);
+        classify_with(&env, super::keys::is_official_build())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        classify_with(exe, has_instance_lock, driver::TEAM_ID.is_some())
+    }
 }
 
+/// What Linux classification looks at, gathered once ([`LinuxInstall::from_env`]) so tests can
+/// build it from temp files.
+#[cfg(target_os = "linux")]
+pub struct LinuxInstall {
+    /// The canonical path of the running executable.
+    pub exe: Option<PathBuf>,
+    /// `FLATPAK_ID` or `SNAP` is set.
+    pub sandboxed: bool,
+    /// `$APPIMAGE` when it passed [`super::appimage::verify_appimage_backing`]: the AppImage
+    /// this process really runs from.
+    pub appimage: Option<super::appimage::Backing>,
+    pub has_instance_lock: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxInstall {
+    pub fn from_env(exe: Option<&Path>, has_instance_lock: bool) -> Self {
+        let set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+        Self {
+            exe: exe.map(Path::to_path_buf),
+            sandboxed: set("FLATPAK_ID") || set("SNAP"),
+            appimage: super::appimage::current_backing(),
+            has_instance_lock,
+        }
+    }
+}
+
+/// Linux (Plan 0005, Decision 6):
+///
+/// 1. not an official build → `Unsupported(DevBuild)`;
+/// 2. Flatpak, Snap, `/nix/store`, or a root-owned executable under `/usr` or `/opt` →
+///    `NotifyOnly(PackageManaged)`;
+/// 3. a verified `$APPIMAGE` that is a regular file owned by this user and writable, in a
+///    trusted folder (owned by this user, not group- or world-writable), on a filesystem with
+///    `renameat2(RENAME_EXCHANGE)`, with the engine holding `engine.lock` →
+///    `SelfUpdatable { bundle: $APPIMAGE }`;
+/// 4. anything else (including `--appimage-extract-and-run`, which has no verified backing
+///    file) → `NotifyOnly(RequiresManualInstall)`.
+#[cfg(target_os = "linux")]
+fn classify_with(env: &LinuxInstall, official_build: bool) -> InstallMode {
+    use std::os::unix::fs::MetadataExt;
+    if !official_build {
+        return InstallMode::Unsupported(UnsupportedReason::DevBuild);
+    }
+    let package_managed = env.sandboxed
+        || env.exe.as_deref().is_some_and(|exe| {
+            exe.starts_with("/nix/store")
+                || ((exe.starts_with("/usr") || exe.starts_with("/opt"))
+                    && fs::symlink_metadata(exe).is_ok_and(|m| m.uid() == 0))
+        });
+    if package_managed {
+        return InstallMode::NotifyOnly(NotifyReason::PackageManaged);
+    }
+    let manual = InstallMode::NotifyOnly(NotifyReason::RequiresManualInstall);
+    let Some(b) = &env.appimage else {
+        return manual;
+    };
+    let me = euid();
+    let Some(parent) = b.path.parent() else {
+        return manual;
+    };
+    let trusted_parent = fs::symlink_metadata(parent)
+        .is_ok_and(|m| m.is_dir() && m.uid() == me && m.mode() & 0o022 == 0);
+    // Recovery only ever accepts an `.AppImage` target (`validate_tx_paths`).
+    let named = b.path.extension().is_some_and(|e| e == "AppImage");
+    let file_ok = named && b.meta.is_file() && b.meta.uid() == me && writable(&b.path);
+    if file_ok
+        && trusted_parent
+        && super::appimage::exchange_supported(parent)
+        && env.has_instance_lock
+    {
+        InstallMode::SelfUpdatable {
+            bundle: b.path.clone(),
+        }
+    } else {
+        manual
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn euid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(not(target_os = "linux"))]
 fn classify_with(exe: Option<&Path>, has_instance_lock: bool, team_signed: bool) -> InstallMode {
     let Some(exe) = exe else {
         return InstallMode::Unsupported(UnsupportedReason::DevBuild);
@@ -129,11 +242,12 @@ fn registrable(exe: &Path) -> Option<PathBuf> {
     crate::login::registrable_bundle(exe)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn registrable(_exe: &Path) -> Option<PathBuf> {
     None
 }
 
+#[cfg(not(target_os = "linux"))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct VolumeInfo {
     read_only: bool,
@@ -171,7 +285,7 @@ fn volume_info(path: &Path) -> Option<VolumeInfo> {
     })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn volume_info(_path: &Path) -> Option<VolumeInfo> {
     None
 }
@@ -214,6 +328,7 @@ fn supports_rename_swap(mount: &Path) -> bool {
     caps.valid[i] & bit != 0 && caps.capabilities[i] & bit != 0
 }
 
+#[cfg(not(target_os = "linux"))]
 fn owned_by_me(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: geteuid cannot fail.
@@ -229,6 +344,7 @@ fn writable(path: &Path) -> bool {
 // File-system primitives
 
 /// `renamex_np(a, b, RENAME_SWAP)`.
+#[cfg(not(target_os = "linux"))]
 pub fn rename_swap(a: &Path, b: &Path) -> io::Result<()> {
     rec::sys::rename_swap(a, b)
 }
@@ -236,10 +352,12 @@ pub fn rename_swap(a: &Path, b: &Path) -> io::Result<()> {
 /// Copies the directory tree `src` to the new path `dst`: an APFS clone (`clonefile`), or a
 /// metadata-preserving recursive copy (`copyfile`) where cloning isn't possible (`EXDEV`,
 /// `ENOTSUP`). Symlinks are copied as symlinks.
+#[cfg(not(target_os = "linux"))]
 pub fn clone_tree(src: &Path, dst: &Path) -> io::Result<()> {
     clone_tree_with(src, dst, false)
 }
 
+#[cfg(not(target_os = "linux"))]
 fn clone_tree_with(src: &Path, dst: &Path, force_copy: bool) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -371,6 +489,11 @@ pub trait UpdateOps: RecoveryOps + Sync {
     /// `Info.plist` identity and version (`version`, newer than `current`) plus the Developer ID
     /// signatures of the bundle, its driver and its helper.
     fn verify_staged(&self, app: &Path, version: &str, current: &str) -> Result<(), String>;
+    /// The helper's last check of the staged build before the swap. Linux: the staged AppImage
+    /// still has `tx.new_sha256` (the exchange re-checks both sides once more).
+    fn verify_staged_tx(&self, tx: &UpdateTx) -> Result<(), String> {
+        self.verify_staged(&tx.staging_path, &tx.new_version, &tx.old_version)
+    }
     /// Launches a new instance of `target` with `--update-ack <nonce>`.
     fn launch_candidate(&self, target: &Path, nonce: &Nonce) -> Result<Box<dyn Launched>, String>;
 }
@@ -384,9 +507,118 @@ pub trait Launched: Send {
     fn terminate(&self, grace: Duration);
 }
 
-/// The real operations: `renamex_np`, `LSRegisterURL`, `proc_pidpath`, `NSWorkspace`.
+/// The real operations: `renamex_np`, `LSRegisterURL`, `proc_pidpath`, `NSWorkspace` (macOS);
+/// the AppImage operations of [`oto_engine::update_linux`] (Linux).
 pub struct AppOps;
 
+fn log_line(msg: &str) {
+    eprintln!(
+        "[{}] oto-update[{}]: {msg}",
+        us::now_unix(),
+        std::process::id()
+    );
+}
+
+#[cfg(target_os = "linux")]
+impl RecoveryOps for AppOps {
+    fn swap(&self, a: &Path, b: &Path) -> io::Result<()> {
+        rec::SystemOps.swap(a, b)
+    }
+    fn register(&self, _: &Path) {}
+    fn bundle_version(&self, _: &Path) -> Option<String> {
+        None
+    }
+    fn pid_exe(&self, pid: u32) -> Option<PathBuf> {
+        rec::sys::pid_path(pid)
+    }
+    fn pid_alive(&self, pid: u32) -> bool {
+        rec::sys::pid_alive(pid)
+    }
+    fn terminate(&self, pid: u32, grace: Duration) -> bool {
+        rec::sys::terminate(pid, grace)
+    }
+    fn launch_restored(&self, target: &Path) -> Result<(), String> {
+        rec::SystemOps.launch_restored(target)
+    }
+    fn log(&self, msg: &str) {
+        log_line(msg)
+    }
+    fn installed_version(&self, path: &Path, tx: &UpdateTx) -> Option<String> {
+        rec::SystemOps.installed_version(path, tx)
+    }
+    fn exchange(&self, tx: &UpdateTx, direction: Exchange) -> io::Result<()> {
+        rec::SystemOps.exchange(tx, direction)
+    }
+    fn establish_rollback_durability(&self, tx: &UpdateTx) -> io::Result<()> {
+        rec::SystemOps.establish_rollback_durability(tx)
+    }
+    fn runs_from(&self, who: ProcId, target: &Path) -> bool {
+        rec::SystemOps.runs_from(who, target)
+    }
+    fn terminate_verified(&self, who: ProcId, target: &Path, grace: Duration) -> bool {
+        rec::SystemOps.terminate_verified(who, target, grace)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl UpdateOps for AppOps {
+    fn verify_staged(&self, _: &Path, _: &str, _: &str) -> Result<(), String> {
+        Err("Linux stages AppImages by digest".into())
+    }
+    fn verify_staged_tx(&self, tx: &UpdateTx) -> Result<(), String> {
+        verify_staged_appimage(tx)
+    }
+    fn launch_candidate(&self, target: &Path, nonce: &Nonce) -> Result<Box<dyn Launched>, String> {
+        let who = oto_engine::update_linux::launch_detached(
+            target,
+            &[UPDATE_ACK_ARG.as_ref(), nonce.as_str().as_ref()],
+        )
+        .map_err(|e| format!("couldn't start {}: {e}", target.display()))?;
+        Ok(Box::new(LinuxLaunch {
+            who,
+            target: target.to_path_buf(),
+        }))
+    }
+}
+
+/// The staged AppImage of `tx` is a regular file of this user with `tx.new_sha256`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn verify_staged_appimage(tx: &UpdateTx) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let (_, d) = oto_engine::update_linux::verified_digest(&tx.staging_path)
+            .map_err(|e| format!("the staged update is unusable: {e}"))?;
+        if tx.new_sha256.as_deref() == Some(d.as_str()) {
+            Ok(())
+        } else {
+            Err("the staged update changed".into())
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = tx;
+        Err("AppImages are Linux-only".into())
+    }
+}
+
+/// A candidate AppImage started by the helper.
+#[cfg(target_os = "linux")]
+struct LinuxLaunch {
+    who: ProcId,
+    target: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl Launched for LinuxLaunch {
+    fn wait(&self, _: Duration) -> Option<Result<Option<u32>, String>> {
+        Some(Ok(Some(self.who.pid)))
+    }
+    fn terminate(&self, grace: Duration) {
+        oto_engine::update_linux::terminate_verified(self.who, &self.target, grace);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 impl RecoveryOps for AppOps {
     fn swap(&self, a: &Path, b: &Path) -> io::Result<()> {
         rename_swap(a, b)
@@ -421,14 +653,11 @@ impl RecoveryOps for AppOps {
         }
     }
     fn log(&self, msg: &str) {
-        eprintln!(
-            "[{}] oto-update[{}]: {msg}",
-            us::now_unix(),
-            std::process::id()
-        );
+        log_line(msg)
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 impl UpdateOps for AppOps {
     fn verify_staged(&self, app: &Path, version: &str, current: &str) -> Result<(), String> {
         verify::check_bundle_info(app, version, current)?;
@@ -444,6 +673,7 @@ impl UpdateOps for AppOps {
 
 /// `NSWorkspace.openApplicationAtURL:configuration:completionHandler:` with
 /// `createsNewApplicationInstance = true`, keeping the `NSRunningApplication`.
+#[cfg(not(target_os = "linux"))]
 mod workspace {
     use super::Launched;
     use std::path::Path;
@@ -573,6 +803,10 @@ pub struct HelperArgs {
     pub old_pid: u32,
     pub commit_fd: RawFd,
     pub ready_fd: RawFd,
+    /// Linux: the installed AppImage's SHA-256 (from its verified backing descriptor).
+    pub old_sha256: Option<String>,
+    /// Linux: the new AppImage's SHA-256 (the signed manifest's).
+    pub new_sha256: Option<String>,
 }
 
 impl HelperArgs {
@@ -590,6 +824,12 @@ impl HelperArgs {
         kv("--old-pid", self.old_pid.to_string().into());
         kv("--commit-fd", self.commit_fd.to_string().into());
         kv("--ready-fd", self.ready_fd.to_string().into());
+        if let Some(d) = &self.old_sha256 {
+            kv("--old-sha256", d.into());
+        }
+        if let Some(d) = &self.new_sha256 {
+            kv("--new-sha256", d.into());
+        }
         v
     }
 }
@@ -635,6 +875,17 @@ pub fn parse_cli_mode(args: impl IntoIterator<Item = OsString>) -> Result<CliMod
             let num = |v: OsString, k: &str| -> Result<i64, String> {
                 text(v)?.parse().map_err(|_| format!("{k} is not a number"))
             };
+            let digest = |k: &str| -> Result<Option<String>, String> {
+                if !args.iter().any(|a| a == k) {
+                    return Ok(None);
+                }
+                let d = text(get(k)?)?;
+                if rec::is_sha256_hex(&d) {
+                    Ok(Some(d))
+                } else {
+                    Err(format!("{k} is not a SHA-256"))
+                }
+            };
             Ok(CliMode::FinishUpdate(HelperArgs {
                 nonce: Nonce::parse(&text(get("--nonce")?)?)?,
                 target: get("--target")?.into(),
@@ -647,15 +898,19 @@ pub fn parse_cli_mode(args: impl IntoIterator<Item = OsString>) -> Result<CliMod
                     .map_err(|_| "--commit-fd is out of range")?,
                 ready_fd: RawFd::try_from(num(get("--ready-fd")?, "--ready-fd")?)
                     .map_err(|_| "--ready-fd is out of range")?,
+                old_sha256: digest("--old-sha256")?,
+                new_sha256: digest("--new-sha256")?,
             }))
         }
         _ => Ok(CliMode::Normal),
     }
 }
 
-/// `~/Library/Logs/Oto/updater.log`.
+/// `~/Library/Logs/Oto/updater.log` on macOS; on Linux `updater.log` in
+/// [`oto_engine::default_state_dir`] (`$XDG_STATE_HOME/oto/updater.log`, falling back to
+/// `~/.local/state/oto/updater.log`).
 pub fn helper_log_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join("Library/Logs/Oto/updater.log"))
+    us::updater_log_path()
 }
 
 /// Starts the helper. Receives the child's ends of the pipes, which it must close in this
@@ -670,8 +925,7 @@ pub fn spawn_detached(
     commit_rx: OwnedFd,
     ready_tx: OwnedFd,
 ) -> Result<(), String> {
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     let log = helper_log_path().ok_or("Couldn't find your home folder.")?;
     if let Some(d) = log.parent() {
         let _ = fs::create_dir_all(d);
@@ -683,25 +937,14 @@ pub fn spawn_detached(
         .open(&log)
         .map_err(|e| format!("Couldn't open {}: {e}", log.display()))?;
     let err = out.try_clone().map_err(|e| e.to_string())?;
-    let (c, r) = (commit_rx.as_raw_fd(), ready_tx.as_raw_fd());
-    let mut cmd = Command::new(helper);
-    cmd.args(args.to_args())
-        .stdin(Stdio::null())
-        .stdout(out)
-        .stderr(err);
-    // SAFETY: only async-signal-safe calls (setsid, fcntl) between fork and exec.
-    unsafe {
-        cmd.pre_exec(move || {
-            if libc::setsid() == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            set_cloexec(c, false)?;
-            set_cloexec(r, false)
-        });
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Couldn't start the updater: {e}"))?;
+    let mut child = spawn_setsid(
+        helper,
+        &args.to_args(),
+        [commit_rx.as_raw_fd(), ready_tx.as_raw_fd()],
+        Stdio::from(out),
+        Stdio::from(err),
+    )
+    .map_err(|e| format!("Couldn't start the updater: {e}"))?;
     drop(commit_rx);
     drop(ready_tx);
     // Reap it if it exits while this process still runs.
@@ -709,6 +952,42 @@ pub fn spawn_detached(
         let _ = child.wait();
     });
     Ok(())
+}
+
+/// `program args…` in its own session (`setsid`), stdin from `/dev/null`, inheriting exactly
+/// `keep` besides stdio. Every other descriptor of this process is close-on-exec: Rust opens
+/// its own that way, and on Linux `main` marks everything else (the AppImage runtime's keepalive
+/// pipe among them) close-on-exec before any thread starts. `pre_exec` only clears the flag on
+/// `keep`; it never closes anything, so `Command::spawn`'s own close-on-exec error pipe keeps
+/// working.
+pub(crate) fn spawn_setsid(
+    program: &Path,
+    args: &[OsString],
+    keep: [RawFd; 2],
+    stdout: std::process::Stdio,
+    stderr: std::process::Stdio,
+) -> io::Result<std::process::Child> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr)
+        .env_remove("OTO_APPIMAGE_FD");
+    // SAFETY: only async-signal-safe calls (setsid, fcntl) between fork and exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            for fd in keep {
+                set_cloexec(fd, false)?;
+            }
+            Ok(())
+        });
+    }
+    cmd.spawn()
 }
 
 /// An update staged next to the app, with its helper waiting for the commit byte. Dropping it
@@ -737,10 +1016,22 @@ impl PreparedUpdate {
         let exe = std::env::current_exe()
             .and_then(|p| p.canonicalize())
             .map_err(|e| format!("Couldn't find Oto's executable: {e}"))?;
+        // Linux: the installed AppImage's digest, read through the descriptor whose inode was
+        // proven to be the one this process runs from.
+        #[cfg(target_os = "linux")]
+        let old_sha256 = Some(
+            super::appimage::verify_appimage_backing(target)
+                .ok_or("Oto couldn\u{2019}t confirm which AppImage it runs from.")?
+                .sha256()
+                .map_err(|e| format!("Couldn\u{2019}t read Oto\u{2019}s AppImage: {e}"))?,
+        );
+        #[cfg(not(target_os = "linux"))]
+        let old_sha256 = None;
         let mut p = Self::prepare_with(
             staged,
             target,
             current_version,
+            old_sha256.as_deref(),
             &paths,
             &AppOps,
             &exe,
@@ -750,11 +1041,14 @@ impl PreparedUpdate {
         Ok(p)
     }
 
-    /// [`Self::prepare`] with explicit locations, operations and spawner.
+    /// [`Self::prepare`] with explicit locations, operations and spawner. `old_sha256` is the
+    /// installed AppImage's digest (Linux; `None` on macOS).
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_with(
         staged: &StagedUpdate,
         target: &Path,
         current_version: &str,
+        old_sha256: Option<&str>,
         paths: &UpdatePaths,
         ops: &dyn UpdateOps,
         helper_exe: &Path,
@@ -797,9 +1091,20 @@ impl PreparedUpdate {
         write_staging_record(&staging_record, &staging)
             .map_err(|e| format!("Couldn't prepare the updater: {e}"))?;
 
-        clone_tree(&staged.cached_app_path, &staging)
-            .map_err(|e| format!("Couldn't copy the update next to Oto: {e}"))?;
-        ops.verify_staged(&staging, &new_version, current_version)?;
+        #[cfg(target_os = "linux")]
+        {
+            let _ = ops;
+            if old_sha256.is_none() {
+                return Err("Oto couldn\u{2019}t identify its own AppImage.".into());
+            }
+            super::appimage::stage_appimage(staged, &staging)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            clone_tree(&staged.cached_app_path, &staging)
+                .map_err(|e| format!("Couldn't copy the update next to Oto: {e}"))?;
+            ops.verify_staged(&staging, &new_version, current_version)?;
+        }
         let _ = rec::remove_path(&staged.cache_dir);
 
         // Copy to a hidden temp path first, set mode and refresh mtime (macOS fs::copy preserves
@@ -829,6 +1134,8 @@ impl PreparedUpdate {
             old_pid: std::process::id(),
             commit_fd: commit_rx.as_raw_fd(),
             ready_fd: ready_tx.as_raw_fd(),
+            old_sha256: old_sha256.map(str::to_owned),
+            new_sha256: cfg!(target_os = "linux").then(|| staged.info.sha256.clone()),
         };
         spawn(&helper_path, &args, commit_rx, ready_tx)?;
         let mut ready = File::from(ready_rx);
@@ -988,6 +1295,9 @@ pub fn run_helper_with(
         helper_path: paths.update_helper(&args.nonce),
         candidate_pid: None,
         relaunch_pending: false,
+        old_sha256: args.old_sha256.clone(),
+        new_sha256: args.new_sha256.clone(),
+        candidate_start_ticks: None,
     };
     if let Err(e) = rec::validate_tx_paths(paths, &tx) {
         return HelperOutcome::Aborted(e);
@@ -1033,18 +1343,26 @@ pub fn run_helper_with(
         drop(engine);
         return abort_prepared(lock, &tx, format!("couldn't write the journal: {e}"), true);
     }
-    let checked = match ops.bundle_version(&tx.target_path) {
-        Some(v) if v == tx.old_version => {
-            ops.verify_staged(&tx.staging_path, &tx.new_version, &tx.old_version)
-        }
+    let checked = match ops.installed_version(&tx.target_path, &tx) {
+        Some(v) if v == tx.old_version => ops.verify_staged_tx(&tx),
         other => Err(format!("the installed app changed (version {other:?})")),
     };
     if let Err(e) = checked {
         drop(engine);
         return abort_prepared(lock, &tx, e, true);
     }
-    if let Err(e) = ops.swap(&tx.staging_path, &tx.target_path) {
+    if let Err(e) = ops.exchange(&tx, Exchange::Forward) {
         drop(engine);
+        if rec::is_uncertain_durability(&e) {
+            // The files did trade places, but that may not survive a power loss. Keep the
+            // journal (`swapping`) and both files; recovery decides by identity and puts the
+            // old build back durably (the new one never ran).
+            ops.log(&format!("the swap may not be durable: {e}"));
+            let r = rec::recover_locked(paths, &lock, ops, &RecoveryMode::Manual);
+            return HelperOutcome::RecoveryNeeded(format!(
+                "the swap may not be durable ({e}); recovery: {r:?}"
+            ));
+        }
         return abort_prepared(lock, &tx, format!("couldn't swap: {e}"), true);
     }
     ops.register(&tx.target_path);
@@ -1098,6 +1416,7 @@ pub fn run_helper_with(
             && let Some(a) = us::read_ack(paths, &tx.nonce, false)
         {
             tx.candidate_pid = Some(a.pid);
+            tx.candidate_start_ticks = a.start_ticks;
             let _ = us::write_tx(paths, &tx);
         }
         let expected = tx.candidate_pid.or(launch_pid);
@@ -1119,7 +1438,13 @@ pub fn run_helper_with(
                     a.pid
                 );
             }
-            if EngineLockGuard::is_held(paths) && us::read_lock_holder_pid(paths) == Some(a.pid) {
+            let acked = ProcId {
+                pid: a.pid,
+                start_ticks: a.start_ticks,
+            };
+            if EngineLockGuard::is_held(paths)
+                && us::read_lock_holder(paths).is_some_and(|h| acked.matches(&h))
+            {
                 // Re-check deadlines right before committing so a slow check never commits late.
                 let elapsed = start.elapsed();
                 if elapsed > t.stage2 || elapsed > t.commit || !ready_ack_timely(&tx, &a, ops.now())
@@ -1167,31 +1492,29 @@ fn ready_ack_timely(tx: &UpdateTx, ack: &AckRecord, now: u64) -> bool {
     ready_at <= stage2 && now <= commit
 }
 
-/// Strict commit order, all under `updating.lock`: journal `committed`, then the candidate's
-/// `committed`, cleanup, journal removed, lock released. `tx-<nonce>-state` and the acks stay
-/// for the candidate to delete.
+/// The shared two-phase commit ([`rec::commit_two_phase`]) under `updating.lock`: journal
+/// `committed`, then the candidate's `committed` (each a fresh, fully synced write), then the
+/// old build removed durably, then the journal removed; lock released. `tx-<nonce>-state` and
+/// the acks stay for the candidate to delete. If any step fails, what is left stays for the
+/// candidate's locked commit check or recovery to finish (the journal keeps blocking normal
+/// engines on Linux until then).
 fn commit(
     paths: &UpdatePaths,
     lock: UpdatingLock,
     ops: &dyn UpdateOps,
-    mut tx: UpdateTx,
+    tx: UpdateTx,
 ) -> HelperOutcome {
-    tx.phase = TxPhase::Committed;
-    if let Err(e) = us::write_tx(paths, &tx) {
-        ops.log(&format!("couldn't record the commit: {e}"));
-        return HelperOutcome::RecoveryNeeded(e.to_string());
-    }
-    if let Err(e) = us::write_tx_state(paths, &tx.nonce, TxControlState::Committed) {
-        // The journal says committed: recovery publishes it later.
-        ops.log(&format!("couldn't publish the commit: {e}"));
-        return HelperOutcome::RecoveryNeeded(e.to_string());
-    }
-    if let Err(e) = rec::remove_path(&tx.staging_path) {
-        ops.log(&format!("couldn't remove the old version: {e}"));
-    }
-    let _ = us::remove_tx(paths);
+    let out = match rec::commit_two_phase(paths, ops, &tx) {
+        Ok(()) => HelperOutcome::Committed,
+        Err(e) => {
+            ops.log(&format!(
+                "the commit is unfinished, recovery will finish it: {e}"
+            ));
+            HelperOutcome::RecoveryNeeded(e.to_string())
+        }
+    };
     drop(lock);
-    HelperOutcome::Committed
+    out
 }
 
 /// Revoke, stop the candidate, take `engine.lock`, swap back, relaunch the old version.
@@ -1213,16 +1536,21 @@ fn roll_back(
         let _ = l.wait(t.launch_settle);
         l.terminate(t.terminate_grace);
     }
-    let cand = tx
-        .candidate_pid
-        .or_else(|| us::read_ack(paths, &tx.nonce, false).map(|a| a.pid));
-    if let Some(pid) = cand
-        && ops.pid_alive(pid)
-        && ops
-            .pid_exe(pid)
-            .is_some_and(|p| p.starts_with(tx.target_path.join("Contents/MacOS")))
+    let cand = match tx.candidate_pid {
+        Some(pid) => Some(ProcId {
+            pid,
+            start_ticks: tx.candidate_start_ticks,
+        }),
+        None => us::read_ack(paths, &tx.nonce, false).map(|a| ProcId {
+            pid: a.pid,
+            start_ticks: a.start_ticks,
+        }),
+    };
+    if let Some(who) = cand
+        && ops.pid_alive(who.pid)
+        && ops.runs_from(who, &tx.target_path)
     {
-        ops.terminate(pid, t.terminate_grace);
+        ops.terminate_verified(who, &tx.target_path, t.terminate_grace);
     }
     let engine = match engine {
         Some(e) => e,
@@ -1254,22 +1582,66 @@ fn roll_back(
 // ---------------------------------------------------------------------------------------------
 // The candidate (new build started with --update-ack)
 
+/// Which installed app this process is, as candidate admission and startup recovery see it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Identity {
+    /// macOS: the canonical executable (inside the `.app`). Linux: the canonical path of the
+    /// AppImage this process was proven to run from ([`super::appimage::current_backing`]).
+    pub path: PathBuf,
+    /// Linux: that AppImage's SHA-256, hashed through its verified descriptor.
+    pub sha256: Option<String>,
+}
+
+impl Identity {
+    /// This process: the verified AppImage on Linux (`None` without one, e.g. in
+    /// extract-and-run mode), the executable elsewhere.
+    pub fn current(exe: Option<&Path>) -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = exe;
+            let b = super::appimage::current_backing()?;
+            let sha256 = b.sha256().ok()?;
+            Some(Self {
+                path: b.path,
+                sha256: Some(sha256),
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            exe.map(|e| Self {
+                path: e.to_path_buf(),
+                sha256: None,
+            })
+        }
+    }
+
+    /// Whether this is the build `tx` installs: on Linux exactly the target AppImage with the
+    /// new digest; elsewhere an executable inside the target bundle.
+    fn is_new_build_of(&self, tx: &UpdateTx) -> bool {
+        if cfg!(target_os = "linux") {
+            self.path == tx.target_path && self.sha256.is_some() && self.sha256 == tx.new_sha256
+        } else {
+            self.path.starts_with(&tx.target_path)
+        }
+    }
+}
+
 /// Admission of the new build: its `tx-<nonce>-state` is `active`, the journal is this
-/// transaction in `verifying`, this executable is inside its target and this build is its new
-/// version. Then writes `ack-<nonce>-started`. On `Err` the process must exit at once, with no
-/// side effects. Call before starting Rune or the engine.
+/// transaction in `verifying`, this process is its target's new build ([`Identity`]) and this
+/// build is its new version. Then writes `ack-<nonce>-started`. On `Err` the process must exit
+/// at once, with no side effects. Call before starting Rune or the engine.
 pub fn candidate_admit_and_mark_started(
     paths: &UpdatePaths,
     nonce: &Nonce,
-    exe: &Path,
+    me: &Identity,
 ) -> Result<CandidateToken, String> {
-    candidate_admit_with(paths, nonce, exe, env!("CARGO_PKG_VERSION"))
+    candidate_admit_with(paths, nonce, me, env!("CARGO_PKG_VERSION"))
 }
 
 fn candidate_admit_with(
     paths: &UpdatePaths,
     nonce: &Nonce,
-    exe: &Path,
+    me: &Identity,
     version: &str,
 ) -> Result<CandidateToken, String> {
     if us::read_tx_state(paths, nonce) != Some(TxControlState::Active) {
@@ -1280,7 +1652,7 @@ fn candidate_admit_with(
         .flatten()
         .filter(|tx| tx.nonce == *nonce && tx.phase == TxPhase::Verifying)
         .ok_or("no matching update transaction")?;
-    if !exe.starts_with(&tx.target_path) {
+    if !me.is_new_build_of(&tx) {
         return Err("not running from the updated app".into());
     }
     if tx.new_version != version {
@@ -1289,30 +1661,15 @@ fn candidate_admit_with(
             tx.new_version
         ));
     }
-    us::write_ack(
-        paths,
-        &AckRecord {
-            nonce: nonce.clone(),
-            pid: std::process::id(),
-            ready_at: None,
-        },
-    )
-    .map_err(|e| e.to_string())?;
+    us::write_ack(paths, &AckRecord::mine(nonce.clone(), None)).map_err(|e| e.to_string())?;
     Ok(CandidateToken::new(nonce.clone()))
 }
 
 /// Stage 2: the engine holds `engine.lock` (admitted again after taking it) and the tray (or
 /// fallback window) is up. Independent of the driver and permissions.
 pub fn candidate_mark_ready(paths: &UpdatePaths, nonce: &Nonce) -> Result<(), String> {
-    us::write_ack(
-        paths,
-        &AckRecord {
-            nonce: nonce.clone(),
-            pid: std::process::id(),
-            ready_at: Some(us::now_unix()),
-        },
-    )
-    .map_err(|e| e.to_string())
+    us::write_ack(paths, &AckRecord::mine(nonce.clone(), Some(us::now_unix())))
+        .map_err(|e| e.to_string())
 }
 
 /// What the candidate does after waiting.
@@ -1324,10 +1681,11 @@ pub enum CandidateDecision {
     Exit,
 }
 
-/// Polls `tx-<nonce>-state` until it is `committed` (then deletes the candidate's state and ack
-/// files) or `revoked`/missing. If `updating.lock` comes free while still `active` (the helper
-/// died after `ready`), takes it and commits on its own. Call after [`candidate_mark_ready`],
-/// on a worker thread; `stop` ends the wait with [`CandidateDecision::Exit`].
+/// Polls `tx-<nonce>-state` until the update is decided. Whenever `updating.lock` is free (the
+/// helper released it after committing or rolling back, or died), takes it and runs the locked
+/// commit check ([`self_commit`]): activate only once the commit is durable and its cleanup done.
+/// `revoked` or a missing state ends the wait with [`CandidateDecision::Exit`] at once. Call
+/// after [`candidate_mark_ready`], on a worker thread; `stop` ends the wait with `Exit`.
 pub fn candidate_wait_for_commit_or_takeover(
     paths: &UpdatePaths,
     nonce: &Nonce,
@@ -1339,16 +1697,10 @@ pub fn candidate_wait_for_commit_or_takeover(
             return CandidateDecision::Exit;
         }
         match us::read_tx_state(paths, nonce) {
-            Some(TxControlState::Committed) => {
-                rec::remove_state_and_acks(paths, nonce);
-                return CandidateDecision::Committed;
-            }
             Some(TxControlState::Revoked) | None => return CandidateDecision::Exit,
-            Some(TxControlState::Active) => {}
+            Some(TxControlState::Committed | TxControlState::Active) => {}
         }
-        if !UpdatingLock::is_held(paths)
-            && let Ok(Some(lock)) = UpdatingLock::try_acquire(paths)
-        {
+        if let Ok(Some(lock)) = UpdatingLock::try_acquire(paths) {
             let d = self_commit(paths, nonce);
             drop(lock);
             if d == CandidateDecision::Committed {
@@ -1360,10 +1712,19 @@ pub fn candidate_wait_for_commit_or_takeover(
     }
 }
 
-/// Under `updating.lock`: re-read both files and finish the commit the dead helper owed us. If
-/// the journal already reached `committed` before the helper died, publish that terminal state
-/// unconditionally; if still `verifying`, validate the candidate's ready ack and sample the clock
-/// immediately before transitioning the journal.
+/// The candidate's locked commit check, under `updating.lock`. Linux reports a writeback error
+/// once per open file description, so an earlier failed directory `fsync` is never taken as
+/// settled; instead:
+///
+/// - no journal (`read_tx() == Ok(None)`) and `tx-<nonce>-state == committed`: the helper (or
+///   recovery) finished both phases of the commit before releasing the lock → activate;
+/// - the journal is still there for this transaction, `committed` (in the journal or the state
+///   file): the helper died or failed during the commit → redo the whole two-phase commit
+///   ([`rec::commit_two_phase`]); activate only if it succeeds;
+/// - still `verifying` and `active` (the helper died after `ready`): commit on our own, if our
+///   ready ack was timely and the commit deadline hasn't passed (the clock is sampled after the
+///   files are read and checked);
+/// - anything else (unreadable journal, another transaction, rolled back) → exit, untouched.
 fn self_commit(paths: &UpdatePaths, nonce: &Nonce) -> CandidateDecision {
     self_commit_with(paths, nonce, us::now_unix)
 }
@@ -1373,54 +1734,45 @@ fn self_commit_with(
     nonce: &Nonce,
     mut now: impl FnMut() -> u64,
 ) -> CandidateDecision {
-    let tx = us::read_tx(paths)
-        .ok()
-        .flatten()
-        .filter(|tx| tx.nonce == *nonce);
-    match us::read_tx_state(paths, nonce) {
-        Some(TxControlState::Committed) => {
-            if let Some(tx) = tx {
-                let _ = rec::remove_path(&tx.staging_path);
-                let _ = us::remove_tx(paths);
-            }
-            CandidateDecision::Committed
+    let state = us::read_tx_state(paths, nonce);
+    let tx = match us::read_tx(paths) {
+        Ok(None) => {
+            return if state == Some(TxControlState::Committed) {
+                CandidateDecision::Committed
+            } else {
+                CandidateDecision::Exit
+            };
         }
-        Some(TxControlState::Active) => {
-            let Some(mut tx) = tx else {
+        Ok(Some(tx)) if tx.nonce == *nonce => tx,
+        Ok(Some(_)) | Err(_) => return CandidateDecision::Exit,
+    };
+    let finish = |tx: &UpdateTx| match rec::commit_two_phase(paths, &AppOps, tx) {
+        Ok(()) => CandidateDecision::Committed,
+        Err(e) => {
+            AppOps.log(&format!("couldn't finish the commit: {e}"));
+            CandidateDecision::Exit
+        }
+    };
+    match (state, tx.phase) {
+        (Some(TxControlState::Committed), TxPhase::Committed | TxPhase::Verifying)
+        | (Some(TxControlState::Active), TxPhase::Committed) => finish(&tx),
+        (Some(TxControlState::Active), TxPhase::Verifying) => {
+            let me = ProcId::current();
+            let Some(ack) = us::read_ack(paths, nonce, true).filter(|a| {
+                ProcId {
+                    pid: a.pid,
+                    start_ticks: a.start_ticks,
+                }
+                .matches(&me)
+            }) else {
                 return CandidateDecision::Exit;
             };
-            match tx.phase {
-                TxPhase::Committed => {
-                    if us::write_tx_state(paths, nonce, TxControlState::Committed).is_err() {
-                        return CandidateDecision::Exit;
-                    }
-                    let _ = rec::remove_path(&tx.staging_path);
-                    let _ = us::remove_tx(paths);
-                    CandidateDecision::Committed
-                }
-                TxPhase::Verifying => {
-                    let me = std::process::id();
-                    let Some(ack) = us::read_ack(paths, nonce, true).filter(|a| a.pid == me) else {
-                        return CandidateDecision::Exit;
-                    };
-                    if !ready_ack_timely(&tx, &ack, now()) {
-                        return CandidateDecision::Exit;
-                    }
-                    tx.phase = TxPhase::Committed;
-                    if us::write_tx(paths, &tx).is_err() {
-                        return CandidateDecision::Exit;
-                    }
-                    if us::write_tx_state(paths, nonce, TxControlState::Committed).is_err() {
-                        return CandidateDecision::Exit;
-                    }
-                    let _ = rec::remove_path(&tx.staging_path);
-                    let _ = us::remove_tx(paths);
-                    CandidateDecision::Committed
-                }
-                _ => CandidateDecision::Exit,
+            if !ready_ack_timely(&tx, &ack, now()) {
+                return CandidateDecision::Exit;
             }
+            finish(&tx)
         }
-        Some(TxControlState::Revoked) | None => CandidateDecision::Exit,
+        _ => CandidateDecision::Exit,
     }
 }
 
@@ -1453,10 +1805,13 @@ pub fn startup_recovery(exe: &Path) -> RecoveryOutcome {
     let Some(paths) = UpdatePaths::default_location() else {
         return RecoveryOutcome::NoTransaction;
     };
+    // Linux: the restored app is recognized by its verified AppImage path, never by the
+    // executable inside the FUSE mount.
+    let me = Identity::current(Some(exe)).map_or_else(|| exe.to_path_buf(), |i| i.path);
     let out = recover_update(
         &paths,
         RecoveryMode::Startup {
-            exe: exe.to_path_buf(),
+            exe: me,
             version: env!("CARGO_PKG_VERSION").to_owned(),
         },
     );
@@ -1478,6 +1833,15 @@ pub fn run_recover_update() -> i32 {
     let out = recover_update(&paths, RecoveryMode::Manual);
     eprintln!("oto: update recovery: {out:?}");
     match out {
+        RecoveryOutcome::CommitPending(e) => {
+            eprintln!(
+                "oto: the update is committed but couldn't be finished: {e}{}",
+                helper_log_path()
+                    .map(|p| format!(" (details in {})", p.display()))
+                    .unwrap_or_default()
+            );
+            1
+        }
         RecoveryOutcome::Deferred(_) | RecoveryOutcome::RelaunchFailed(_) => 1,
         _ => 0,
     }
@@ -1524,7 +1888,8 @@ fn owned_staging_dir(path: &Path, nonce: &Nonce) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
-    if !meta.file_type().is_dir() {
+    // A staged `.app` directory (macOS) or AppImage file (Linux); never a symlink.
+    if !(meta.file_type().is_dir() || meta.file_type().is_file()) {
         return false;
     }
     #[cfg(unix)]
@@ -1617,7 +1982,18 @@ fn cleanup_stale_files_with(paths: &UpdatePaths, max_age: Duration) {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "linux_tests.rs"]
+mod linux_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "packaged_tests.rs"]
+mod packaged_tests;
+
 #[cfg(test)]
+// The bundle-swap protocol fixtures drive the macOS tests; Linux runs the same protocol over
+// AppImages in `updater::linux_tests`.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 mod tests {
     use super::*;
     use crate::updater::verify::UpdateInfo;
@@ -1633,6 +2009,7 @@ mod tests {
         app.join("Contents/MacOS/oto-app")
     }
 
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn dev_builds_and_bare_binaries_are_unsupported() {
         let dev = InstallMode::Unsupported(UnsupportedReason::DevBuild);
@@ -1775,11 +2152,27 @@ mod tests {
             old_pid: 42,
             commit_fd: 5,
             ready_fd: 7,
+            old_sha256: None,
+            new_sha256: None,
         };
         assert_eq!(
             parse_cli_mode(a.to_args()).unwrap(),
             CliMode::FinishUpdate(a.clone())
         );
+        // Linux carries both AppImage digests; anything but a SHA-256 is refused.
+        let d = HelperArgs {
+            old_sha256: Some("a".repeat(64)),
+            new_sha256: Some("b".repeat(64)),
+            ..a.clone()
+        };
+        assert_eq!(
+            parse_cli_mode(d.to_args()).unwrap(),
+            CliMode::FinishUpdate(d.clone())
+        );
+        let mut bad_digest = d.to_args();
+        let last = bad_digest.len() - 1;
+        bad_digest[last] = "../etc".into();
+        assert!(parse_cli_mode(bad_digest).is_err());
         let os = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
         assert_eq!(
             parse_cli_mode(os(&["--update-ack", "abc"])).unwrap(),
@@ -1848,7 +2241,7 @@ mod tests {
 
     impl RecoveryOps for Fake {
         fn swap(&self, a: &Path, b: &Path) -> io::Result<()> {
-            rename_swap(a, b)
+            rec::sys::rename_swap(a, b)
         }
         fn register(&self, _: &Path) {}
         fn bundle_version(&self, app: &Path) -> Option<String> {
@@ -2008,6 +2401,7 @@ mod tests {
             &w.staged,
             &w.target,
             "1.0.0",
+            None,
             &w.paths,
             &verify_ops,
             &w.helper_exe,
@@ -2048,8 +2442,11 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(5));
             };
-            let exe = target.join("Contents/MacOS/oto-app");
-            candidate_admit_with(&paths, &n, &exe, "1.1.0").unwrap();
+            let me = Identity {
+                path: target.join("Contents/MacOS/oto-app"),
+                sha256: None,
+            };
+            candidate_admit_with(&paths, &n, &me, "1.1.0").unwrap();
             let _engine = hold_engine_lock(&paths, std::process::id());
             candidate_mark_ready(&paths, &n).unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -2541,23 +2938,54 @@ mod tests {
             helper_path: w.paths.update_helper(n),
             candidate_pid: None,
             relaunch_pending: false,
+            old_sha256: Some("a".repeat(64)),
+            new_sha256: Some("b".repeat(64)),
+            candidate_start_ticks: None,
         };
         us::write_tx(&w.paths, &tx).unwrap();
         us::write_tx_state(&w.paths, n, TxControlState::Active).unwrap();
         tx
     }
 
+    /// The new build of `w`'s target, as this platform identifies it.
+    fn new_build(w: &World) -> Identity {
+        if cfg!(target_os = "linux") {
+            Identity {
+                path: w.target.clone(),
+                sha256: Some("b".repeat(64)),
+            }
+        } else {
+            Identity {
+                path: w.target.join("Contents/MacOS/oto-app"),
+                sha256: None,
+            }
+        }
+    }
+
     #[test]
     fn candidate_admission_rules() {
         let w = World::new();
         let n = Nonce::parse("c1").unwrap();
-        let exe = w.target.join("Contents/MacOS/oto-app");
+        let exe = new_build(&w);
         assert!(candidate_admit_with(&w.paths, &n, &exe, "1.1.0").is_err());
         verifying(&w, &n);
         assert!(candidate_admit_with(&w.paths, &n, &exe, "1.2.0").is_err());
-        assert!(
-            candidate_admit_with(&w.paths, &n, Path::new("/elsewhere/oto-app"), "1.1.0").is_err()
-        );
+        let elsewhere = Identity {
+            path: "/elsewhere/oto-app".into(),
+            ..exe.clone()
+        };
+        assert!(candidate_admit_with(&w.paths, &n, &elsewhere, "1.1.0").is_err());
+        if cfg!(target_os = "linux") {
+            // The right path holding other bytes (the old build, or anything else) is refused,
+            // as is an identity without a digest.
+            for sha in [Some("a".repeat(64)), None] {
+                let wrong = Identity {
+                    sha256: sha,
+                    ..exe.clone()
+                };
+                assert!(candidate_admit_with(&w.paths, &n, &wrong, "1.1.0").is_err());
+            }
+        }
         assert!(
             candidate_admit_with(&w.paths, &Nonce::parse("c2").unwrap(), &exe, "1.1.0").is_err()
         );
@@ -2619,6 +3047,7 @@ mod tests {
                 nonce: n.clone(),
                 pid: std::process::id(),
                 ready_at: Some(stage2 + 1),
+                start_ticks: None,
             },
         )
         .unwrap();
@@ -2640,6 +3069,7 @@ mod tests {
                 nonce: n.clone(),
                 pid: std::process::id(),
                 ready_at: Some(stage2),
+                start_ticks: None,
             },
         )
         .unwrap();

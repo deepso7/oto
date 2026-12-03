@@ -697,7 +697,15 @@ fn check_update(job: UpdateJob) {
         return;
     };
     std::thread::spawn(move || {
-        let r = match verify::current_os_version() {
+        // Distro builds without the `updater` feature, or `OTO_NO_UPDATE_CHECK=1`: no request.
+        let os = if updater::keys::update_checks_enabled() {
+            verify::current_os_version()
+        } else {
+            let e = "Update checks are turned off in this build.".to_owned();
+            h.update(move |s, _| s.update_checked(job.generation, Err(e)));
+            return;
+        };
+        let r = match os {
             Some(os) => verify::check_manifest(
                 &*updater::http::system_transport(),
                 VERSION,
@@ -1120,10 +1128,12 @@ fn dispatch_cli() -> Launch {
         CliMode::FinishUpdate(args) => std::process::exit(apply::run_helper(&args)),
         CliMode::RecoverUpdate => std::process::exit(apply::run_recover_update()),
         CliMode::UpdateAck(nonce) => {
+            // macOS: the executable inside the bundle; Linux: the AppImage proven to back this
+            // process, and its digest.
             let token = UpdatePaths::default_location()
-                .zip(exe())
-                .and_then(|(paths, exe)| {
-                    apply::candidate_admit_and_mark_started(&paths, &nonce, &exe).ok()
+                .zip(apply::Identity::current(exe().as_deref()))
+                .and_then(|(paths, me)| {
+                    apply::candidate_admit_and_mark_started(&paths, &nonce, &me).ok()
                 });
             match token {
                 Some(t) => *CANDIDATE.lock().unwrap() = Some(t),
@@ -1172,6 +1182,11 @@ fn normal_startup(exe: Option<&Path>) {
 }
 
 fn main() {
+    // First, while this is the only thread: take the AppImage runtime's backing-file handoff
+    // and mark every inherited descriptor (its keepalive pipe among them) close-on-exec, so no
+    // child ever pins the AppImage's FUSE mount (Plan 0005, Decision 6).
+    #[cfg(target_os = "linux")]
+    updater::appimage::capture_handoff_and_seal_fds();
     let launch = dispatch_cli();
     // After the update modes are settled: never for the helper or recovery, and an update's
     // candidate claims only once its update commits (`candidate_ready`).

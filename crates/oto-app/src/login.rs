@@ -240,17 +240,21 @@ pub(crate) mod linux {
         })
     }
 
-    /// The AppImage this process runs from, if `$APPIMAGE` names a real one: an absolute path
-    /// to a regular file (not a symlink) ending in `.AppImage`. The updater (Phase 3) narrows
-    /// this to the image whose backing inode it verified.
+    /// The AppImage this process runs from, if `$APPIMAGE` names it provably: an absolute,
+    /// canonical path ending in `.AppImage` whose `O_NOFOLLOW` descriptor is the backing inode
+    /// the AppImage runtime handed over, with this executable on its FUSE mount
+    /// ([`crate::updater::appimage::verify_appimage_backing`], the identity the updater uses
+    /// too). `None` in extract-and-run mode.
     pub(crate) fn verified_appimage_path(appimage: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
         let p = PathBuf::from(appimage?);
-        let meta = p.symlink_metadata().ok()?;
         let named = p
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.ends_with(".AppImage"));
-        (p.is_absolute() && meta.file_type().is_file() && named).then_some(p)
+        if !named {
+            return None;
+        }
+        crate::updater::appimage::verify_appimage_backing(&p).map(|b| b.path)
     }
 
     /// What the entry should start: the AppImage, else the installed executable. `None` when
@@ -619,17 +623,22 @@ mod linux_tests {
 
     #[test]
     fn only_a_real_appimage_counts() {
-        let dir = dirs::home_dir()
-            .unwrap()
-            .join("tmp")
-            .join(format!("oto-login-test-{}", std::process::id()));
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("oto-login-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
         let image = dir.join("Oto.AppImage");
         std::fs::write(&image, b"\x7fELF").unwrap();
         let link = dir.join("Link.AppImage");
         std::os::unix::fs::symlink(&image, &link).unwrap();
         let other = dir.join("oto-app");
         std::fs::write(&other, b"").unwrap();
+        // Without the runtime's handoff (extract-and-run, a plain binary): nothing is verified.
+        crate::updater::appimage::fake_handoff(None, true);
+        assert_eq!(verified_appimage_path(Some(image.as_os_str())), None);
+        // With it, only the handed-over inode counts.
+        let m = std::fs::metadata(&image).unwrap();
+        crate::updater::appimage::fake_handoff(Some((m.dev(), m.ino())), true);
         assert_eq!(
             verified_appimage_path(Some(image.as_os_str())),
             Some(image.clone())
@@ -638,6 +647,7 @@ mod linux_tests {
         assert_eq!(verified_appimage_path(Some(other.as_os_str())), None);
         assert_eq!(verified_appimage_path(Some("Oto.AppImage".as_ref())), None);
         assert_eq!(verified_appimage_path(None), None);
+        crate::updater::appimage::fake_handoff(None, false);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # Signing and notarization credentials for a release build in GitHub Actions
-# (.github/workflows/macos-release.yml). CI only: it refuses to run anywhere else, so it can
+# (.github/workflows/release.yml). CI only: it refuses to run anywhere else, so it can
 # never touch a developer's own keychain. See packaging/macos/README.md, "Releasing from CI".
 #
 #   scripts/macos/ci-keychain.sh setup     temporary keychain + Developer ID identity +

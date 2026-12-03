@@ -27,9 +27,34 @@ pub const TRUSTED_KEYS: &[TrustedKey] = &[TrustedKey {
     ],
 }];
 
+/// Whether this is an official release build: compiled by release CI with
+/// `OTO_OFFICIAL_BUILD=1` (Linux's counterpart of the macOS Developer ID team, `OTO_TEAM_ID`).
+/// Only official builds replace themselves, and they never honour `OTO_UPDATE_URL`. `build.rs`
+/// makes Cargo rebuild when the variable changes.
+pub fn is_official_build() -> bool {
+    option_env!("OTO_OFFICIAL_BUILD") == Some("1")
+}
+
+/// Whether update checks run at all: the `updater` cargo feature is on (distro packages may
+/// build without it) and `OTO_NO_UPDATE_CHECK` isn't set to a true value.
+pub fn update_checks_enabled() -> bool {
+    checks_enabled_with(
+        cfg!(feature = "updater"),
+        std::env::var_os("OTO_NO_UPDATE_CHECK").as_deref(),
+    )
+}
+
+fn checks_enabled_with(feature: bool, no_check: Option<&std::ffi::OsStr>) -> bool {
+    feature
+        && !no_check.is_some_and(|v| {
+            !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false") && v != "no"
+        })
+}
+
 /// The manifest URL to fetch. `OTO_UPDATE_URL` overrides it only in debug builds and in builds
-/// without a Developer ID team (dev and ad-hoc builds), never in a release build signed for
-/// distribution. An override that is not a valid `https://` URL is ignored.
+/// that aren't official (macOS: no Developer ID team; Linux: no `OTO_OFFICIAL_BUILD=1`), never
+/// in a release build made for distribution. An override that is not a valid `https://` URL is
+/// ignored.
 pub fn manifest_url() -> String {
     url_with_override(
         override_allowed(),
@@ -38,7 +63,20 @@ pub fn manifest_url() -> String {
 }
 
 fn override_allowed() -> bool {
-    cfg!(debug_assertions) || crate::driver::TEAM_ID.is_none()
+    override_allowed_with(cfg!(debug_assertions), distribution_build())
+}
+
+/// A build made for distribution: Developer ID-signed on macOS, official elsewhere.
+fn distribution_build() -> bool {
+    if cfg!(target_os = "macos") {
+        crate::driver::TEAM_ID.is_some()
+    } else {
+        is_official_build()
+    }
+}
+
+fn override_allowed_with(debug: bool, distribution: bool) -> bool {
+    debug || !distribution
 }
 
 fn url_with_override(allowed: bool, value: Option<&str>) -> String {
@@ -75,9 +113,37 @@ mod tests {
         ] {
             assert_eq!(url_with_override(true, Some(bad)), MANIFEST_URL, "{bad}");
         }
-        // A release build signed with a team never honours it.
-        if !cfg!(debug_assertions) && crate::driver::TEAM_ID.is_some() {
+        // A release build made for distribution never honours it.
+        if !cfg!(debug_assertions) && distribution_build() {
             assert!(!override_allowed());
+        }
+        assert!(!override_allowed_with(false, true));
+        assert!(override_allowed_with(false, false));
+        assert!(override_allowed_with(true, true));
+    }
+
+    #[test]
+    fn official_builds_are_marked_at_compile_time_only() {
+        assert_eq!(
+            is_official_build(),
+            option_env!("OTO_OFFICIAL_BUILD") == Some("1")
+        );
+        // Off Linux the macOS team decides; on Linux only OTO_OFFICIAL_BUILD=1 does.
+        if cfg!(target_os = "linux") {
+            assert_eq!(distribution_build(), is_official_build());
+        }
+    }
+
+    #[test]
+    fn update_checks_can_be_turned_off() {
+        use std::ffi::OsStr;
+        assert!(checks_enabled_with(true, None));
+        assert!(!checks_enabled_with(false, None));
+        for off in ["1", "true", "yes"] {
+            assert!(!checks_enabled_with(true, Some(OsStr::new(off))), "{off}");
+        }
+        for on in ["", "0", "false", "FALSE", "no"] {
+            assert!(checks_enabled_with(true, Some(OsStr::new(on))), "{on:?}");
         }
     }
 

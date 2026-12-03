@@ -22,6 +22,10 @@ mod platform;
 mod state;
 /// "Hear yourself": live microphone-to-speakers monitoring through the real DSP chain.
 pub mod test_capture;
+/// The Linux AppImage side of app updates (digest identity, verified exchange, rollback repair,
+/// `pidfd` termination), shared with oto-app and oto-cli.
+#[cfg(target_os = "linux")]
+pub mod update_linux;
 /// Recovery of an app update whose helper died (shared by oto-app and `oto recover-update`).
 pub mod update_recovery;
 /// On-disk state of an in-progress app update (lock, journal, candidate signals), shared with
@@ -29,7 +33,8 @@ pub mod update_recovery;
 pub mod update_state;
 
 pub use update_state::{
-    AckRecord, CandidateToken, Nonce, TxControlState, TxPhase, UpdatePaths, UpdateTx, UpdatingLock,
+    AckRecord, CandidateToken, Nonce, ProcId, TxControlState, TxPhase, UpdatePaths, UpdateTx,
+    UpdatingLock,
 };
 
 pub use control::{available_tiers, model_for};
@@ -873,6 +878,9 @@ mod tests {
             helper_path: "/tmp/h".into(),
             candidate_pid: None,
             relaunch_pending: false,
+            old_sha256: None,
+            new_sha256: None,
+            candidate_start_ticks: None,
         }
     }
 
@@ -936,10 +944,19 @@ mod tests {
                 "{phase:?}"
             );
         }
-        // Prepared and terminal phases do not block.
-        for phase in [TxPhase::Prepared, TxPhase::Committed, TxPhase::RolledBack] {
+        // Prepared and terminal phases do not block...
+        for phase in [TxPhase::Prepared, TxPhase::RolledBack] {
             write_tx(&p, &tx(&n, phase)).unwrap();
             assert!(admit_and_lock(Some(&t.0), None, || {}).is_ok(), "{phase:?}");
+        }
+        // ...except, on Linux, a committed journal still on disk: its two-phase cleanup hasn't
+        // finished, so desktop and CLI engines alike wait for recovery to remove it.
+        write_tx(&p, &tx(&n, TxPhase::Committed)).unwrap();
+        let r = admit_and_lock(Some(&t.0), None, || {});
+        if cfg!(target_os = "linux") {
+            assert_eq!(r.err().as_deref(), Some(UPDATING));
+        } else {
+            assert!(r.is_ok());
         }
         remove_tx(&p).unwrap();
         assert!(lock_is_free(&t.0));

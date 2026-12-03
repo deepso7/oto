@@ -74,7 +74,9 @@ impl InstanceLock {
                 let _ = file
                     .set_len(0)
                     .and_then(|()| file.rewind())
-                    .and_then(|()| writeln!(file, "{}", std::process::id()))
+                    .and_then(|()| {
+                        file.write_all(crate::update_state::lock_holder_record().as_bytes())
+                    })
                     .and_then(|()| file.sync_data());
                 Ok(Some(Self { file }))
             }

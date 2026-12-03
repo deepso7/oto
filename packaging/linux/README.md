@@ -138,8 +138,9 @@ Set `OTO_NO_UPDATE_CHECK=1` in the environment to turn update checks off entirel
 
 **Distro packagers:** your package manager owns updates. Packages in `/usr` already get notify
 only; to drop the check (and its network request) too, build without the updater's cargo
-feature (see `crates/oto-app/Cargo.toml`) or ship with `OTO_NO_UPDATE_CHECK=1` set. Never set
-`OTO_OFFICIAL_BUILD=1`: it marks release CI builds and enables self-update.
+feature (`cargo build --release -p oto-app --no-default-features`, which also leaves out the HTTP
+and TLS stack) or ship with `OTO_NO_UPDATE_CHECK=1` set. Never set `OTO_OFFICIAL_BUILD=1`: it
+marks release CI builds and enables self-update.
 
 ## Building
 
