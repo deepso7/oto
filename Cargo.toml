@@ -27,6 +27,10 @@ oto-sign = { path = "crates/oto-sign" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "70eff81165e9854834a75f17753edb6c96ab2ab7" }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "70eff81165e9854834a75f17753edb6c96ab2ab7" }
 
+# Unoptimized oto-dsp runs Oto-1 at ~123% of a core and misses realtime deadlines.
+[profile.dev.package.oto-dsp]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

@@ -13,8 +13,14 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use lexopt::prelude::*;
 use oto_sign::envelope::{self, TrustedKey};
-use oto_sign::manifest::{self, MAX_ARCHIVE_BYTES, PLATFORM_MACOS, PlatformAsset, UpdateManifest};
-use oto_sign::{SemVer, extract_verified_zip, sha256_file, sign_envelope, verify_envelope};
+use oto_sign::manifest::{
+    self, AssetKind, MAX_ARCHIVE_BYTES, PLATFORM_MACOS, PayloadFragment, PlatformAsset,
+    UpdateManifest,
+};
+use oto_sign::{
+    SemVer, extract_verified_zip, merge_fragments, sha256_file, sign_envelope, verify_appimage,
+    verify_envelope,
+};
 
 const USAGE: &str = "\
 usage: oto-sign <command> [options]
@@ -23,10 +29,18 @@ commands:
   keygen [--key-id <id>]
       New Ed25519 keypair. Prints the key id, the OTO_UPDATE_SIGNING_KEY secret value and
       the public key (base64 and as a Rust TrustedKey literal).
-  make-payload --version <X.Y.Z> --zip <path> --driver-version <n> --min-driver-version <n>
-               --min-os <X.Y> [--repo <owner/name>] [--platform <key>] [--published-at <ts>]
-               --out <path>
-      Writes the unsigned manifest for a release archive.
+  make-payload --version <X.Y.Z> (--zip <path> | --asset <path>) --min-os <X.Y>
+               [--driver-version <n> --min-driver-version <n>] [--repo <owner/name>]
+               [--platform <key>] [--published-at <ts>] --out <path>
+      Writes the unsigned manifest for one release asset (default platform macos-universal,
+      which requires the driver revisions). For other platforms (linux-x86_64-appimage) the
+      driver revisions may be omitted, giving a fragment for merge-payload; AppImage assets
+      must carry the ELF + type-2 AppImage magic and end in .AppImage.
+  merge-payload --fragment <path>... --out <path> [--repo <owner/name>] [--published-at <ts>]
+      Merges per-platform fragments into one schema-1 manifest. Refuses differing version,
+      tag, release URL or schema, a platform key in two fragments, and conflicting driver
+      revisions; the macOS fragment's driver_version / min_driver_version are kept.
+      published_at defaults to the latest fragment's.
   sign --payload <path> --out <path> [--key-env <VAR>]
       Validates the manifest and signs it with every key in $VAR (default
       OTO_UPDATE_SIGNING_KEY): comma-separated <key_id>:<base64 seed> entries.
@@ -36,6 +50,9 @@ commands:
       --key-env, trusts the public halves of the signing keys in $VAR (as `sign` reads them).
   extract-verify --zip <path> --dest <dir> --expected-sha256 <hex> --expected-size <bytes>
       Checks and unpacks an update archive exactly as the updater does; prints the Oto.app path.
+  verify-appimage --appimage <path> --expected-sha256 <hex> --expected-size <bytes>
+      Checks an AppImage exactly as the updater does (regular file, size, ELF + AI\x02 magic,
+      SHA-256); prints its path.
   check-version-gt --candidate <X.Y.Z> --current <X.Y.Z>
       Exits 0 if candidate > current, 1 if not, 2 on bad input (a leading 'v' is allowed).
 ";
@@ -114,6 +131,7 @@ fn run() -> Result<ExitCode, String> {
             &[
                 "version",
                 "zip",
+                "asset",
                 "driver-version",
                 "min-driver-version",
                 "min-os",
@@ -123,6 +141,10 @@ fn run() -> Result<ExitCode, String> {
                 "out",
             ],
         )?),
+        "merge-payload" => merge_payload(&parse_opts(
+            &mut parser,
+            &["fragment", "out", "repo", "published-at"],
+        )?),
         "sign" => sign(&parse_opts(&mut parser, &["payload", "out", "key-env"])?),
         "verify" => verify(&parse_opts(
             &mut parser,
@@ -131,6 +153,10 @@ fn run() -> Result<ExitCode, String> {
         "extract-verify" => extract(&parse_opts(
             &mut parser,
             &["zip", "dest", "expected-sha256", "expected-size"],
+        )?),
+        "verify-appimage" => verify_appimage_cmd(&parse_opts(
+            &mut parser,
+            &["appimage", "expected-sha256", "expected-size"],
         )?),
         "check-version-gt" => {
             check_version_gt(&parse_opts(&mut parser, &["candidate", "current"])?)
@@ -199,37 +225,62 @@ fn keygen(opts: &Opts) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn now_timestamp() -> String {
+    let (y, mo, d, h, mi, s) = utc(now());
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
+}
+
+fn write_json(out: &str, value: &impl serde::Serialize) -> Result<(), String> {
+    let mut json = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    json.push('\n');
+    fs::write(out, &json).map_err(|e| format!("{out}: {e}"))?;
+    eprintln!("wrote {out}");
+    print!("{json}");
+    Ok(())
+}
+
 fn make_payload(opts: &Opts) -> Result<ExitCode, String> {
     let version = one(opts, "version")?;
     version.parse::<SemVer>()?;
-    let zip = PathBuf::from(one(opts, "zip")?);
+    let asset = PathBuf::from(match (opt(opts, "zip")?, opt(opts, "asset")?) {
+        (Some(p), None) | (None, Some(p)) => p,
+        (Some(_), Some(_)) => return Err("give --zip or --asset, not both".into()),
+        (None, None) => return Err("--zip (or --asset) is required".into()),
+    });
     let repo = opt(opts, "repo")?.unwrap_or(manifest::REPO);
     let platform = opt(opts, "platform")?.unwrap_or(PLATFORM_MACOS);
-    let file_name = zip
+    let file_name = asset
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or_else(|| format!("{}: no file name", zip.display()))?;
-    let (sha256, size) = sha256_file(&zip)?;
+        .ok_or_else(|| format!("{}: no file name", asset.display()))?;
+    let (sha256, size) = sha256_file(&asset)?;
     if size > MAX_ARCHIVE_BYTES {
         return Err(format!(
             "{} is {size} bytes, over the {MAX_ARCHIVE_BYTES}-byte limit",
-            zip.display()
+            asset.display()
         ));
+    }
+    if AssetKind::for_platform(platform) == Some(AssetKind::AppImage) {
+        // Refuse to publish anything the updater's own verifier would reject.
+        verify_appimage(&asset, &sha256, size)?;
     }
     let published_at = match opt(opts, "published-at")? {
         Some(ts) => ts.to_string(),
-        None => {
-            let (y, mo, d, h, mi, s) = utc(now());
-            format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
-        }
+        None => now_timestamp(),
     };
-    let m = UpdateManifest {
+    let fragment = PayloadFragment {
         schema: manifest::SCHEMA,
         version: version.to_string(),
         published_at,
         notes_url: manifest::notes_url(repo, version),
-        driver_version: num(opts, "driver-version")?,
-        min_driver_version: num(opts, "min-driver-version")?,
+        driver_version: opts
+            .contains_key("driver-version")
+            .then(|| num(opts, "driver-version"))
+            .transpose()?,
+        min_driver_version: opts
+            .contains_key("min-driver-version")
+            .then(|| num(opts, "min-driver-version"))
+            .transpose()?,
         platforms: BTreeMap::from([(
             platform.to_string(),
             PlatformAsset {
@@ -240,13 +291,37 @@ fn make_payload(opts: &Opts) -> Result<ExitCode, String> {
             },
         )]),
     };
-    m.validate_for_repo(repo)?;
-    let mut json = serde_json::to_string_pretty(&m).map_err(|e| e.to_string())?;
-    json.push('\n');
+    if fragment.drivers()?.is_none() && platform == PLATFORM_MACOS {
+        // Same errors as before for macOS invocations missing them.
+        num::<u32>(opts, "driver-version")?;
+        num::<u32>(opts, "min-driver-version")?;
+    }
+    fragment.validate_for_repo(repo)?;
     let out = one(opts, "out")?;
-    fs::write(out, &json).map_err(|e| format!("{out}: {e}"))?;
-    eprintln!("wrote {out}");
-    print!("{json}");
+    if fragment.drivers()?.is_some() {
+        // A complete manifest, written exactly as before.
+        write_json(out, &fragment.into_manifest()?)?;
+    } else {
+        write_json(out, &fragment)?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn merge_payload(opts: &Opts) -> Result<ExitCode, String> {
+    let repo = opt(opts, "repo")?.unwrap_or(manifest::REPO);
+    let paths = opts.get("fragment").map(Vec::as_slice).unwrap_or_default();
+    if paths.is_empty() {
+        return Err("give at least one --fragment".into());
+    }
+    let fragments = paths
+        .iter()
+        .map(|p| {
+            let bytes = fs::read(p).map_err(|e| format!("{p}: {e}"))?;
+            PayloadFragment::parse_for_repo(&bytes, repo).map_err(|e| format!("{p}: {e}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let m = merge_fragments(&fragments, repo, opt(opts, "published-at")?)?;
+    write_json(one(opts, "out")?, &m)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -376,6 +451,15 @@ fn extract(opts: &Opts) -> Result<ExitCode, String> {
     }
     let app = extract_verified_zip(&zip, &dest, sha, size)?;
     println!("{}", app.display());
+    Ok(ExitCode::SUCCESS)
+}
+
+fn verify_appimage_cmd(opts: &Opts) -> Result<ExitCode, String> {
+    let path = PathBuf::from(one(opts, "appimage")?);
+    let sha = one(opts, "expected-sha256")?;
+    let size: u64 = num(opts, "expected-size")?;
+    verify_appimage(&path, sha, size)?;
+    println!("{}", path.display());
     Ok(ExitCode::SUCCESS)
 }
 
