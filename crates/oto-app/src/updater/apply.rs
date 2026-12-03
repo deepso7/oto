@@ -1050,7 +1050,7 @@ impl PreparedUpdate {
                 .map_err(|e| format!("Couldn\u{2019}t read Oto\u{2019}s AppImage: {e}"))?,
         );
         #[cfg(not(target_os = "linux"))]
-        let old_sha256 = None;
+        let old_sha256: Option<String> = None;
         let mut p = Self::prepare_with(
             staged,
             target,
@@ -2590,6 +2590,7 @@ mod tests {
                 &w.staged,
                 &w.target,
                 "1.0.0",
+                None,
                 &w.paths,
                 &Fake::default(),
                 &w.helper_exe,
@@ -2615,6 +2616,7 @@ mod tests {
             &w.staged,
             &w.target,
             "1.0.0",
+            None,
             &w.paths,
             &Fake::default(),
             &w.helper_exe,
@@ -2632,6 +2634,7 @@ mod tests {
             &w.staged,
             &w.target,
             "1.0.0",
+            None,
             &w.paths,
             &bad,
             &w.helper_exe,
@@ -2674,6 +2677,9 @@ mod tests {
                 helper_path: w.paths.update_helper(&old),
                 candidate_pid: None,
                 relaunch_pending: false,
+                old_sha256: None,
+                new_sha256: None,
+                candidate_start_ticks: None,
             },
         )
         .unwrap();
@@ -2703,6 +2709,9 @@ mod tests {
             helper_path: w.paths.update_helper(&n),
             candidate_pid: None,
             relaunch_pending: false,
+            old_sha256: None,
+            new_sha256: None,
+            candidate_start_ticks: None,
         };
         us::write_tx(&w.paths, &busy).unwrap();
         tx = Some(busy);
@@ -2758,8 +2767,16 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(5));
             };
-            candidate_admit_with(&paths, &n, &target.join("Contents/MacOS/oto-app"), "1.1.0")
-                .unwrap();
+            candidate_admit_with(
+                &paths,
+                &n,
+                &Identity {
+                    path: target.join("Contents/MacOS/oto-app"),
+                    sha256: None,
+                },
+                "1.1.0",
+            )
+            .unwrap();
             // Hangs; then sees revocation (or its files gone) and exits.
             let stop = AtomicBool::new(false);
             let d =
@@ -2793,8 +2810,16 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(5));
             };
-            candidate_admit_with(&paths, &n, &target.join("Contents/MacOS/oto-app"), "1.1.0")
-                .unwrap();
+            candidate_admit_with(
+                &paths,
+                &n,
+                &Identity {
+                    path: target.join("Contents/MacOS/oto-app"),
+                    sha256: None,
+                },
+                "1.1.0",
+            )
+            .unwrap();
             // Writes ready and immediately crashes (engine.lock released, PID dead).
             let engine = hold_engine_lock(&paths, std::process::id());
             candidate_mark_ready(&paths, &n).unwrap();
@@ -2826,8 +2851,16 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(5));
             };
-            candidate_admit_with(&paths, &n, &target.join("Contents/MacOS/oto-app"), "1.1.0")
-                .unwrap();
+            candidate_admit_with(
+                &paths,
+                &n,
+                &Identity {
+                    path: target.join("Contents/MacOS/oto-app"),
+                    sha256: None,
+                },
+                "1.1.0",
+            )
+            .unwrap();
             let _engine = hold_engine_lock(&paths, std::process::id());
             // Establish a late ready ack (recorded ready_at past the persisted stage2_deadline)
             // before the helper checks it.
@@ -2839,6 +2872,7 @@ mod tests {
                     nonce: n.clone(),
                     pid: std::process::id(),
                     ready_at: Some(late),
+                    start_ticks: None,
                 },
             )
             .unwrap();
@@ -2915,6 +2949,7 @@ mod tests {
             &w.staged,
             &w.target,
             "1.0.0",
+            None,
             &w.paths,
             &Fake::default(),
             &w.helper_exe,
