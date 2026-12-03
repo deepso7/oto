@@ -1,0 +1,255 @@
+# Checks Linux support on a clean Ubuntu 24.04 (the Linux build and glibc floor), with no
+# secrets and read-only access (fork PRs included):
+# - the build dependencies are exactly libpipewire-0.3-dev, libclang-dev and pkg-config;
+# - cargo fmt, clippy (warnings are errors) and the workspace tests, including oto-sign and the
+#   counting-allocator no-alloc tests;
+# - the PipeWire backend against Noble's stock PipeWire 1.0.x and WirePlumber 0.4.17, in the
+#   isolated session crates/oto-engine/tests/pipewire.rs boots itself (required, never skipped);
+# - the pinned, patched type2-runtime (cached; its SHA-256 is checked on every use);
+# - the .tar.gz, .deb and AppImage from scripts/linux/, which refuse bundled system libraries
+#   and binaries needing glibc > 2.39, then the .deb installed with apt and the AppImage run
+#   through FUSE, and the packaged-AppImage updater tests (see "Packaged AppImage tests").
+# Releases themselves: release.yml. The macOS side: macos-pr-check.yml.
+name: Linux PR check
+
+on:
+  pull_request:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - crates/**
+      - scripts/linux/**
+      - packaging/linux/**
+      - .github/workflows/linux-*.yml
+  push:
+    branches: [main]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - crates/**
+      - scripts/linux/**
+      - packaging/linux/**
+      - .github/workflows/linux-*.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-pr-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  # Build dependencies (proven sufficient here) plus what the tests and packaging run.
+  APT_PACKAGES: >-
+    libpipewire-0.3-dev libclang-dev pkg-config
+    pipewire pipewire-bin wireplumber pipewire-pulse dbus-x11 dbus-bin
+    squashfs-tools fuse3 desktop-file-utils appstream
+
+jobs:
+  lint:
+    name: fmt and clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends libpipewire-0.3-dev libclang-dev pkg-config
+
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install   # the one pinned in rust-toolchain.toml
+          rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-pr-check-lint
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: cargo fmt
+        run: cargo fmt --all --check
+
+      - name: cargo clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+  build:
+    name: Test, package and run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      # The pinned runtime, cached outside target/ and passed to appimage.sh and to the
+      # packaged-AppImage tests.
+      OTO_TYPE2_RUNTIME: ${{ github.workspace }}/.cache/type2-runtime/runtime-x86_64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install build, test and packaging dependencies
+        run: |
+          sudo apt-get update -q
+          # shellcheck disable=SC2086 # a word list
+          sudo apt-get install -y -q --no-install-recommends $APT_PACKAGES
+          echo "PipeWire: $(pipewire --version | grep -o 'libpipewire [0-9.]*')"
+          echo "WirePlumber: $(wireplumber --version | grep -o 'libwireplumber [0-9.]*')"
+          ldd --version | head -n 1
+          ls -l /dev/fuse || true
+          command -v fusermount3
+
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install   # the one pinned in rust-toolchain.toml
+          rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-pr-check
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install cargo-deb
+        run: |
+          # Cached in ~/.cargo/bin by rust-cache after the first run on main.
+          if ! cargo deb --version 2> /dev/null | grep -q '^cargo-deb 3\.8\.0$'; then
+            cargo install cargo-deb --locked --version 3.8.0
+          fi
+          cargo deb --version
+
+      # Release mode, as macos-pr-check.yml does: realtime audio-callback timing and neural
+      # inference tests starve unoptimized on a 4-vCPU runner, and the packaging steps reuse the
+      # optimized dependencies. Engine lib tests are serialized for the same reason.
+      - name: Workspace tests
+        run: |
+          cargo test --release --locked --workspace --exclude oto-engine
+          cargo test --release --locked -p oto-engine --lib --test no_alloc -- --test-threads=1
+          cargo test --release --locked -p oto-engine --doc
+
+      # The test boots its own pipewire and `dbus-run-session -- wireplumber` with private
+      # runtime/config/state dirs (hardware monitors off), so nothing here touches a host session.
+      - name: PipeWire + WirePlumber integration tests
+        env:
+          OTO_REQUIRE_PIPEWIRE_TESTS: 1
+        run: cargo test --release --locked -p oto-engine --test pipewire -- --nocapture
+
+      - name: Cache the type2-runtime
+        uses: actions/cache@v6
+        with:
+          path: .cache/type2-runtime
+          key: type2-runtime-${{ hashFiles('packaging/linux/type2-runtime-oto-appimage-fd.patch', 'scripts/linux/build-type2-runtime.sh') }}
+
+      # A no-op on a cache hit (the script checks the pinned SHA-256 first); otherwise a
+      # reproducible Docker build that must hit the pin.
+      - name: Build or verify the type2-runtime
+        run: |
+          scripts/linux/build-type2-runtime.sh --out "$OTO_TYPE2_RUNTIME"
+          scripts/linux/build-type2-runtime.sh --check "$OTO_TYPE2_RUNTIME"
+
+      - name: Build the .tar.gz, .deb and AppImage
+        run: |
+          scripts/linux/build.sh
+          SKIP_BUILD=1 scripts/linux/package-deb.sh
+          SKIP_BUILD=1 scripts/linux/appimage.sh
+          version="$(awk '/^\[workspace\.package\]/ { p = 1; next } /^\[/ { p = 0 }
+              p && $1 == "version" { gsub(/"/, "", $3); print $3; exit }' Cargo.toml)"
+          out="$PWD/target/linux"
+          {
+            echo "OTO_VERSION=$version"
+            echo "OTO_DEB=$out/oto_${version}_amd64.deb"
+            echo "OTO_TEST_APPIMAGE=$out/Oto-$version-linux-x86_64.AppImage"
+            echo "OTO_TARBALL=$out/oto-$version-linux-x86_64.tar.gz"
+          } >> "$GITHUB_ENV"
+          ls -l "$out"
+
+      - name: Check the artifacts
+        run: |
+          for f in "$OTO_DEB" "$OTO_TEST_APPIMAGE" "$OTO_TARBALL"; do
+            [ -f "$f" ] || { echo "::error::missing $f"; exit 1; }
+            (cd "$(dirname "$f")" && sha256sum -c "$(basename "$f").sha256")
+          done
+          cargo build --release --locked -p oto-sign
+          target/release/oto-sign verify-appimage --appimage "$OTO_TEST_APPIMAGE" \
+            --expected-sha256 "$(sha256sum "$OTO_TEST_APPIMAGE" | cut -d ' ' -f 1)" \
+            --expected-size "$(stat -c %s "$OTO_TEST_APPIMAGE")"
+          # The update fragment release.yml makes, from this AppImage (not uploaded anywhere).
+          max_glibc="$(sed -nE 's/^MAX_GLIBC="\$\{MAX_GLIBC:-([0-9.]+)\}"$/\1/p' scripts/linux/common.sh)"
+          [ -n "$max_glibc" ] || { echo "::error::couldn't read MAX_GLIBC from scripts/linux/common.sh"; exit 1; }
+          target/release/oto-sign make-payload --platform linux-x86_64-appimage \
+            --version "$OTO_VERSION" --asset "$OTO_TEST_APPIMAGE" --min-os "$max_glibc" \
+            --out "$RUNNER_TEMP/update-payload-linux.json" > /dev/null
+          jq . "$RUNNER_TEMP/update-payload-linux.json"
+          scripts/linux/package-deb.sh --verify "$OTO_DEB"
+
+      - name: Install and run the .deb
+        run: |
+          sudo apt-get install -y -q --no-install-recommends "$OTO_DEB"
+          dpkg -L oto
+          got="$(/usr/bin/oto --version)"
+          [ "$got" = "oto $OTO_VERSION" ] || { echo "::error::oto --version printed '$got'"; exit 1; }
+          [ -n "$(timeout 60 /usr/bin/oto-app --list-scenes)" ] || { echo "::error::oto-app --list-scenes printed nothing"; exit 1; }
+          desktop-file-validate /usr/share/applications/dev.oto.app.desktop
+          appstreamcli validate --no-net --explain /usr/share/metainfo/dev.oto.app.metainfo.xml
+          sudo apt-get remove -y -q oto
+          [ ! -e /usr/bin/oto-app ] || { echo "::error::/usr/bin/oto-app is still there after removal"; exit 1; }
+
+      - name: Run the tarball
+        run: |
+          dir="$RUNNER_TEMP/tarball"
+          mkdir -p "$dir"
+          tar -xzf "$OTO_TARBALL" -C "$dir"
+          root="$dir/oto-$OTO_VERSION-linux-x86_64"
+          got="$("$root/bin/oto" --version)"
+          [ "$got" = "oto $OTO_VERSION" ] || { echo "::error::oto --version printed '$got'"; exit 1; }
+          [ -n "$(timeout 60 "$root/bin/oto-app" --list-scenes)" ] || { echo "::error::oto-app --list-scenes printed nothing"; exit 1; }
+
+      # Through FUSE 3 (/dev/fuse + fusermount3), the way users run it. Ubuntu 24.04 runners have
+      # both; if a runner image ever lacks them the AppImage still runs via extract-and-run, and
+      # the packaged-AppImage tests (which need a real mount) fail loudly below.
+      - name: Run the AppImage
+        run: |
+          if [ -c /dev/fuse ] && command -v fusermount3 > /dev/null; then
+            echo "FUSE_OK=1" >> "$GITHUB_ENV"
+          else
+            echo "::warning::no /dev/fuse or fusermount3 on this runner; running the AppImage with APPIMAGE_EXTRACT_AND_RUN=1"
+            export APPIMAGE_EXTRACT_AND_RUN=1
+          fi
+          [ -n "$(timeout 60 "$OTO_TEST_APPIMAGE" --list-scenes)" ] || { echo "::error::the AppImage printed no scenes"; exit 1; }
+          # The runtime's own view of the payload, and its version string from the pinned build.
+          timeout 60 "$OTO_TEST_APPIMAGE" --appimage-version
+          # No mount may outlive the process (the keepalive pipe must not leak).
+          sleep 1
+          if grep -F '/.mount_' /proc/self/mountinfo; then
+            echo "::error::an AppImage FUSE mount outlived oto-app"
+            exit 1
+          fi
+
+      # Packaged AppImage tests (Plan 0005, Phase 3): updater exchange, crash/fault injection and
+      # recovery against a real AppImage. The contract with those tests:
+      #   OTO_TEST_APPIMAGE           absolute path of the AppImage built above (read-only input:
+      #                               a test copies it into its own temp dir before swapping it)
+      #   OTO_TYPE2_RUNTIME           the verified pinned runtime-x86_64, to pack test AppImages
+      #                               (e.g. a "new version" candidate) without Docker
+      #   OTO_REQUIRE_APPIMAGE_TESTS  set: a test must fail rather than skip when the above, FUSE,
+      #                               or anything else it needs is missing
+      # Tests opt in by having `packaged_appimage` in their name (oto-app unit or integration).
+      - name: Packaged AppImage tests
+        env:
+          OTO_REQUIRE_APPIMAGE_TESTS: 1
+        run: |
+          log="$RUNNER_TEMP/packaged-appimage-tests.log"
+          cargo test --release --locked -p oto-app -- packaged_appimage --test-threads=1 --nocapture 2>&1 | tee "$log"
+          ran="$(grep -cE '^test .*packaged_appimage.* \.\.\. ok$' "$log" || true)"
+          if [ "$ran" -eq 0 ]; then
+            echo "::notice::no packaged_appimage tests yet (Plan 0005, Phase 3)"
+          else
+            echo "$ran packaged AppImage tests passed"
+          fi

@@ -1,23 +1,31 @@
-# Builds, verifies and publishes a macOS release for a tag release-plz just made.
+# Builds, verifies and publishes a release (macOS, and Linux for tags that have scripts/linux/)
+# for a tag release-plz just made.
 #
 # release-plz (release-plz.yml, on push to main) tags vX.Y.Z, creates a DRAFT release, and calls
 # this workflow. Because it is called from a push to main, github.ref is refs/heads/main, not
 # the tag. Manual recovery runs against main too:
-#   gh workflow run macos-release.yml --ref main -f tag=vX.Y.Z
+#   gh workflow run release.yml --ref main -f tag=vX.Y.Z
 #
-#   validate-tag   (no secrets) the tag is vX.Y.Z, on main's history, and matches Cargo.toml
+#   validate-tag   (no secrets) the tag is vX.Y.Z, on main's history, and matches Cargo.toml;
+#                  has_linux: whether the tag's tree has scripts/linux/ (older tags are
+#                  macOS-only and stay so, including when re-verified)
 #   check-release  (no secrets) is the release still a draft?
 #   dmg            (release environment, drafts only) build, sign, notarize and round-trip
 #                  check the DMG, the update zip and the unsigned manifest, from exactly the
 #                  verified commit
+#   linux          (NOT the release environment: no Apple or update-signing secrets; drafts with
+#                  has_linux only) build the .deb, AppImage and .tar.gz on Ubuntu 24.04 with
+#                  OTO_OFFICIAL_BUILD=1, check them, write the unsigned linux-x86_64-appimage
+#                  manifest fragment, and attest SLSA build provenance for the three packages
 #   publish        (release environment, one at a time across all tags) re-check the tag and
-#                  draft state, sign update.json, upload and verify every asset, publish
-#                  (latest only if newest), update the Homebrew tap. For an already-published
-#                  release it uploads nothing, re-verifies, and reconciles the tap.
+#                  draft state, merge the macOS and Linux manifests (has_linux), sign
+#                  update.json, upload and verify every asset, publish (latest only if newest),
+#                  update the Homebrew tap. For an already-published release it uploads nothing,
+#                  re-verifies, and reconciles the tap.
 #
-# Pull requests are checked by macos-pr-check.yml (no secrets). Setup and recovery:
-# packaging/macos/README.md, "Releasing from CI".
-name: macOS release
+# Pull requests are checked by macos-pr-check.yml and linux-pr-check.yml (no secrets). Setup
+# and recovery: packaging/macos/README.md, "Releasing from CI", and packaging/linux/README.md.
+name: Release
 
 on:
   workflow_call:
@@ -42,13 +50,14 @@ jobs:
     outputs:
       sha: ${{ steps.resolve.outputs.sha }}
       version: ${{ steps.resolve.outputs.version }}
+      has_linux: ${{ steps.resolve.outputs.has_linux }}
     env:
       TAG: ${{ inputs.tag }}
     steps:
       - name: Check the ref and the tag's form
         run: |
           if [ "$GITHUB_REF" != refs/heads/main ]; then
-            echo "::error::run this on main (gh workflow run macos-release.yml --ref main -f tag=$TAG), not $GITHUB_REF"
+            echo "::error::run this on main (gh workflow run release.yml --ref main -f tag=$TAG), not $GITHUB_REF"
             exit 1
           fi
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -86,9 +95,15 @@ jobs:
             echo "::error::$TAG predates crates/oto-sign and the draft-release pipeline"
             exit 1
           fi
-          echo "sha=$TAG_SHA" >> "$GITHUB_OUTPUT"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "$TAG → $TAG_SHA (on main at $MAIN_SHA), version $version"
+          # Linux packages exist from the commit that added scripts/linux/ on; older tags are
+          # built, published and re-verified as macOS-only releases.
+          if git cat-file -e "$TAG_SHA:scripts/linux" 2>/dev/null; then has_linux=true; else has_linux=false; fi
+          {
+            echo "sha=$TAG_SHA"
+            echo "version=$version"
+            echo "has_linux=$has_linux"
+          } >> "$GITHUB_OUTPUT"
+          echo "$TAG → $TAG_SHA (on main at $MAIN_SHA), version $version, Linux: $has_linux"
 
   check-release:
     name: Check the release of ${{ inputs.tag }}
@@ -189,12 +204,163 @@ jobs:
           # Absent if the job failed before checkout, in which case there's nothing to clean.
           if [ -f scripts/macos/ci-keychain.sh ]; then scripts/macos/ci-keychain.sh cleanup; fi
 
+  linux:
+    name: Build ${{ inputs.tag }} for Linux
+    needs: [validate-tag, check-release]
+    # Drafts only, like dmg: re-runs on an already-published release never rebuild or re-attest.
+    if: ${{ needs.validate-tag.outputs.has_linux == 'true' && needs.check-release.outputs.is_draft == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    # Deliberately no `environment: release`: this job never sees the Apple signing secrets or
+    # the update signing key. Its outputs are signed (update.json) only in `publish`.
+    permissions:
+      contents: read
+      id-token: write # SLSA provenance (Sigstore OIDC)
+      attestations: write
+    concurrency:
+      group: linux-release-build-${{ inputs.tag }}
+      cancel-in-progress: false
+    env:
+      VERSION: ${{ needs.validate-tag.outputs.version }}
+      # Self-update enabled; glibc <= 2.39 enforced by scripts/linux/common.sh.
+      OTO_OFFICIAL_BUILD: 1
+      OTO_TYPE2_RUNTIME: ${{ github.workspace }}/.cache/type2-runtime/runtime-x86_64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate-tag.outputs.sha }}
+          persist-credentials: false
+
+      - name: Check the checkout
+        env:
+          SHA: ${{ needs.validate-tag.outputs.sha }}
+        run: |
+          [ "$(git rev-parse HEAD)" = "$SHA" ] || { echo "::error::checked out $(git rev-parse HEAD), expected $SHA"; exit 1; }
+          echo "Building Oto $VERSION for Linux from $SHA"
+
+      - name: Install build and packaging dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            libpipewire-0.3-dev libclang-dev pkg-config squashfs-tools fuse3 desktop-file-utils appstream
+          ldd --version | head -n 1
+
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install   # the one pinned in rust-toolchain.toml
+          rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-release
+
+      - name: Install cargo-deb
+        run: |
+          if ! cargo deb --version 2> /dev/null | grep -q '^cargo-deb 3\.8\.0$'; then
+            cargo install cargo-deb --locked --version 3.8.0
+          fi
+          cargo deb --version
+
+      # The cache is only a speed-up: the runtime's SHA-256 is pinned in build-type2-runtime.sh
+      # and checked here and again by appimage.sh, so a bad cache entry can't reach the AppImage.
+      - name: Cache the type2-runtime
+        uses: actions/cache@v6
+        with:
+          path: .cache/type2-runtime
+          key: type2-runtime-${{ hashFiles('packaging/linux/type2-runtime-oto-appimage-fd.patch', 'scripts/linux/build-type2-runtime.sh') }}
+
+      - name: Build or verify the type2-runtime
+        run: |
+          scripts/linux/build-type2-runtime.sh --out "$OTO_TYPE2_RUNTIME"
+          scripts/linux/build-type2-runtime.sh --check "$OTO_TYPE2_RUNTIME"
+
+      # Writes oto-<v>-linux-x86_64.tar.gz, oto_<v>_amd64.deb and Oto-<v>-linux-x86_64.AppImage
+      # (each with a .sha256) to target/linux, from one set of checked release binaries.
+      - name: Build the .tar.gz, .deb and AppImage
+        run: |
+          scripts/linux/build.sh
+          SKIP_BUILD=1 scripts/linux/package-deb.sh
+          SKIP_BUILD=1 scripts/linux/appimage.sh
+          ls -l target/linux
+
+      - name: Check the packages and write the update fragment
+        run: |
+          out=target/linux
+          deb="$out/oto_${VERSION}_amd64.deb"
+          appimage="$out/Oto-$VERSION-linux-x86_64.AppImage"
+          tarball="$out/oto-$VERSION-linux-x86_64.tar.gz"
+          for f in "$deb" "$appimage" "$tarball"; do
+            [ -f "$f" ] || { echo "::error::missing $f"; exit 1; }
+            (cd "$out" && sha256sum -c "$(basename "$f").sha256")
+          done
+          scripts/linux/package-deb.sh --verify "$deb"
+          cargo build --release --locked -p oto-sign
+          sha="$(sha256sum "$appimage" | cut -d ' ' -f 1)"
+          size="$(stat -c %s "$appimage")"
+          # Exactly the updater's own check.
+          target/release/oto-sign verify-appimage --appimage "$appimage" --expected-sha256 "$sha" --expected-size "$size"
+          # min_os on Linux is the glibc floor the official build enforces.
+          max_glibc="$(sed -nE 's/^MAX_GLIBC="\$\{MAX_GLIBC:-([0-9.]+)\}"$/\1/p' scripts/linux/common.sh)"
+          [[ "$max_glibc" =~ ^[0-9]+\.[0-9]+$ ]] || { echo "::error::couldn't read MAX_GLIBC from scripts/linux/common.sh (got '$max_glibc')"; exit 1; }
+          target/release/oto-sign make-payload --platform linux-x86_64-appimage --version "$VERSION" \
+            --asset "$appimage" --min-os "$max_glibc" --repo "$GITHUB_REPOSITORY" \
+            --out "$out/update-payload-linux.json" > /dev/null
+          jq -e --arg sha "$sha" --argjson size "$size" \
+            '.platforms["linux-x86_64-appimage"].sha256 == $sha and .platforms["linux-x86_64-appimage"].size == $size' \
+            "$out/update-payload-linux.json" > /dev/null || { echo "::error::update-payload-linux.json disagrees with the AppImage"; exit 1; }
+
+      # A smoke run of what ships: the CLI from the tarball, the app through the AppImage (FUSE).
+      - name: Run the packages
+        run: |
+          dir="$RUNNER_TEMP/tarball"
+          mkdir -p "$dir"
+          tar -xzf "target/linux/oto-$VERSION-linux-x86_64.tar.gz" -C "$dir"
+          got="$("$dir/oto-$VERSION-linux-x86_64/bin/oto" --version)"
+          [ "$got" = "oto $VERSION" ] || { echo "::error::oto --version printed '$got'"; exit 1; }
+          if ! { [ -c /dev/fuse ] && command -v fusermount3 > /dev/null; }; then
+            echo "::warning::no /dev/fuse or fusermount3; running the AppImage with APPIMAGE_EXTRACT_AND_RUN=1"
+            export APPIMAGE_EXTRACT_AND_RUN=1
+          fi
+          [ -n "$(timeout 60 "target/linux/Oto-$VERSION-linux-x86_64.AppImage" --list-scenes)" ] ||
+            { echo "::error::the AppImage printed no scenes"; exit 1; }
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            target/linux/oto_${{ env.VERSION }}_amd64.deb
+            target/linux/Oto-${{ env.VERSION }}-linux-x86_64.AppImage
+            target/linux/oto-${{ env.VERSION }}-linux-x86_64.tar.gz
+
+      - name: Upload the Linux release files as a workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: oto-release-linux-${{ inputs.tag }}
+          path: |
+            target/linux/oto_${{ env.VERSION }}_amd64.deb
+            target/linux/oto_${{ env.VERSION }}_amd64.deb.sha256
+            target/linux/Oto-${{ env.VERSION }}-linux-x86_64.AppImage
+            target/linux/Oto-${{ env.VERSION }}-linux-x86_64.AppImage.sha256
+            target/linux/oto-${{ env.VERSION }}-linux-x86_64.tar.gz
+            target/linux/oto-${{ env.VERSION }}-linux-x86_64.tar.gz.sha256
+            target/linux/update-payload-linux.json
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
   publish:
     name: Publish ${{ inputs.tag }}
-    needs: [validate-tag, check-release, dmg]
-    # Runs after a successful build (draft) and also when the build was skipped because the
-    # release is already published, to re-verify it and reconcile the Homebrew tap.
-    if: ${{ always() && needs.validate-tag.result == 'success' && needs.check-release.result == 'success' && (needs.dmg.result == 'success' || needs.dmg.result == 'skipped') }}
+    needs: [validate-tag, check-release, dmg, linux]
+    # Runs after successful builds (draft) and also when they were skipped because the release
+    # is already published (or, for linux, because the tag predates scripts/linux/), to
+    # re-verify it and reconcile the Homebrew tap. publish-release.sh refuses a draft whose
+    # expected builds did not succeed.
+    if: >-
+      ${{ always()
+          && needs.validate-tag.result == 'success'
+          && needs.check-release.result == 'success'
+          && (needs.dmg.result == 'success' || needs.dmg.result == 'skipped')
+          && (needs.linux.result == 'success' || needs.linux.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: release
@@ -208,6 +374,8 @@ jobs:
       TAG: ${{ inputs.tag }}
       SHA: ${{ needs.validate-tag.outputs.sha }}
       DMG_RESULT: ${{ needs.dmg.result }}
+      HAS_LINUX: ${{ needs.validate-tag.outputs.has_linux }}
+      LINUX_RESULT: ${{ needs.linux.result }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7
@@ -229,6 +397,13 @@ jobs:
           name: oto-release-${{ inputs.tag }}
           path: ${{ runner.temp }}/artifacts
 
+      - name: Download the Linux build
+        if: ${{ needs.linux.result == 'success' }}
+        uses: actions/download-artifact@v8
+        with:
+          name: oto-release-linux-${{ inputs.tag }}
+          path: ${{ runner.temp }}/linux-artifacts
+
       - name: Sign, upload, verify, publish and update the tap
         env:
           OTO_UPDATE_SIGNING_KEY: ${{ secrets.OTO_UPDATE_SIGNING_KEY }}
@@ -236,4 +411,5 @@ jobs:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           HOMEBREW_TAP: ${{ vars.HOMEBREW_TAP || 'deepso7/homebrew-oto' }}
           ARTIFACTS: ${{ runner.temp }}/artifacts
+          LINUX_ARTIFACTS: ${{ runner.temp }}/linux-artifacts
         run: scripts/macos/publish-release.sh

@@ -4,7 +4,7 @@
 # - oto-sign's tests (update envelope signing and the update extractor);
 # - an ad-hoc signed Oto.app from scripts/macos/bundle.sh, zipped the way release.sh zips it
 #   and unpacked again with the updater's own extractor (oto-sign extract-verify).
-# Releases themselves: macos-release.yml.
+# Releases themselves: release.yml. Linux: linux-pr-check.yml.
 name: macOS PR check
 
 on:
@@ -21,6 +21,7 @@ on:
       - packaging/macos/**
       - driver/macos/**
       - .github/workflows/macos-*.yml
+      - .github/workflows/release.yml
 
 permissions:
   contents: read
