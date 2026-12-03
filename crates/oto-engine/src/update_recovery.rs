@@ -98,6 +98,11 @@ pub trait RecoveryOps {
     /// Launches a new instance of the app at `target` with [`WAIT_UPDATE_RELEASE_ARG`]. `Ok`
     /// once the launch has started.
     fn launch_restored(&self, target: &Path) -> Result<(), String>;
+    /// [`Self::launch_restored`] of `tx`'s old build at `tx.target_path`. Linux launches only
+    /// the file proven to hold `tx.old_sha256`, through the descriptor that proved it.
+    fn launch_restored_tx(&self, tx: &UpdateTx) -> Result<(), String> {
+        self.launch_restored(&tx.target_path)
+    }
     /// Unix seconds.
     fn now(&self) -> u64 {
         us::now_unix()
@@ -242,7 +247,16 @@ pub fn commit_two_phase(
             tx.staging_path.display()
         ))
     })?;
-    if let Err(e) = us::remove_durably(&paths.tx_journal()) {
+    // A journal still on disk blocks every engine start: its unlink must succeed. Only the
+    // directory sync after it is best effort (see above).
+    let journal = paths.tx_journal();
+    durable::check(durable::Op::Unlink, &journal)
+        .and_then(|()| match fs::remove_file(&journal) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        })
+        .map_err(|e| CommitError::Cleanup(format!("couldn't remove the update journal: {e}")))?;
+    if let Err(e) = durable::sync_dir(journal.parent().unwrap_or(Path::new("."))) {
         ops.log(&format!(
             "the commit is durable, but removing the journal wasn't confirmed: {e}"
         ));
@@ -614,7 +628,7 @@ fn recover_rolled_back(
 /// Launches the restored app and, once the launch started, drops the journal (keeping the
 /// helper copy for the restored app's startup cleanup).
 fn relaunch(paths: &UpdatePaths, ops: &dyn RecoveryOps, tx: &UpdateTx) -> RecoveryOutcome {
-    match ops.launch_restored(&tx.target_path) {
+    match ops.launch_restored_tx(tx) {
         Ok(()) => {
             let _ = us::remove_tx(paths);
             RecoveryOutcome::Relaunched
@@ -658,17 +672,23 @@ fn recover_unresolved(
                 let _ = remove_path(&tx.helper_path);
                 return RecoveryOutcome::Resolved;
             }
+            let committed = us::read_tx_state(paths, &tx.nonce) == Some(TxControlState::Committed);
+            if tv.as_deref() == new
+                && committed
+                && (sv.as_deref() == old || !tx.staging_path.exists())
+            {
+                // Committed, and the candidate is gone: finish the commit. With the old build
+                // already removed, this still proves that removal durable before the journal
+                // goes.
+                return match commit_two_phase(paths, ops, &tx) {
+                    Ok(()) => {
+                        remove_state_and_acks(paths, &tx.nonce);
+                        RecoveryOutcome::Resolved
+                    }
+                    Err(e) => RecoveryOutcome::CommitPending(e.to_string()),
+                };
+            }
             if tv.as_deref() == new && sv.as_deref() == old {
-                if us::read_tx_state(paths, &tx.nonce) == Some(TxControlState::Committed) {
-                    // Committed, and the candidate is gone: finish the commit.
-                    return match commit_two_phase(paths, ops, &tx) {
-                        Ok(()) => {
-                            remove_state_and_acks(paths, &tx.nonce);
-                            RecoveryOutcome::Resolved
-                        }
-                        Err(e) => RecoveryOutcome::CommitPending(e.to_string()),
-                    };
-                }
                 return roll_back(paths, ops, mode, tx, engine);
             }
             if tv.as_deref() == new && !tx.staging_path.exists() {
@@ -871,7 +891,18 @@ impl RecoveryOps for SystemOps {
         sys::terminate(pid, grace)
     }
     fn launch_restored(&self, target: &Path) -> Result<(), String> {
-        crate::update_linux::launch_detached(target, &[WAIT_UPDATE_RELEASE_ARG.as_ref()])
+        Err(format!(
+            "{} is relaunched only as a verified build (launch_restored_tx)",
+            target.display()
+        ))
+    }
+    fn launch_restored_tx(&self, tx: &UpdateTx) -> Result<(), String> {
+        let target = &tx.target_path;
+        let old = tx
+            .old_sha256
+            .as_deref()
+            .ok_or("the journal lacks the old AppImage's digest")?;
+        crate::update_linux::launch_verified(target, old, &[WAIT_UPDATE_RELEASE_ARG.as_ref()])
             .map(|_| ())
             .map_err(|e| format!("couldn't start {}: {e}", target.display()))
     }
@@ -1729,6 +1760,55 @@ pub(crate) mod tests {
                 .to_string_lossy()
                 .contains("probe"))
         );
+    }
+
+    #[test]
+    fn the_journal_unlink_must_succeed_but_its_dir_sync_is_best_effort() {
+        use crate::update_state::durable::{Op, faults};
+        let w = World::new(TxPhase::Committed);
+        w.bundles(Some("1.1.0"), Some("1.0.0"));
+        let ops = FakeOps::default();
+        // The unlink fails: the commit stays pending with the journal (which blocks engines).
+        let g = faults::inject(|op, _| (op == Op::Unlink).then(faults::eio));
+        let out = manual(&w, &ops);
+        drop(g);
+        assert!(matches!(out, RecoveryOutcome::CommitPending(ref e) if e.contains("journal")));
+        assert_eq!(w.journal().unwrap().phase, TxPhase::Committed);
+        // The unlink works but the state directory's sync after it fails: logged, resolved.
+        let (dir, unlinked) = (w.paths.dir.clone(), Cell::new(false));
+        let failed = std::rc::Rc::new(Cell::new(0));
+        let f2 = failed.clone();
+        let g = faults::inject(move |op, p| {
+            unlinked.set(unlinked.get() || op == Op::Unlink);
+            let fail = unlinked.get() && op == Op::DirSync && p == dir;
+            f2.set(f2.get() + u32::from(fail));
+            fail.then(faults::eio)
+        });
+        assert_eq!(manual(&w, &ops), RecoveryOutcome::Resolved);
+        drop(g);
+        assert_eq!(failed.get(), 1);
+        assert!(w.journal().is_none());
+    }
+
+    #[test]
+    fn a_committed_verifying_tx_with_staging_gone_proves_the_removal_durable() {
+        use crate::update_state::durable::{Op, faults};
+        let w = World::new(TxPhase::Verifying);
+        w.bundles(Some("1.1.0"), None);
+        us::write_tx_state(&w.paths, &w.nonce, TxControlState::Committed).unwrap();
+        let ops = FakeOps::default();
+        // The probe of the staging folder fails: the journal must stay.
+        let apps = w.apps.clone();
+        let g = faults::inject(move |op, p| (op == Op::DirSync && p == apps).then(faults::eio));
+        let out = manual(&w, &ops);
+        drop(g);
+        assert!(matches!(out, RecoveryOutcome::CommitPending(_)), "{out:?}");
+        assert!(w.journal().is_some());
+        assert_eq!(w.state(), Some(TxControlState::Committed));
+        // Next time it goes through.
+        assert_eq!(manual(&w, &ops), RecoveryOutcome::Resolved);
+        assert!(w.journal().is_none());
+        assert_eq!(w.target_version().as_deref(), Some("1.1.0"));
     }
 
     #[test]

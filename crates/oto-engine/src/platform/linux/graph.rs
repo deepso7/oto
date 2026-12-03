@@ -111,6 +111,8 @@ pub(crate) struct LinkG {
     pub in_node: u32,
     pub in_port: u32,
     pub state: LinkSt,
+    /// The bound proxy delivered its info at least once.
+    pub info: bool,
 }
 
 /// The capture stream's links, judged against the pinned mic.
@@ -132,9 +134,20 @@ pub(crate) struct Graph {
     /// Raw JSON of the `default` metadata keys we track; `None` when absent.
     pub configured_source: Option<String>,
     pub default_source: Option<String>,
+    /// Globals (node, link, `default` metadata) whose proxy failed to bind or reported an
+    /// error: the snapshot cannot be trusted until they are gone.
+    pub broken: BTreeSet<u32>,
 }
 
 impl Graph {
+    /// Every relevant proxy bound and healthy, and every node and link reported its info.
+    /// Metadata needs no event: an empty `default` object legitimately sends none (`Unset`).
+    pub fn complete(&self) -> bool {
+        self.broken.is_empty()
+            && self.nodes.values().all(|n| n.info)
+            && self.links.values().all(|l| l.info)
+    }
+
     pub fn node_by_name(&self, name: &str) -> Option<&NodeG> {
         self.nodes.values().find(|n| n.name() == Some(name))
     }
@@ -298,6 +311,7 @@ pub(crate) mod tests {
             in_node,
             in_port,
             state: LinkSt::Active,
+            info: true,
         }
     }
 
@@ -556,5 +570,28 @@ pub(crate) mod tests {
         assert!(!n.is_monitor());
         assert_eq!(LinkSt::from_raw(4), LinkSt::Active);
         assert_eq!(LinkSt::from_raw(-2), LinkSt::Error);
+    }
+
+    #[test]
+    fn snapshot_completeness() {
+        let mut g = Graph::default();
+        g.nodes.insert(20, node(20, 200, &[("node.name", "usb")]));
+        g.links.insert(40, link(40, 20, 30, 300));
+        // A bound but empty `default` metadata: complete, and the configured default is Unset.
+        assert!(g.complete());
+        assert_eq!(
+            crate::state::RestoreValue::from_json(g.configured_source.as_deref()),
+            crate::state::RestoreValue::Unset
+        );
+        // The metadata (or any node/link) proxy failed to bind or errored: never complete.
+        g.broken.insert(50);
+        assert!(!g.complete());
+        g.broken.clear();
+        // A bound node or link that has not reported its info yet.
+        g.nodes.get_mut(&20).unwrap().info = false;
+        assert!(!g.complete());
+        g.nodes.get_mut(&20).unwrap().info = true;
+        g.links.get_mut(&40).unwrap().info = false;
+        assert!(!g.complete());
     }
 }

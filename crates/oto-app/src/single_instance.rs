@@ -12,7 +12,8 @@
 //!   doesn't stop its shutdown.
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -279,6 +280,32 @@ fn bind(path: &Path) -> std::io::Result<UnixListener> {
     Ok(l)
 }
 
+/// Holds an exclusive `flock` on `<socket>.lock` (`0600`, beside the socket) until dropped, so
+/// concurrent claims of one socket take turns at binding, forwarding and reclaiming it.
+fn lock_claim(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    // std opens with `O_CLOEXEC` already.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(PathBuf::from(name))?;
+    loop {
+        // SAFETY: `file` owns a valid descriptor for the whole call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(file);
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
 /// The socket protocol, with the same outcomes as the bus: a normal start forwards to a live
 /// owner (and takes over a stale socket file); a replacing start takes the path over at once.
 pub fn claim_socket(
@@ -288,6 +315,8 @@ pub fn claim_socket(
     on_activate: OnActivate,
 ) -> Result<Claim, String> {
     let fail = |e: std::io::Error| format!("couldn\u{2019}t claim {}: {e}", path.display());
+    // Released once this launch listens or has forwarded.
+    let _lock = lock_claim(path).map_err(fail)?;
     let listener = match mode {
         Mode::Replace => {
             // The outgoing build keeps its listener on the old, now unlinked, socket: nothing
@@ -300,14 +329,26 @@ pub fn claim_socket(
         }
         Mode::Normal => match bind(path) {
             Ok(l) => l,
-            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-                if forward(path, token).is_ok() {
-                    return Ok(Claim::Forwarded);
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => match forward(path, token) {
+                Ok(()) => return Ok(Claim::Forwarded),
+                // Nobody listens: a crashed Oto's socket file (or it just went).
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                    ) =>
+                {
+                    match std::fs::remove_file(path) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                            return Err(fail(e));
+                        }
+                        _ => {}
+                    }
+                    bind(path).map_err(fail)?
                 }
-                // Nobody listens: a crashed Oto's socket file.
-                std::fs::remove_file(path).map_err(fail)?;
-                bind(path).map_err(fail)?
-            }
+                // Someone may be there but didn't take it: never unlink a live owner's socket.
+                Err(e) => return Err(fail(e)),
+            },
             Err(e) => return Err(fail(e)),
         },
     };
@@ -524,6 +565,50 @@ mod tests {
             claim_socket(&stale, Mode::Normal, "", e_cb),
             Ok(Claim::Primary(_))
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn racing_normal_claims_on_a_stale_socket_leave_one_primary() {
+        const N: usize = 8;
+        let dir = dirs::home_dir()
+            .unwrap()
+            .join("tmp")
+            .join(format!("oto-instance-race-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(SOCKET_NAME);
+        let lock = dir.join(format!("{SOCKET_NAME}.lock"));
+        for _ in 0..20 {
+            // A crashed Oto's socket file.
+            drop(UnixListener::bind(&path).unwrap());
+            let (cb, seen) = recorder();
+            let barrier = Arc::new(std::sync::Barrier::new(N));
+            let racers: Vec<_> = (0..N)
+                .map(|i| {
+                    let (path, cb, barrier) = (path.clone(), cb.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        claim_socket(&path, Mode::Normal, &format!("t{i}"), cb)
+                    })
+                })
+                .collect();
+            let results: Vec<_> = racers.into_iter().map(|t| t.join().unwrap()).collect();
+            let primaries = results
+                .iter()
+                .filter(|r| matches!(r, Ok(Claim::Primary(_))))
+                .count();
+            let forwarded = results
+                .iter()
+                .filter(|r| matches!(r, Ok(Claim::Forwarded)))
+                .count();
+            assert_eq!((primaries, forwarded), (1, N - 1), "{results:?}");
+            // Every forward reached the one primary still listening on the path.
+            assert_eq!(wait_for(&seen, N - 1).len(), N - 1);
+            let mode = std::fs::metadata(&lock).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            drop(results);
+            std::fs::remove_file(&path).unwrap();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

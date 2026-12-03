@@ -77,7 +77,7 @@ fn runtime() -> Option<PathBuf> {
             if let Some(p) = std::env::var_os("OTO_TYPE2_RUNTIME").map(PathBuf::from) {
                 return check(&p).then_some(p);
             }
-            if !which("docker") {
+            if !required() || !which("docker") {
                 return None;
             }
             let out =
@@ -241,7 +241,15 @@ fn start_child(
     out: &Path,
     env: &[(&str, &OsStr)],
 ) -> std::process::Child {
-    let mut cmd = Command::new(image);
+    spawn_child(Command::new(image), mode, out, env)
+}
+
+fn spawn_child(
+    mut cmd: Command,
+    mode: &str,
+    out: &Path,
+    env: &[(&str, &OsStr)],
+) -> std::process::Child {
     cmd.args(["--exact", CHILD_TEST, "--test-threads=1", "--nocapture"])
         .env(CHILD_VAR, mode)
         .env(OUT_VAR, out)
@@ -736,6 +744,39 @@ fn packaged_appimage_swapped_candidate_commits_through_the_real_exchange() {
     assert!(!tx.staging_path.exists());
     assert!(us::read_tx(&w.paths).unwrap().is_none());
     assert_eq!(us::update_blocked(&w.paths), None);
+}
+
+#[test]
+fn packaged_appimage_candidate_runs_from_the_verified_descriptor() {
+    let Some(rt) = prerequisites() else { return };
+    let w = Installed::new(&test_appimage(&rt), "fdlaunch");
+    let n = Nonce::parse("pkgfd").unwrap();
+    let tx = w.swap_in(&n);
+    // Not the expected build at the target: nothing to launch.
+    assert!(update_linux::verified_command(&w.target, &w.v1).is_err());
+    // Exactly what the helper launches: the target, exec'd through the descriptor whose
+    // digest was just checked. The runtime still hands over that inode and sets `$APPIMAGE` to
+    // the target, so the candidate proves itself and commits.
+    let (fd, cmd) = update_linux::verified_command(&w.target, &w.v2).unwrap();
+    let out = w.d.0.join("cand-fd.txt");
+    let env: [(&str, &OsStr); 3] = [
+        ("OTO_PACKAGED_STATE", w.paths.dir.as_os_str()),
+        ("OTO_PACKAGED_NONCE", OsStr::new(n.as_str())),
+        ("OTO_PACKAGED_COMMIT", OsStr::new("1")),
+    ];
+    let mut child = spawn_child(cmd, "candidate", &out, &env);
+    drop(fd);
+    let r = wait_report(&out, "done", Duration::from_secs(300));
+    assert!(child.wait().unwrap().success(), "{r:?}");
+    assert_eq!(r["handoff_var"], "true", "{r:?}");
+    assert_eq!(r["verified"], "true", "{r:?}");
+    assert_eq!(Path::new(&r["path"]), w.target, "{r:?}");
+    assert_eq!(r["sha256"], w.v2, "{r:?}");
+    assert_eq!(r["admitted"], "true", "{r:?}");
+    assert_eq!(r["decision"], "Committed", "{r:?}");
+    assert_eq!(r["pid"], child.id().to_string());
+    assert!(!tx.staging_path.exists());
+    assert!(us::read_tx(&w.paths).unwrap().is_none());
 }
 
 #[test]

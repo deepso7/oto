@@ -5,7 +5,8 @@
 //! session are never touched), points this process at them, and runs every scenario in order:
 //!
 //! 1. node registration (`oto_microphone`, `Audio/Source`, stable identity);
-//! 2. audio round trip through the Oto-1 chain, and "Hear yourself" (mic to speakers);
+//! 2. audio round trip through the Oto-1 chain, `oto latency`'s measurement (Oto-1 Clean, the
+//!    Linux gates), and "Hear yourself" (mic to speakers);
 //! 3. absent / UID / raw-JSON / rebound `default` metadata, restored exactly, and coherent
 //!    `is_oto_mic_active_checked`;
 //! 4. first / last reader detection ignoring level meters, and recovery after PipeWire restarts;
@@ -482,6 +483,7 @@ fn pipewire_backend_end_to_end() {
 
     registration(&state);
     round_trip(&state);
+    latency(&state);
     hear_yourself();
     default_metadata(&state, &mut session);
     readers_and_reconnect(&state, &mut session);
@@ -558,6 +560,36 @@ fn round_trip(state: &Path) {
     assert_eq!(Engine::is_oto_mic_active_checked(), Ok(Some(true)));
     drop(rec);
     e.shutdown_and_restore().unwrap();
+}
+
+/// Scenario 2a: `oto latency`'s real measurement: tone bursts injected at the engine input are
+/// detected on Oto Microphone, within the Oto-1 Clean gates that [`check`] enforces on Linux.
+///
+/// [`check`]: oto_engine::latency::LatencyReport::check
+fn latency(state: &Path) {
+    eprintln!("2a. latency");
+    let settings = Settings {
+        enabled: false,
+        input_device: Some(TEST_MIC.into()),
+        ..Default::default()
+    };
+    let opts = EngineOptions {
+        state_dir: Some(state.to_owned()),
+        ..Default::default()
+    };
+    let r = oto_engine::latency::measure(settings, opts, 3.0).expect("latency run");
+    let (min, median, max) = r.summary().expect("bursts measured");
+    let p95 = r.p95_ms().unwrap();
+    eprintln!(
+        "   {} of {} bursts: min {min:.1} / median {median:.1} / p95 {p95:.1} / max {max:.1} ms",
+        r.measurements_ms.len(),
+        r.expected()
+    );
+    assert_eq!(r.stats.model, Some(oto_engine::dsp::Model::Oto1Clean));
+    assert!(r.expected() >= 4, "{r:?}");
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert!(min > 0.0, "a burst cannot arrive before it was injected");
+    assert_eq!(r.check(), Ok(()));
 }
 
 /// Scenario 2b: "Hear yourself" records the resolved physical mic (downmixed like live

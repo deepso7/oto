@@ -112,15 +112,22 @@ fn live() -> Option<Handle> {
 fn query<R: Send + 'static>(
     f: impl FnOnce(&mut service::Svc) -> R + Send + 'static,
 ) -> Result<R, String> {
+    query_within(QUERY, f)
+}
+
+fn query_within<R: Send + 'static>(
+    timeout: Duration,
+    f: impl FnOnce(&mut service::Svc) -> R + Send + 'static,
+) -> Result<R, String> {
     if let Some(h) = live() {
-        return h.with_snapshot(QUERY, f);
+        return h.with_snapshot(timeout, f);
     }
     let svc = Service::start(ServiceOpts {
         publish: false,
         engine: None,
         one_shot: true,
     })?;
-    let r = svc.handle.with_snapshot(QUERY, f);
+    let r = svc.handle.with_snapshot(timeout, f);
     svc.stop_quietly();
     r
 }
@@ -178,7 +185,11 @@ pub fn default_input_uid() -> Result<Option<String>, String> {
 
 /// `default.configured.audio.source`, what [`crate::state::RestoreTarget`] saves and restores.
 pub(crate) fn configured_default() -> Result<RestoreValue, String> {
-    query(|s| s.configured())
+    configured_default_within(QUERY)
+}
+
+pub(crate) fn configured_default_within(timeout: Duration) -> Result<RestoreValue, String> {
+    query_within(timeout, |s| s.configured())
 }
 
 /// Sets `default.configured.audio.source` and confirms it. Errors marked

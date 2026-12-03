@@ -333,6 +333,8 @@ pub mod linux {
     const WINDOW_CHECK: Duration = Duration::from_secs(3);
     /// Host signals tend to come in bursts (the watcher's name, then a host): settle first.
     const SETTLE: Duration = Duration::from_millis(150);
+    /// The first wait before reconnecting to a session bus that went; it doubles up to twice this.
+    const RECONNECT: Duration = Duration::from_secs(1);
 
     /// The tray item, once a host is known to show it.
     pub struct Tray {
@@ -532,53 +534,115 @@ pub mod linux {
         });
     }
 
-    async fn run(h: AppHandle<State>, autostart: bool) {
-        let built = tokio::time::timeout(
-            Duration::from_secs(3),
-            zbus::connection::Builder::session().build(),
-        )
-        .await;
-        let conn = match built {
-            Ok(Ok(c)) => c,
-            Ok(Err(e)) => return fallback(&h, &format!("no session bus ({e})")),
-            Err(_) => return fallback(&h, "the session bus didn\u{2019}t answer"),
-        };
-        // Subscribe first, then probe: a host that appears in between still wakes us.
-        let mut signals = match sni::subscribe_host(&conn).await {
-            Ok(s) => s,
-            Err(e) => return fallback(&h, &format!("couldn\u{2019}t watch for a tray host ({e})")),
-        };
-        let mut present = sni::host_registered(&conn).await;
-        if !present && autostart {
-            // At login the tray extension may not have loaded yet.
-            let deadline = Instant::now() + sni::AUTOSTART_HOST_WAIT;
-            while !present && signals.next_before(deadline).await {
-                present = sni::host_registered(&conn).await;
-            }
+    /// What host tracking drives: the tray item, or the window instead.
+    trait Ui {
+        /// Makes and installs a tray item; whether the host shows it.
+        async fn install(&mut self, conn: &zbus::Connection) -> bool;
+        /// No tray at start: the window.
+        fn fallback(&mut self, why: &str);
+        /// The tray item went: the window.
+        fn lost(&mut self);
+    }
+
+    struct AppUi {
+        h: AppHandle<State>,
+        attempt: u32,
+    }
+
+    impl Ui for AppUi {
+        async fn install(&mut self, conn: &zbus::Connection) -> bool {
+            install(conn, &self.h, &mut self.attempt).await
         }
-        let mut attempt = 0;
-        let mut shown = present && install(&conn, &h, &mut attempt).await;
-        if !shown {
-            fallback(
-                &h,
-                if present {
-                    "the tray host didn\u{2019}t show Oto\u{2019}s icon"
-                } else {
-                    "no tray host (on GNOME, the AppIndicator extension shows tray icons)"
+        fn fallback(&mut self, why: &str) {
+            fallback(&self.h, why);
+        }
+        fn lost(&mut self) {
+            lost(&self.h);
+        }
+    }
+
+    /// Tracks tray hosts for as long as the app runs. Each time `connect` gives a session bus
+    /// it subscribes, then probes, then follows host changes; when that bus goes the window
+    /// comes back at once (a hidden popover would be unreachable), and the bus is retried after
+    /// `retry`, doubling up to twice that. The window is asked for at start only, or on losing
+    /// the item, so retries never reopen a window the user closed.
+    async fn track(
+        ui: &mut impl Ui,
+        mut connect: impl AsyncFnMut() -> Result<zbus::Connection, String>,
+        autostart: bool,
+        retry: Duration,
+    ) {
+        let mut first = true;
+        let mut wait = retry;
+        loop {
+            let session = match connect().await {
+                // Subscribe first, then probe: a host that appears in between still wakes us.
+                Ok(conn) => match sni::subscribe_host(&conn).await {
+                    Ok(signals) => Ok((conn, signals)),
+                    Err(e) => Err(format!("couldn\u{2019}t watch for a tray host ({e})")),
                 },
-            );
-        }
-        while signals.next().await.is_some() {
-            tokio::time::sleep(SETTLE).await;
-            while signals.next_before(Instant::now() + SETTLE).await {}
-            let now = sni::host_registered(&conn).await;
-            if now && !shown {
-                shown = install(&conn, &h, &mut attempt).await;
-            } else if !now && shown {
-                shown = false;
-                lost(&h);
+                Err(e) => Err(e),
+            };
+            match session {
+                Err(why) if first => ui.fallback(&why),
+                Err(_) => {}
+                Ok((conn, mut signals)) => {
+                    wait = retry;
+                    let mut present = sni::host_registered(&conn).await;
+                    if first && !present && autostart {
+                        // At login the tray extension may not have loaded yet.
+                        let deadline = Instant::now() + sni::AUTOSTART_HOST_WAIT;
+                        while !present && signals.next_before(deadline).await {
+                            present = sni::host_registered(&conn).await;
+                        }
+                    }
+                    let mut shown = present && ui.install(&conn).await;
+                    if first && !shown {
+                        ui.fallback(if present {
+                            "the tray host didn\u{2019}t show Oto\u{2019}s icon"
+                        } else {
+                            "no tray host (on GNOME, the AppIndicator extension shows tray icons)"
+                        });
+                    }
+                    while signals.next().await.is_some() {
+                        tokio::time::sleep(SETTLE).await;
+                        while signals.next_before(Instant::now() + SETTLE).await {}
+                        let now = sni::host_registered(&conn).await;
+                        if now && !shown {
+                            shown = ui.install(&conn).await;
+                        } else if !now && shown {
+                            shown = false;
+                            ui.lost();
+                        }
+                    }
+                    // The session bus went, and the item with it.
+                    eprintln!("oto: lost the session bus; reconnecting");
+                    if shown {
+                        ui.lost();
+                    }
+                }
             }
+            first = false;
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(retry * 2);
         }
+    }
+
+    async fn run(h: AppHandle<State>, autostart: bool) {
+        let connect = async || {
+            let built = tokio::time::timeout(
+                Duration::from_secs(3),
+                zbus::connection::Builder::session().build(),
+            )
+            .await;
+            match built {
+                Ok(Ok(c)) => Ok(c),
+                Ok(Err(e)) => Err(format!("no session bus ({e})")),
+                Err(_) => Err("the session bus didn\u{2019}t answer".to_owned()),
+            }
+        };
+        let mut ui = AppUi { h, attempt: 0 };
+        track(&mut ui, connect, autostart, RECONNECT).await;
     }
 
     /// Starts tracking tray hosts on a thread of its own: the item when a host shows it, the
@@ -648,6 +712,104 @@ pub mod linux {
             assert!(inked.iter().all(|p| p[..3] == GLYPH_RGB));
             // A valid tray spec (Rune checks the pixel count).
             let _ = spec("dev.oto.app-1-1", true);
+        }
+
+        /// A StatusNotifierWatcher with a host registered.
+        struct HostedWatcher;
+
+        #[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
+        impl HostedWatcher {
+            #[zbus(property)]
+            fn is_status_notifier_host_registered(&self) -> bool {
+                true
+            }
+        }
+
+        #[derive(Clone, Debug, PartialEq)]
+        enum Ev {
+            Install,
+            Fallback,
+            Lost,
+        }
+
+        struct FakeUi(std::sync::Arc<Mutex<Vec<Ev>>>);
+
+        impl Ui for FakeUi {
+            async fn install(&mut self, _: &zbus::Connection) -> bool {
+                self.0.lock().unwrap().push(Ev::Install);
+                true
+            }
+            fn fallback(&mut self, _: &str) {
+                self.0.lock().unwrap().push(Ev::Fallback);
+            }
+            fn lost(&mut self) {
+                self.0.lock().unwrap().push(Ev::Lost);
+            }
+        }
+
+        #[test]
+        fn losing_the_bus_shows_the_window_and_a_new_bus_brings_the_tray_back() {
+            use crate::sni::tests::TestBus;
+            use std::sync::Arc;
+            let Some(first) = TestBus::start() else {
+                eprintln!("skipped: no dbus-daemon");
+                return;
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let watch = async |bus: &TestBus| {
+                    zbus::connection::Builder::address(bus.address.as_str())
+                        .serve_at(sni::WATCHER_PATH, HostedWatcher)
+                        .name(sni::WATCHER)
+                        .build()
+                        .await
+                        .unwrap()
+                };
+                let _w1 = watch(&first).await;
+                let address: Arc<Mutex<Option<String>>> =
+                    Arc::new(Mutex::new(Some(first.address.clone())));
+                let events: Arc<Mutex<Vec<Ev>>> = Arc::default();
+                let wait_for = async |want: &[Ev]| {
+                    for _ in 0..200 {
+                        if events.lock().unwrap().as_slice() == want {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    assert_eq!(events.lock().unwrap().as_slice(), want);
+                };
+                let a = address.clone();
+                let connect = async || {
+                    let addr = a.lock().unwrap().clone().ok_or("no bus")?;
+                    zbus::connection::Builder::address(addr.as_str())
+                        .build()
+                        .await
+                        .map_err(|e| e.to_string())
+                };
+                let mut ui = FakeUi(events.clone());
+                let tracker = track(&mut ui, connect, false, Duration::from_millis(50));
+                let script = async {
+                    wait_for(&[Ev::Install]).await;
+
+                    // The session bus dies while the item (and the hidden popover) is up.
+                    *address.lock().unwrap() = None;
+                    drop(first);
+                    wait_for(&[Ev::Install, Ev::Lost]).await;
+
+                    // A session bus comes back with a host: the tray is back, no extra window.
+                    let second = TestBus::start().unwrap();
+                    let _w2 = watch(&second).await;
+                    *address.lock().unwrap() = Some(second.address.clone());
+                    wait_for(&[Ev::Install, Ev::Lost, Ev::Install]).await;
+                };
+                tokio::select! {
+                    _ = tracker => unreachable!("tracking never ends"),
+                    _ = script => {}
+                }
+            });
         }
 
         #[test]

@@ -49,8 +49,6 @@ pub struct SourceShared {
     pub quiesce_unverified: AtomicBool,
     /// Highest invalidated generation the callback has seen (and so silenced).
     pub ack_invalidated_gen: AtomicU64,
-    /// Kernel tid of the thread running the source's `process` (0 until it first runs).
-    pub stream_rt_tid: AtomicI32,
     /// Source callbacks run, ever.
     pub cycles: AtomicU64,
 }
@@ -76,8 +74,9 @@ pub struct SourceRt {
     stage: Option<(u64, Box<OutputStage>)>,
     /// `pw_stream` this state belongs to (set once the stream exists).
     pub stream: *mut pw_sys::pw_stream,
-    /// `oto-pw`'s eventfd, written after a quiesce so it re-checks promptly (-1: none).
-    pub wake_fd: i32,
+    /// Kernel tid of the thread running this stream's `process` (0 until it first runs).
+    /// Per stream, so a recreated source never inherits its predecessor's thread.
+    tid: Arc<AtomicI32>,
     tid_published: bool,
 }
 
@@ -98,7 +97,7 @@ impl SourceRt {
             drops,
             stage: None,
             stream: std::ptr::null_mut(),
-            wake_fd: -1,
+            tid: Arc::new(AtomicI32::new(0)),
             tid_published: false,
         }
     }
@@ -204,7 +203,7 @@ impl SourceRt {
     /// As [`Self::fill_buffer`]; `b` may be null (no buffer available).
     pub unsafe fn process(&mut self, b: *mut pw_sys::pw_buffer, t0: u64) {
         if !self.tid_published {
-            self.shared.stream_rt_tid.store(ffi::gettid(), Release);
+            self.tid.store(ffi::gettid(), Release);
             self.tid_published = true;
         }
         if b.is_null() {
@@ -251,12 +250,36 @@ pub unsafe extern "C" fn on_source_process(data: *mut c_void) {
     }
 }
 
+/// What the quiesce invoke may read before it has proven it runs on the stream's thread: never
+/// the [`SourceRt`] itself, which a live `process` may hold exclusively.
+pub struct SourceQuiesce {
+    tid: Arc<AtomicI32>,
+    shared: Arc<SourceShared>,
+    rt: *mut SourceRt,
+    /// `oto-pw`'s eventfd, written after a quiesce so it re-checks promptly (-1: none).
+    wake_fd: i32,
+}
+
+impl SourceQuiesce {
+    /// # Safety
+    /// `rt` is valid, its stream not yet running, and it outlives every invoke of this handle.
+    pub unsafe fn new(rt: *mut SourceRt, wake_fd: i32) -> Self {
+        let r = unsafe { &*rt };
+        Self {
+            tid: r.tid.clone(),
+            shared: r.shared.clone(),
+            rt,
+            wake_fd,
+        }
+    }
+}
+
 /// Run on the source's data loop by a non-blocking invoke when the source did not apply an
 /// `Uninstall` in time (paused or unclocked). Touches the callback's state only after proving
 /// it runs on the very thread that runs `process`.
 ///
 /// # Safety
-/// `user_data` is the `SourceRt` of a stream whose `process` runs on this loop (or never ran).
+/// `user_data` is a [`SourceQuiesce`] of a stream whose `process` runs on this loop (or never ran).
 pub unsafe extern "C" fn quiesce_source(
     _loop: *mut spa_sys::spa_loop,
     _async: bool,
@@ -265,21 +288,23 @@ pub unsafe extern "C" fn quiesce_source(
     _size: usize,
     user_data: *mut c_void,
 ) -> i32 {
-    let rt = unsafe { &mut *(user_data as *mut SourceRt) };
-    let tid = rt.shared.stream_rt_tid.load(Acquire);
-    if tid <= 0 || ffi::gettid() != tid {
-        rt.shared.quiesce_unverified.store(true, Release);
-    } else {
+    let q = unsafe { &*(user_data as *const SourceQuiesce) };
+    let tid = q.tid.load(Acquire);
+    if tid > 0 && ffi::gettid() == tid {
+        // Proven: `process` runs on this very thread, so it cannot be inside it now.
+        let rt = unsafe { &mut *q.rt };
         rt.apply_commands();
         if let Some((_, s)) = rt.stage.take() {
             rt.retire(s);
         }
-        let generation = rt.shared.last_applied_gen.load(Acquire);
-        rt.shared.quiesce_done_gen.fetch_max(generation, Release);
+        let generation = q.shared.last_applied_gen.load(Acquire);
+        q.shared.quiesce_done_gen.fetch_max(generation, Release);
+    } else {
+        q.shared.quiesce_unverified.store(true, Release);
     }
-    if rt.wake_fd >= 0 {
+    if q.wake_fd >= 0 {
         let one: u64 = 1;
-        unsafe { libc::write(rt.wake_fd, (&one as *const u64).cast(), 8) };
+        unsafe { libc::write(q.wake_fd, (&one as *const u64).cast(), 8) };
     }
     0
 }
@@ -651,7 +676,7 @@ mod tests {
         assert_eq!(b.pw.size, 512);
         assert_eq!(b.chunk.size, 512 * 4);
         assert!(b.samples(512).iter().all(|s| *s == 0.0));
-        assert!(sh.stream_rt_tid.load(Acquire) > 0);
+        assert!(rt.tid.load(Acquire) > 0);
         // Install generation 1 and feed it a loud tone.
         sh.active_capture_gen.store(1, Release);
         assert!(
@@ -704,7 +729,9 @@ mod tests {
             .is_ok()
         );
         assert!(tx.push(SourceCmd::Uninstall { generation: 1 }).is_ok());
-        let p = (&mut rt as *mut SourceRt).cast();
+        let tid = rt.tid.clone();
+        let mut h = unsafe { SourceQuiesce::new(&mut rt, -1) };
+        let p = (&mut h as *mut SourceQuiesce).cast();
         let q =
             |p| unsafe { quiesce_source(std::ptr::null_mut(), true, 0, std::ptr::null(), 0, p) };
         // No process ever ran (tid 0): unverified, nothing touched.
@@ -712,16 +739,42 @@ mod tests {
         assert!(sh.quiesce_unverified.swap(false, Acquire));
         assert_eq!(sh.quiesce_done_gen.load(Acquire), 0);
         assert!(drops.pop().is_err());
-        // Another thread's tid: still refused.
-        sh.stream_rt_tid.store(ffi::gettid() + 1, Release);
+        // Another thread's tid: still refused, and the commands stay queued (untouched).
+        tid.store(ffi::gettid() + 1, Release);
         q(p);
         assert!(sh.quiesce_unverified.swap(false, Acquire));
+        assert_eq!(sh.last_applied_gen.load(Acquire), 0);
         // This thread runs process: verified, detached and acknowledged.
-        sh.stream_rt_tid.store(ffi::gettid(), Release);
+        tid.store(ffi::gettid(), Release);
         q(p);
         assert!(!sh.quiesce_unverified.load(Acquire));
         assert_eq!(sh.quiesce_done_gen.load(Acquire), 1);
         assert!(drops.pop().is_ok());
         assert!(!rt.has_stage());
+    }
+
+    #[test]
+    fn recreated_source_starts_with_no_stream_thread() {
+        let (mut old, _tx, _drops, sh) = source(None);
+        let mut b = FakeBuf::new(4096);
+        unsafe { old.process(b.ptr(), 0) };
+        assert!(old.tid.load(Acquire) > 0);
+        // A new stream on the same shared state (reconnect) must re-prove its thread.
+        let (_, crx) = rtrb::RingBuffer::new(RING);
+        let (dtx, _) = rtrb::RingBuffer::new(RING);
+        let mut fresh = SourceRt::new(sh.clone(), None, crx, dtx);
+        assert_eq!(fresh.tid.load(Acquire), 0);
+        let mut h = unsafe { SourceQuiesce::new(&mut fresh, -1) };
+        unsafe {
+            quiesce_source(
+                std::ptr::null_mut(),
+                true,
+                0,
+                std::ptr::null(),
+                0,
+                (&mut h as *mut SourceQuiesce).cast(),
+            )
+        };
+        assert!(sh.quiesce_unverified.load(Acquire));
     }
 }

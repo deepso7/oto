@@ -496,6 +496,11 @@ pub trait UpdateOps: RecoveryOps + Sync {
     }
     /// Launches a new instance of `target` with `--update-ack <nonce>`.
     fn launch_candidate(&self, target: &Path, nonce: &Nonce) -> Result<Box<dyn Launched>, String>;
+    /// [`Self::launch_candidate`] of `tx`'s new build at `tx.target_path`. Linux launches only
+    /// the file proven to hold `tx.new_sha256`, through the descriptor that proved it.
+    fn launch_candidate_tx(&self, tx: &UpdateTx) -> Result<Box<dyn Launched>, String> {
+        self.launch_candidate(&tx.target_path, &tx.nonce)
+    }
 }
 
 /// A launch in progress (`NSWorkspace` answers asynchronously).
@@ -540,6 +545,9 @@ impl RecoveryOps for AppOps {
     fn launch_restored(&self, target: &Path) -> Result<(), String> {
         rec::SystemOps.launch_restored(target)
     }
+    fn launch_restored_tx(&self, tx: &UpdateTx) -> Result<(), String> {
+        rec::SystemOps.launch_restored_tx(tx)
+    }
     fn log(&self, msg: &str) {
         log_line(msg)
     }
@@ -568,10 +576,22 @@ impl UpdateOps for AppOps {
     fn verify_staged_tx(&self, tx: &UpdateTx) -> Result<(), String> {
         verify_staged_appimage(tx)
     }
-    fn launch_candidate(&self, target: &Path, nonce: &Nonce) -> Result<Box<dyn Launched>, String> {
-        let who = oto_engine::update_linux::launch_detached(
+    fn launch_candidate(&self, target: &Path, _: &Nonce) -> Result<Box<dyn Launched>, String> {
+        Err(format!(
+            "{} is launched only as a verified build (launch_candidate_tx)",
+            target.display()
+        ))
+    }
+    fn launch_candidate_tx(&self, tx: &UpdateTx) -> Result<Box<dyn Launched>, String> {
+        let target = &tx.target_path;
+        let new = tx
+            .new_sha256
+            .as_deref()
+            .ok_or("the journal lacks the new AppImage's digest")?;
+        let who = oto_engine::update_linux::launch_verified(
             target,
-            &[UPDATE_ACK_ARG.as_ref(), nonce.as_str().as_ref()],
+            new,
+            &[UPDATE_ACK_ARG.as_ref(), tx.nonce.as_str().as_ref()],
         )
         .map_err(|e| format!("couldn't start {}: {e}", target.display()))?;
         Ok(Box::new(LinuxLaunch {
@@ -1314,7 +1334,7 @@ pub fn run_helper_with(
         let _ = rec::remove_path(&tx.helper_path);
         drop(lock);
         if relaunch_old && !ops.pid_alive(args.old_pid) {
-            let _ = ops.launch_restored(&tx.target_path);
+            let _ = ops.launch_restored_tx(tx);
         }
         HelperOutcome::Aborted(why)
     };
@@ -1399,7 +1419,7 @@ pub fn run_helper_with(
     }
     drop(engine);
     let start = Instant::now();
-    let launched = match ops.launch_candidate(&tx.target_path, &tx.nonce) {
+    let launched = match ops.launch_candidate_tx(&tx) {
         Ok(l) => l,
         Err(e) => return roll_back(paths, &lock, ops, t, tx, None, format!("launch: {e}"), None),
     };

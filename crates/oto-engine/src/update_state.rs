@@ -621,6 +621,8 @@ pub mod durable {
         Exchange,
         /// `rename` of a repair file over the installed app.
         Rename,
+        /// `unlink` of the transaction journal when a commit finishes.
+        Unlink,
     }
 
     /// `Err` if a fault hook fails `op` on `path`; always `Ok` without hooks.
@@ -646,6 +648,12 @@ pub mod durable {
     pub fn sync_dir(dir: &Path) -> io::Result<()> {
         check(Op::DirSync, dir)?;
         File::open(dir)?.sync_all()
+    }
+
+    /// `fsync` of an already open (pinned) directory `f` at `dir`.
+    pub fn sync_dir_fd(f: &File, dir: &Path) -> io::Result<()> {
+        check(Op::DirSync, dir)?;
+        f.sync_all()
     }
 
     /// Per-thread fault injection for tests.

@@ -71,6 +71,17 @@ pub(crate) fn configured_default() -> Result<crate::state::RestoreValue, String>
 pub(crate) fn set_configured_default(_v: &crate::state::RestoreValue) -> Result<(), String> {
     Err(UNSUPPORTED.into())
 }
+pub(crate) fn configured_default_within(
+    _t: std::time::Duration,
+) -> Result<crate::state::RestoreValue, String> {
+    configured_default()
+}
+pub(crate) fn set_configured_default_within(
+    v: &crate::state::RestoreValue,
+    _t: std::time::Duration,
+) -> Result<(), String> {
+    set_configured_default(v)
+}
 pub fn device_status(_uid: &str, _input: bool) -> Option<crate::DeviceStatus> {
     None
 }

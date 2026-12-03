@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use pipewire as pw;
 use pipewire::properties::PropertiesBox;
+use pipewire::proxy::ProxyT;
 use pipewire::spa::sys as spa_sys;
 use pipewire::sys as pw_sys;
 use pipewire::types::ObjectType;
@@ -373,6 +374,8 @@ struct Conn {
     nodes: BTreeMap<u32, (pw::node::Node, pw::node::NodeListener)>,
     links: BTreeMap<u32, (pw::link::Link, pw::link::LinkListener)>,
     meta: Option<(u32, pw::metadata::Metadata, pw::metadata::MetadataListener)>,
+    /// Local proxy id -> global id of every bound proxy, to attribute `core` errors.
+    proxies: BTreeMap<u32, u32>,
     /// First `core.sync` (initial globals) done.
     phase_a: Option<i32>,
     /// The latest post-bind `core.sync` the snapshot waits for.
@@ -384,6 +387,8 @@ struct Conn {
 struct Source {
     stream: RawStream,
     rt: *mut SourceRt,
+    /// What the data-loop quiesce invoke gets (boxed: its address must stay put).
+    quiesce: Box<rt::SourceQuiesce>,
     cmds: Producer<SourceCmd>,
     drops: Consumer<Box<OutputStage>>,
 }
@@ -780,6 +785,7 @@ impl Svc {
             nodes: BTreeMap::new(),
             links: BTreeMap::new(),
             meta: None,
+            proxies: BTreeMap::new(),
             phase_a: Some(seq),
             resync: None,
             last_done: 0,
@@ -813,12 +819,15 @@ impl Svc {
                     n.props.extend(props);
                     n.info = true;
                 }
+                self.retry_snapshot();
                 self.graph_changed();
             }
             Ev::LinkInfo { id, state } => {
                 if let Some(l) = self.graph.links.get_mut(&id) {
                     l.state = state;
+                    l.info = true;
                 }
+                self.retry_snapshot();
                 self.graph_changed();
             }
             Ev::MetaProp {
@@ -837,6 +846,10 @@ impl Svc {
             Ev::CoreError { id, res, msg } => {
                 if id == pw_sys::PW_ID_CORE && res == -libc::EPIPE {
                     self.on_disconnect(&msg);
+                } else if let Some(g) = self.conn.as_ref().and_then(|c| c.proxies.get(&id)) {
+                    // A node, link or metadata proxy failed: the snapshot is not trustworthy.
+                    self.graph.broken.insert(*g);
+                    self.inner.status.snapshot_ready.store(false, Release);
                 } else if self.capture.as_ref().and_then(|c| c.node) == Some(id) {
                     self.capture_failed(format!("microphone stream error: {msg}"));
                 }
@@ -860,6 +873,7 @@ impl Svc {
                 self.graph.nodes.insert(id, node);
                 let obj = global(id, ObjectType::Node);
                 if let Ok(n) = conn.registry.bind::<pw::node::Node, _>(&obj) {
+                    conn.proxies.insert(n.upcast_ref().id(), id);
                     let l = n
                         .add_listener_local()
                         .info(move |info| {
@@ -870,6 +884,8 @@ impl Svc {
                         })
                         .register();
                     conn.nodes.insert(id, (n, l));
+                } else {
+                    self.graph.broken.insert(id);
                 }
                 self.resync();
             }
@@ -898,10 +914,12 @@ impl Svc {
                         in_node,
                         in_port,
                         state: LinkSt::Unknown,
+                        info: false,
                     },
                 );
                 let obj = global(id, ObjectType::Link);
                 if let Ok(l) = conn.registry.bind::<pw::link::Link, _>(&obj) {
+                    conn.proxies.insert(l.upcast_ref().id(), id);
                     let li = l
                         .add_listener_local()
                         .info(move |info| {
@@ -912,6 +930,8 @@ impl Svc {
                         })
                         .register();
                     conn.links.insert(id, (l, li));
+                } else {
+                    self.graph.broken.insert(id);
                 }
                 self.resync();
                 self.graph_changed();
@@ -921,7 +941,11 @@ impl Svc {
                     return;
                 }
                 let obj = global(id, ObjectType::Metadata);
+                // A rebind starts from an empty view: properties are replayed on bind.
+                self.graph.configured_source = None;
+                self.graph.default_source = None;
                 if let Ok(m) = conn.registry.bind::<pw::metadata::Metadata, _>(&obj) {
+                    conn.proxies.insert(m.upcast_ref().id(), id);
                     let l = m
                         .add_listener_local()
                         .property(|subject, key, _type, value| {
@@ -933,10 +957,11 @@ impl Svc {
                             0
                         })
                         .register();
-                    // A rebind starts from an empty view: properties are replayed on bind.
-                    self.graph.configured_source = None;
-                    self.graph.default_source = None;
                     conn.meta = Some((id, m, l));
+                } else {
+                    // Never mistake an unreadable `default` for an unset one.
+                    conn.meta = None;
+                    self.graph.broken.insert(id);
                 }
                 self.resync();
             }
@@ -949,6 +974,7 @@ impl Svc {
         if let Some(c) = &mut self.conn {
             c.nodes.remove(&id);
             c.links.remove(&id);
+            c.proxies.retain(|_, g| *g != id);
             if c.meta.as_ref().is_some_and(|(m, _, _)| *m == id) {
                 c.meta = None;
                 self.graph.configured_source = None;
@@ -965,10 +991,24 @@ impl Svc {
             self.notify(HalEvent::DeviceList);
         }
         self.graph.ports.remove(&id);
+        self.graph.broken.remove(&id);
         if relevant {
             self.resync();
         }
+        self.retry_snapshot();
         self.graph_changed();
+    }
+
+    /// Re-syncs a snapshot that settled incomplete once it may have become complete.
+    fn retry_snapshot(&mut self) {
+        let Some(c) = &self.conn else { return };
+        if c.phase_a.is_none()
+            && c.resync.is_none()
+            && !self.inner.status.snapshot_ready.load(Acquire)
+            && self.graph.complete()
+        {
+            self.resync();
+        }
     }
 
     fn on_meta(&mut self, subject: u32, key: Option<String>, value: Option<String>) {
@@ -1004,6 +1044,11 @@ impl Svc {
             }
         } else if c.resync == Some(seq) {
             c.resync = None;
+            if !self.graph.complete() {
+                // A proxy failed or a node/link has not reported yet: stay unready until it
+                // reports ([`Self::retry_snapshot`]) or the global goes.
+                return;
+            }
             self.inner.status.snapshot_ready.store(true, Release);
             if let Some(p) = self.graph.physical_default(MIC_NODE, &self.group) {
                 self.last_physical = Some(p);
@@ -1200,14 +1245,14 @@ impl Svc {
         let core = conn.core.as_raw_ptr();
         let (cmd_tx, cmd_rx) = rtrb::RingBuffer::new(rt::RING);
         let (drop_tx, drop_rx) = rtrb::RingBuffer::new(rt::RING);
-        let mut rt_state = Box::new(SourceRt::new(
+        let rt_state = Box::new(SourceRt::new(
             self.inner.source.clone(),
             self.engine.clone(),
             cmd_rx,
             drop_tx,
         ));
-        rt_state.wake_fd = self.source_wake;
         let rt_ptr = Box::into_raw(rt_state);
+        let quiesce = Box::new(unsafe { rt::SourceQuiesce::new(rt_ptr, self.source_wake) });
         let mut main = MainCtx::new(Arc::new(std::sync::atomic::AtomicU32::new(0)));
         main.notify = Some(Box::new(|ev| push(Ev::Stream { capture: None, ev })));
         let mut p = PropertiesBox::new();
@@ -1251,6 +1296,7 @@ impl Svc {
         self.source = Some(Source {
             stream,
             rt: rt_ptr,
+            quiesce,
             cmds: cmd_tx,
             drops: drop_rx,
         });
@@ -1510,7 +1556,13 @@ impl Svc {
             return Ok(());
         };
         let l = unsafe { ffi::data_loop(s.stream.ptr, self.context.as_raw_ptr()) };
-        unsafe { ffi::invoke_nonblocking(l, rt::quiesce_source, s.rt.cast()) }
+        unsafe {
+            ffi::invoke_nonblocking(
+                l,
+                rt::quiesce_source,
+                (&*s.quiesce as *const rt::SourceQuiesce).cast_mut().cast(),
+            )
+        }
     }
 
     /// The data loop never confirmed: keep everything it may touch forever.

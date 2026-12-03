@@ -533,6 +533,20 @@ pub(crate) fn configured_default() -> Result<crate::state::RestoreValue, String>
     default_input_uid().map(|d| d.map_or(RestoreValue::Unset, RestoreValue::Uid))
 }
 
+/// Core Audio answers synchronously: the bound is not needed.
+pub(crate) fn configured_default_within(
+    _timeout: std::time::Duration,
+) -> Result<crate::state::RestoreValue, String> {
+    configured_default()
+}
+
+pub(crate) fn set_configured_default_within(
+    v: &crate::state::RestoreValue,
+    _timeout: std::time::Duration,
+) -> Result<(), String> {
+    set_configured_default(v)
+}
+
 /// Makes the device in `v` the default input. `Unset` has nothing to put back.
 pub(crate) fn set_configured_default(v: &crate::state::RestoreValue) -> Result<(), String> {
     use crate::state::RestoreValue;

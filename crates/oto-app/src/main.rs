@@ -71,6 +71,58 @@ static AUTOSTART: AtomicBool = AtomicBool::new(false);
 /// This process's single-instance claim (Linux), held for as long as it runs.
 #[cfg(target_os = "linux")]
 static INSTANCE: Mutex<Option<single_instance::Instance>> = Mutex::new(None);
+/// The latest activation a second launch forwarded before [`HANDLE`] was installed (Linux).
+#[cfg(target_os = "linux")]
+static PENDING_ACTIVATE: PendingActivation = PendingActivation::new();
+
+/// Holds the latest activation that arrives before the app handle exists, so a launch that the
+/// claim already answered isn't dropped. Its lock covers both the handle check and the install,
+/// so an activation is either dispatched or delivered at install, never lost in between.
+#[cfg(any(target_os = "linux", test))]
+struct PendingActivation(Mutex<Option<Option<String>>>);
+
+#[cfg(any(target_os = "linux", test))]
+impl PendingActivation {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    /// Dispatches `token` now if `handle` is installed, else keeps it (the latest wins).
+    fn activate<H>(
+        &self,
+        handle: &OnceLock<H>,
+        token: Option<String>,
+        dispatch: impl FnOnce(&H, Option<String>),
+    ) {
+        let mut pending = self.0.lock().unwrap();
+        match handle.get() {
+            Some(h) => {
+                drop(pending);
+                dispatch(h, token);
+            }
+            None => *pending = Some(token),
+        }
+    }
+
+    /// Installs `h` and delivers the activation kept while there was none.
+    fn install<H>(&self, handle: &OnceLock<H>, h: H, dispatch: impl FnOnce(&H, Option<String>)) {
+        let token = {
+            let mut pending = self.0.lock().unwrap();
+            let _ = handle.set(h);
+            pending.take()
+        };
+        if let (Some(token), Some(h)) = (token, handle.get()) {
+            dispatch(h, token);
+        }
+    }
+}
+
+/// Shows Oto for a forwarded activation (Linux).
+#[cfg(target_os = "linux")]
+fn present(h: &AppHandle<State>, token: Option<String>) {
+    let h2 = h.clone();
+    h.update(move |s, _| tray::present(s, &h2, token));
+}
 
 /// This build's version, which an update must be newer than.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -873,12 +925,8 @@ pub(crate) fn ui_ready() {
 /// and exits; an update's committed new build takes over from the build it replaced.
 #[cfg(target_os = "linux")]
 fn claim_instance(mode: single_instance::Mode) {
-    let on_activate: single_instance::OnActivate = Arc::new(|token| {
-        if let Some(h) = HANDLE.get() {
-            let h2 = h.clone();
-            h.update(move |s, _| tray::present(s, &h2, token));
-        }
-    });
+    let on_activate: single_instance::OnActivate =
+        Arc::new(|token| PENDING_ACTIVATE.activate(&HANDLE, token, present));
     match single_instance::claim(mode, on_activate) {
         Ok(single_instance::Claim::Primary(i)) => {
             if let single_instance::Via::Socket(path) = &i.via {
@@ -1218,6 +1266,9 @@ fn main() {
         app = app.window_options(window_options());
     }
     let h = app.handle();
+    #[cfg(target_os = "linux")]
+    PENDING_ACTIVATE.install(&HANDLE, h.clone(), present);
+    #[cfg(not(target_os = "linux"))]
     let _ = HANDLE.set(h.clone());
     app = app.init(move || {
         if rune::tooling::headless_run().is_some() {
@@ -1249,6 +1300,24 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activation_before_the_handle_is_kept_and_delivered_at_install() {
+        let pending = PendingActivation::new();
+        let handle: OnceLock<u8> = OnceLock::new();
+        let seen = Mutex::new(Vec::new());
+        let record = |h: &u8, t: Option<String>| seen.lock().unwrap().push((*h, t));
+        // Before the handle: kept, the latest wins.
+        pending.activate(&handle, Some("early".into()), record);
+        pending.activate(&handle, Some("later".into()), record);
+        assert!(seen.lock().unwrap().is_empty());
+        pending.install(&handle, 7, record);
+        assert_eq!(*seen.lock().unwrap(), vec![(7, Some("later".into()))]);
+        // Delivered once; afterwards activations go straight through.
+        pending.activate(&handle, None, record);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(seen.lock().unwrap()[1], (7, None));
+    }
 
     #[test]
     fn autostart_is_not_a_tooling_flag() {

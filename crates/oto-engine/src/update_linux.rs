@@ -5,6 +5,9 @@
 //! - Identity is passive: the journal records the old and new AppImages' digests, and recovery
 //!   decides which build sits at the target or staging path by hashing them, each through one
 //!   `O_NOFOLLOW` descriptor checked to be a regular file owned by this user.
+//! - Every open, exchange, rename, unlink and `fsync` goes through one descriptor of the
+//!   AppImage's folder ([`PinnedDir`]: owned by this user, writable by nobody else), and a build
+//!   is launched only through the descriptor whose digest was checked ([`launch_verified`]).
 //! - The swap is `renameat2(RENAME_EXCHANGE)`, re-verifying both sides right before it and
 //!   syncing the directory right after. If the exchange happened but the sync failed, the error
 //!   is [`UncertainDurability`](crate::update_recovery::UncertainDurability): nothing may be
@@ -134,24 +137,116 @@ pub fn rename_exchange(a: &Path, b: &Path) -> io::Result<()> {
     }
 }
 
+fn check_errno(r: libc::c_int) -> io::Result<()> {
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// The folder holding the installed AppImage, opened once (`O_DIRECTORY | O_NOFOLLOW`): every
+/// open, exchange, rename, unlink and `fsync` of the update goes through this descriptor, so
+/// renaming the folder (or a parent) in between cannot redirect any of them.
+pub struct PinnedDir {
+    dir: File,
+    path: PathBuf,
+}
+
+impl PinnedDir {
+    /// Opens the folder of `files` (all siblings, each a plain single-component name in it),
+    /// which must be owned by this user and writable by nobody else.
+    pub fn of(files: &[&Path]) -> io::Result<Self> {
+        let path = files
+            .first()
+            .and_then(|f| f.parent())
+            .filter(|d| !d.as_os_str().is_empty())
+            .ok_or_else(|| io::Error::other("the AppImage has no folder"))?;
+        for f in files {
+            if f.parent() != Some(path) || Self::leaf(f).is_err() {
+                return Err(io::Error::other(format!(
+                    "{} is not a file directly in {}",
+                    f.display(),
+                    path.display()
+                )));
+            }
+        }
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        let m = dir.metadata()?;
+        if m.uid() != euid() || m.mode() & 0o022 != 0 {
+            return Err(io::Error::other(format!(
+                "{} must be owned by uid {} and writable by nobody else",
+                path.display(),
+                euid()
+            )));
+        }
+        Ok(Self {
+            dir,
+            path: path.to_owned(),
+        })
+    }
+
+    fn leaf(f: &Path) -> io::Result<CString> {
+        match f.file_name() {
+            Some(n) if n != ".." && n != "." => CString::new(n.as_bytes())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL")),
+            _ => Err(io::Error::other(format!(
+                "{} has no file name",
+                f.display()
+            ))),
+        }
+    }
+
+    /// `openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)`, checked to be a
+    /// regular file of this user, and its SHA-256 through that descriptor.
+    pub fn verified(&self, f: &Path) -> io::Result<(File, String)> {
+        let n = Self::leaf(f)?;
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        // SAFETY: valid descriptor and NUL-terminated name.
+        let fd = unsafe { libc::openat(self.dir.as_raw_fd(), n.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a fresh descriptor we own.
+        let file = unsafe { File::from_raw_fd(fd) };
+        owned_regular(&file, f)?;
+        let d = sha256_fd(&file)?;
+        Ok((file, d))
+    }
+
+    /// `renameat2(dir, a, dir, b, RENAME_EXCHANGE)` (fault hook [`durable::Op::Exchange`]),
+    /// then `fsync(dir)`; a failed sync is [`UncertainDurability`](crate::update_recovery::UncertainDurability).
+    fn exchange(&self, a: &Path, b: &Path) -> io::Result<()> {
+        let (na, nb) = (Self::leaf(a)?, Self::leaf(b)?);
+        durable::check(durable::Op::Exchange, b)?;
+        let d = self.dir.as_raw_fd();
+        // SAFETY: valid descriptor and NUL-terminated names.
+        check_errno(unsafe {
+            libc::renameat2(d, na.as_ptr(), d, nb.as_ptr(), libc::RENAME_EXCHANGE)
+        })?;
+        self.sync()
+            .map_err(|e| uncertain_durability(format!("fsync({}): {e}", self.path.display())))
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        durable::sync_dir_fd(&self.dir, &self.path)
+    }
+}
+
 /// Exchanges `a` and `b` (siblings) and syncs their directory. `Err` before the exchange leaves
 /// both untouched; an [`UncertainDurability`](crate::update_recovery::UncertainDurability) error
 /// means they were exchanged but the directory sync failed.
 pub fn exchange_paths(a: &Path, b: &Path) -> io::Result<()> {
-    let dir = b.parent().unwrap_or(Path::new("."));
-    if a.parent() != Some(dir) {
-        return Err(io::Error::other("the two files are not in the same folder"));
-    }
-    durable::check(durable::Op::Exchange, b)?;
-    rename_exchange(a, b)?;
-    durable::sync_dir(dir)
-        .map_err(|e| uncertain_durability(format!("fsync({}): {e}", dir.display())))
+    PinnedDir::of(&[a, b])?.exchange(a, b)
 }
 
 /// Re-verifies, right before exchanging, that `tx.staging_path` and `tx.target_path` are regular
-/// files owned by this user (opened `O_NOFOLLOW`) holding exactly the builds `direction` expects
-/// (forward: staging new and target old; back: staging old and target new), then
-/// [`exchange_paths`].
+/// files owned by this user (opened `O_NOFOLLOW` in their [`PinnedDir`]) holding exactly the
+/// builds `direction` expects (forward: staging new and target old; back: staging old and
+/// target new), then exchanges them through the same folder descriptor and syncs it.
 pub fn exchange_tx(tx: &UpdateTx, direction: Exchange) -> io::Result<()> {
     let (old, new) = match (&tx.old_sha256, &tx.new_sha256) {
         (Some(o), Some(n)) => (o.as_str(), n.as_str()),
@@ -161,8 +256,9 @@ pub fn exchange_tx(tx: &UpdateTx, direction: Exchange) -> io::Result<()> {
         Exchange::Forward => (new, old),
         Exchange::Back => (old, new),
     };
-    let (_s, ds) = verified_digest(&tx.staging_path)?;
-    let (_t, dt) = verified_digest(&tx.target_path)?;
+    let dir = PinnedDir::of(&[&tx.staging_path, &tx.target_path])?;
+    let (_s, ds) = dir.verified(&tx.staging_path)?;
+    let (_t, dt) = dir.verified(&tx.target_path)?;
     if ds != want_staging {
         return Err(io::Error::other(format!(
             "{} is not the expected build (SHA-256 {ds})",
@@ -175,7 +271,7 @@ pub fn exchange_tx(tx: &UpdateTx, direction: Exchange) -> io::Result<()> {
             tx.target_path.display()
         )));
     }
-    exchange_paths(&tx.staging_path, &tx.target_path)
+    dir.exchange(&tx.staging_path, &tx.target_path)
 }
 
 /// `.Oto-restore-<nonce>` next to the target.
@@ -191,14 +287,15 @@ pub fn restore_path(tx: &UpdateTx) -> Option<PathBuf> {
 /// by digest), but the directory sync after the reverse exchange failed, or nobody can tell.
 /// Because a writeback error is reported once per open file description, a second bare
 /// `fsync` could return `Ok` without the exchange being on disk, so the old build is written
-/// anew and renamed over the target, and the directory synced on that fresh epoch:
+/// anew and renamed over the target, and the directory synced on that fresh epoch. All of it
+/// relative to the target's [`PinnedDir`]:
 ///
 /// 1. remove a leftover `.Oto-restore-<nonce>` from an interrupted repair (a regular file only;
 ///    a symlink or directory there is refused, never followed);
 /// 2. create `.Oto-restore-<nonce>` with `O_CREAT | O_EXCL | O_NOFOLLOW`, mode `0755`;
 /// 3. copy the target into it through one `O_NOFOLLOW` descriptor, checking the copy's SHA-256 is
 ///    `tx.old_sha256`, and `fsync` it;
-/// 4. `rename` it over the target and `fsync` the directory.
+/// 4. `renameat` it over the target and `fsync` the directory.
 ///
 /// Call under `updating.lock` and `engine.lock`.
 pub fn repair_rollback(tx: &UpdateTx) -> io::Result<()> {
@@ -207,10 +304,22 @@ pub fn repair_rollback(tx: &UpdateTx) -> io::Result<()> {
         .as_deref()
         .ok_or_else(|| io::Error::other("the journal lacks the old AppImage's digest"))?;
     let restore = restore_path(tx).ok_or_else(|| io::Error::other("the target has no folder"))?;
-    let dir = restore.parent().unwrap_or(Path::new("."));
-    match fs::symlink_metadata(&restore) {
-        Ok(m) if m.file_type().is_file() => fs::remove_file(&restore)?,
-        Ok(_) => {
+    let dir = PinnedDir::of(&[&tx.target_path, &restore])?;
+    let d = dir.dir.as_raw_fd();
+    let (rn, tn) = (
+        PinnedDir::leaf(&restore)?,
+        PinnedDir::leaf(&tx.target_path)?,
+    );
+    let unlink = || {
+        // SAFETY: valid descriptor and NUL-terminated name.
+        check_errno(unsafe { libc::unlinkat(d, rn.as_ptr(), 0) })
+    };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: valid descriptor, name and out-pointer.
+    match check_errno(unsafe { libc::fstatat(d, rn.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) })
+    {
+        Ok(()) if st.st_mode & libc::S_IFMT == libc::S_IFREG => unlink()?,
+        Ok(()) => {
             return Err(io::Error::other(format!(
                 "{} is not a regular file; remove it by hand",
                 restore.display()
@@ -219,15 +328,16 @@ pub fn repair_rollback(tx: &UpdateTx) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    let src = open_nofollow(&tx.target_path)?;
-    owned_regular(&src, &tx.target_path)?;
+    let (src, _) = dir.verified(&tx.target_path)?;
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: valid descriptor and NUL-terminated name.
+    let fd = unsafe { libc::openat(d, rn.as_ptr(), flags, APPIMAGE_MODE as libc::c_uint) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
     let res = (|| {
-        let mut dst = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .mode(APPIMAGE_MODE)
-            .open(&restore)?;
+        // SAFETY: a fresh descriptor we own.
+        let mut dst = unsafe { File::from_raw_fd(fd) };
         dst.set_permissions(fs::Permissions::from_mode(APPIMAGE_MODE))?;
         let digest = copy_hashing(&src, &mut dst)?;
         if digest != old {
@@ -239,13 +349,14 @@ pub fn repair_rollback(tx: &UpdateTx) -> io::Result<()> {
         durable::sync_file(&dst, &restore)?;
         drop(dst);
         durable::check(durable::Op::Rename, &tx.target_path)?;
-        fs::rename(&restore, &tx.target_path)
+        // SAFETY: valid descriptor and NUL-terminated names.
+        check_errno(unsafe { libc::renameat(d, rn.as_ptr(), d, tn.as_ptr()) })
     })();
     if res.is_err() {
-        let _ = fs::remove_file(&restore);
+        let _ = unlink();
     }
     res?;
-    durable::sync_dir(dir)
+    dir.sync()
 }
 
 /// Copies all of `src` (by `pread` from 0) to `dst`, returning the SHA-256 of what was copied.
@@ -466,14 +577,44 @@ pub fn wait_unmounted(dir: &Path, timeout: Duration) -> bool {
     }
 }
 
-/// Starts the AppImage `target` with `args` in its own session (`setsid`), stdin from
-/// `/dev/null` and output appended to [`us::updater_log_path`] (or discarded). Nothing else is
-/// inherited: Rust opens every descriptor close-on-exec, and `oto-app` marks the AppImage
-/// runtime's own descriptors close-on-exec at startup. Returns the new process's identity; a
-/// thread reaps it if it exits while this process runs.
-pub fn launch_detached(target: &Path, args: &[&OsStr]) -> io::Result<ProcId> {
+/// A `Command` that runs exactly the AppImage at `target` with SHA-256 `sha256`: `target` is
+/// opened once in its [`PinnedDir`] (`O_NOFOLLOW`, a regular file of this user), hashed through
+/// that descriptor, and executed through it (`/proc/self/fd/<n>`, `argv[0]` = `target`), so no
+/// rename between the check and the `exec` can substitute another file. Keep the returned
+/// descriptor open until the command is spawned. The kernel opens the image before it closes
+/// the descriptor (`O_CLOEXEC`), so the child inherits nothing; the patched runtime then opens
+/// `/proc/self/exe` (that same inode) for its mount and `OTO_APPIMAGE_FD`, and sets
+/// `$APPIMAGE` to its real path.
+pub fn verified_command(target: &Path, sha256: &str) -> io::Result<(File, std::process::Command)> {
     use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
+    let (file, d) = PinnedDir::of(&[target])?.verified(target)?;
+    if d != sha256 {
+        return Err(io::Error::other(format!(
+            "{} is not the expected build (SHA-256 {d})",
+            target.display()
+        )));
+    }
+    let mut cmd = std::process::Command::new(format!("/proc/self/fd/{}", file.as_raw_fd()));
+    cmd.arg0(target);
+    Ok((file, cmd))
+}
+
+/// Starts exactly the build at `target` with SHA-256 `sha256` ([`verified_command`]) with
+/// `args` in its own session (`setsid`), stdin from `/dev/null` and output appended to
+/// [`us::updater_log_path`] (or discarded). Nothing else is inherited: Rust opens every
+/// descriptor close-on-exec, and `oto-app` marks the AppImage runtime's own descriptors
+/// close-on-exec at startup. Returns the new process's identity; a thread reaps it if it exits
+/// while this process runs.
+pub fn launch_verified(target: &Path, sha256: &str, args: &[&OsStr]) -> io::Result<ProcId> {
+    let (file, cmd) = verified_command(target, sha256)?;
+    let who = spawn_detached(cmd, args);
+    drop(file);
+    who
+}
+
+fn spawn_detached(mut cmd: std::process::Command, args: &[&OsStr]) -> io::Result<ProcId> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
     let (out, err) = match log_file() {
         Some(f) => {
             let e = f.try_clone()?;
@@ -481,7 +622,6 @@ pub fn launch_detached(target: &Path, args: &[&OsStr]) -> io::Result<ProcId> {
         }
         None => (Stdio::null(), Stdio::null()),
     };
-    let mut cmd = Command::new(target);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(out)
@@ -538,6 +678,8 @@ mod tests {
     }
 
     fn tx_in(dir: &Path) -> UpdateTx {
+        // Whatever the umask: the folder must be writable by this user only.
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
         let nonce = Nonce::parse("lin").unwrap();
         UpdateTx {
             nonce: nonce.clone(),
@@ -670,6 +812,64 @@ mod tests {
         fs::create_dir(&restore).unwrap();
         assert!(repair_rollback(&tx).is_err());
         assert!(restore.is_dir());
+    }
+
+    #[test]
+    fn the_folder_is_pinned_and_must_be_private() {
+        let t = TempDir::new();
+        fs::create_dir_all(&t.0).unwrap();
+        let tx = tx_in(&t.0);
+        fs::write(&tx.target_path, b"old").unwrap();
+        fs::write(&tx.staging_path, b"new").unwrap();
+        // Group- or world-writable, a symlinked folder, or files in different folders: refused.
+        for mode in [0o775, 0o757] {
+            fs::set_permissions(&t.0, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(exchange_tx(&tx, Exchange::Forward).is_err(), "{mode:o}");
+        }
+        fs::set_permissions(&t.0, fs::Permissions::from_mode(0o755)).unwrap();
+        let link = t.0.with_extension("link");
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(&t.0, &link).unwrap();
+        assert!(PinnedDir::of(&[&link.join("Oto.AppImage")]).is_err());
+        fs::remove_file(&link).unwrap();
+        assert!(PinnedDir::of(&[&tx.target_path, &t.0.join("sub/x")]).is_err());
+        // Once pinned, renaming the folder and planting another in its place redirects
+        // nothing: the checks and the exchange act on the original files.
+        let dir = PinnedDir::of(&[&tx.staging_path, &tx.target_path]).unwrap();
+        let moved = t.0.with_extension("moved");
+        fs::rename(&t.0, &moved).unwrap();
+        fs::create_dir(&t.0).unwrap();
+        fs::write(&tx.target_path, b"evil").unwrap();
+        fs::write(&tx.staging_path, b"evil").unwrap();
+        assert_eq!(dir.verified(&tx.target_path).unwrap().1, sha(b"old"));
+        dir.exchange(&tx.staging_path, &tx.target_path).unwrap();
+        assert_eq!(fs::read(moved.join("Oto.AppImage")).unwrap(), b"new");
+        assert_eq!(fs::read(&tx.target_path).unwrap(), b"evil");
+        fs::remove_dir_all(&moved).unwrap();
+    }
+
+    #[test]
+    fn launch_runs_exactly_the_verified_bytes() {
+        let t = TempDir::new();
+        fs::create_dir_all(&t.0).unwrap();
+        let tx = tx_in(&t.0);
+        let sh = fs::read("/bin/sh").unwrap();
+        fs::write(&tx.target_path, &sh).unwrap();
+        fs::set_permissions(&tx.target_path, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = t.0.join("out");
+        let script = format!("echo \"$0 $(readlink /proc/$$/exe)\" > {}", out.display());
+        let args = [OsStr::new("-c"), OsStr::new(&script)];
+        // Another build at the target: refused, nothing runs.
+        assert!(launch_verified(&tx.target_path, &sha(b"old"), &args).is_err());
+        // The expected build: run from the checked descriptor, as `target`.
+        launch_verified(&tx.target_path, &sha(&sh), &args).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while !fs::read_to_string(&out).is_ok_and(|s| s.ends_with('\n')) {
+            assert!(Instant::now() < end, "the launched build never ran");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let t = tx.target_path.display();
+        assert_eq!(fs::read_to_string(&out).unwrap(), format!("{t} {t}\n"));
     }
 
     #[test]

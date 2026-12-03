@@ -93,6 +93,25 @@ pub fn is_shutdown_wedged(e: &str) -> bool {
 /// The whole budget for stopping an engine: control thread, default-input restore and the
 /// PipeWire thread together.
 const SHUTDOWN_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+/// The part of [`SHUTDOWN_BUDGET`] kept for unpublishing Oto Microphone after the restore.
+const SERVICE_RESERVE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// [`state::RestoreTarget::restore`] bounded by `deadline`: each call gets only the time left,
+/// and once it is spent nothing more is tried and the target stays on disk for the next start.
+fn restore_by(
+    restore: &state::RestoreTarget,
+    deadline: std::time::Instant,
+    current: impl FnOnce(std::time::Duration) -> Result<state::RestoreValue, String>,
+    set: impl FnOnce(&state::RestoreValue, std::time::Duration) -> Result<(), String>,
+) -> Result<(), String> {
+    let left = || match deadline.saturating_duration_since(std::time::Instant::now()) {
+        d if d.is_zero() => Err(
+            "out of time to restore the previous microphone (kept for the next start)".to_string(),
+        ),
+        d => Ok(d),
+    };
+    restore.restore(|| current(left()?), |v| set(v, left()?))
+}
 
 /// The HAL driver revision this build ships (`driver/macos/DRIVER_VERSION`), independent of the
 /// app version.
@@ -557,9 +576,17 @@ impl Engine {
                 wedged.push("the control thread did not stop in time".to_string());
             }
         }
-        // Restore only once the control thread is gone; a wedged one could switch back.
+        // Restore only once the control thread is gone; a wedged one could switch back. It
+        // leaves the service time to unpublish within the same budget.
         let restored = if wedged.is_empty() {
-            self.restore_default_input()
+            self.restore.get().map_or(Ok(()), |r| {
+                restore_by(
+                    r,
+                    deadline.checked_sub(SERVICE_RESERVE).unwrap_or(deadline),
+                    platform::sys::configured_default_within,
+                    platform::sys::set_configured_default_within,
+                )
+            })
         } else {
             Err("the previous microphone was not restored (kept for the next start)".into())
         };
@@ -862,6 +889,50 @@ mod tests {
     use super::*;
     use crate::state::tests::TempDir;
     use crate::update_state::*;
+
+    #[test]
+    fn shutdown_restore_respects_the_deadline() {
+        use state::RestoreValue::Uid;
+        use std::time::{Duration, Instant};
+        const MIC: &str = "oto_microphone";
+        let t = TempDir::new();
+        let file = t.0.join("restore-input");
+        let r = state::RestoreTarget::open_with(Some(&t.0), MIC, Ok(Uid("usb".into())), true);
+        r.switch_to_oto(Ok(Uid("usb".into())), |_| Ok(())).unwrap();
+        assert!(file.exists());
+        // Budget already spent: PipeWire is not even asked, the target stays.
+        let past = Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(restore_by(&r, past, |_| panic!("read"), |_, _| panic!("set")).is_err());
+        assert!(file.exists());
+        // The read gets only what is left and uses it up: the set is never tried.
+        let budget = Duration::from_millis(50);
+        let e = restore_by(
+            &r,
+            Instant::now() + budget,
+            |left| {
+                assert!(left <= budget);
+                std::thread::sleep(budget + Duration::from_millis(10));
+                Ok(Uid(MIC.into()))
+            },
+            |_, _| panic!("set after the deadline"),
+        );
+        assert!(e.unwrap_err().contains("kept for the next start"));
+        assert!(file.exists());
+        // In time: restored and cleared.
+        restore_by(
+            &r,
+            Instant::now() + Duration::from_secs(1),
+            |_| Ok(Uid(MIC.into())),
+            |v, left| {
+                assert_eq!(v, &Uid("usb".into()));
+                assert!(left <= Duration::from_secs(1));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!file.exists());
+    }
 
     fn tx(nonce: &Nonce, phase: TxPhase) -> UpdateTx {
         UpdateTx {
