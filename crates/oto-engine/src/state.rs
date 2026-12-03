@@ -10,6 +10,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Instant;
 
 const LOCK_FILE: &str = "engine.lock";
 const RESTORE_FILE: &str = "restore-input";
@@ -349,6 +350,27 @@ impl RestoreTarget {
         current: impl FnOnce() -> Current,
         set: impl FnOnce(&RestoreValue) -> Result<(), String>,
     ) -> Result<(), String> {
+        self.restore_inner(current, set, None)
+    }
+
+    /// [`Self::restore`], but removing the file on disk waits only until `deadline`: past it
+    /// (a stalled filesystem) the file is left for the next start, which discards it once the
+    /// default is no longer Oto Microphone.
+    pub fn restore_within(
+        &self,
+        deadline: Instant,
+        current: impl FnOnce() -> Current,
+        set: impl FnOnce(&RestoreValue) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.restore_inner(current, set, Some(deadline))
+    }
+
+    fn restore_inner(
+        &self,
+        current: impl FnOnce() -> Current,
+        set: impl FnOnce(&RestoreValue) -> Result<(), String>,
+        deadline: Option<Instant>,
+    ) -> Result<(), String> {
         let mut prev = self.lock();
         let Some(target) = prev.clone() else {
             return Ok(());
@@ -357,7 +379,20 @@ impl RestoreTarget {
             set(&target)?;
         }
         *prev = None;
-        let _ = self.store(None);
+        match (deadline, &self.file) {
+            (None, _) => {
+                let _ = self.store(None);
+            }
+            (Some(deadline), Some(file)) => {
+                let file = file.clone();
+                run_within(deadline, move || {
+                    if fs::remove_file(&file).is_ok() {
+                        let _ = sync_dir(&file);
+                    }
+                });
+            }
+            (Some(_), None) => {}
+        }
         Ok(())
     }
 
@@ -387,6 +422,23 @@ impl RestoreTarget {
             },
         }
     }
+}
+
+/// Runs `f` on a helper thread and waits for it until `deadline`. Returns whether it finished
+/// in time; past the deadline (or if it cannot start) it is left to finish, or not, alone.
+fn run_within(deadline: Instant, f: impl FnOnce() + Send + 'static) -> bool {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return false;
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let spawned = std::thread::Builder::new()
+        .name("oto-restore-rm".into())
+        .spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+    spawned.is_ok() && rx.recv_timeout(left).is_ok()
 }
 
 fn read(file: &Path) -> Option<String> {
@@ -912,5 +964,37 @@ pub(crate) mod tests {
         r.restore(|| sys.get(), |v| sys.set(v)).unwrap();
         assert_eq!(*sys.0.borrow(), RestoreValue::Unset);
         assert_eq!(on_disk(&t), None);
+    }
+
+    #[test]
+    fn cleanup_waits_only_until_the_deadline() {
+        use std::time::Duration;
+        // Already expired: never started, returns at once.
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let r2 = ran.clone();
+        assert!(!run_within(Instant::now(), move || r2.store(true, Relaxed)));
+        // A stalled filesystem: stops waiting at the deadline.
+        let start = Instant::now();
+        let budget = Duration::from_millis(40);
+        assert!(!run_within(start + budget, || {
+            std::thread::sleep(Duration::from_secs(2))
+        }));
+        let took = start.elapsed();
+        assert!(
+            took >= budget && took < budget + Duration::from_millis(500),
+            "{took:?}"
+        );
+        // The normal case: done, and waited for.
+        let t = TempDir::new();
+        fs::create_dir_all(&t.0).unwrap();
+        let file = t.0.join(RESTORE_FILE);
+        fs::write(&file, "x").unwrap();
+        let f2 = file.clone();
+        assert!(run_within(
+            Instant::now() + Duration::from_secs(5),
+            move || { fs::remove_file(&f2).unwrap() }
+        ));
+        assert!(!file.exists());
+        assert!(!ran.load(Relaxed));
     }
 }

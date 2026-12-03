@@ -14,6 +14,7 @@
 //!   on, for good: no frame still buffered in its ring or resampler ever plays.
 
 use std::ffi::c_void;
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64};
@@ -256,15 +257,24 @@ pub struct SourceQuiesce {
     tid: Arc<AtomicI32>,
     shared: Arc<SourceShared>,
     rt: *mut SourceRt,
-    /// `oto-pw`'s eventfd, written after a quiesce so it re-checks promptly (-1: none).
-    wake_fd: i32,
+    /// A duplicate of `oto-pw`'s eventfd, written after a quiesce so it re-checks promptly.
+    /// Owned here so it stays open as long as this handle, even after `oto-pw` is gone.
+    wake_fd: Option<OwnedFd>,
 }
 
 impl SourceQuiesce {
     /// # Safety
     /// `rt` is valid, its stream not yet running, and it outlives every invoke of this handle.
+    /// `wake_fd` (-1: none) is open now; it is duplicated (close-on-exec), not borrowed.
     pub unsafe fn new(rt: *mut SourceRt, wake_fd: i32) -> Self {
         let r = unsafe { &*rt };
+        let wake_fd = (wake_fd >= 0)
+            .then(|| {
+                unsafe { BorrowedFd::borrow_raw(wake_fd) }
+                    .try_clone_to_owned()
+                    .ok()
+            })
+            .flatten();
         Self {
             tid: r.tid.clone(),
             shared: r.shared.clone(),
@@ -302,9 +312,9 @@ pub unsafe extern "C" fn quiesce_source(
     } else {
         q.shared.quiesce_unverified.store(true, Release);
     }
-    if q.wake_fd >= 0 {
+    if let Some(fd) = &q.wake_fd {
         let one: u64 = 1;
-        unsafe { libc::write(q.wake_fd, (&one as *const u64).cast(), 8) };
+        unsafe { libc::write(fd.as_raw_fd(), (&one as *const u64).cast(), 8) };
     }
     0
 }
@@ -751,6 +761,31 @@ mod tests {
         assert_eq!(sh.quiesce_done_gen.load(Acquire), 1);
         assert!(drops.pop().is_ok());
         assert!(!rt.has_stage());
+    }
+
+    #[test]
+    fn quiesce_owns_its_wake_fd() {
+        let (mut rt, _tx, _drops, _sh) = source(None);
+        let efd = ffi::EventFd::new().unwrap();
+        let mut h = unsafe { SourceQuiesce::new(&mut rt, efd.raw()) };
+        let own = h.wake_fd.as_ref().map(|f| f.as_raw_fd()).unwrap();
+        assert_ne!(own, efd.raw());
+        // The original eventfd closes (oto-pw exits); the handle's copy stays valid.
+        drop(efd);
+        assert_ne!(unsafe { libc::fcntl(own, libc::F_GETFD) }, -1);
+        unsafe {
+            quiesce_source(
+                std::ptr::null_mut(),
+                true,
+                0,
+                std::ptr::null(),
+                0,
+                (&mut h as *mut SourceQuiesce).cast(),
+            )
+        };
+        let mut n = 0u64;
+        let r = unsafe { libc::read(own, (&mut n as *mut u64).cast(), 8) };
+        assert_eq!((r, n), (8, 1), "the wake reaches the duplicated eventfd");
     }
 
     #[test]

@@ -267,9 +267,114 @@ fn parse_line(line: &str) -> Option<Option<String>> {
 }
 
 fn forward(path: &Path, token: &str) -> std::io::Result<()> {
-    let mut s = UnixStream::connect(path)?;
+    let mut s = connect_within(path, BUS_TIMEOUT)?;
     s.set_write_timeout(Some(BUS_TIMEOUT))?;
     s.write_all(activate_line(token).as_bytes())
+}
+
+/// `connect`s to `path`, giving up with `TimedOut` after `timeout`: a wedged owner whose
+/// backlog is full must not hold `<socket>.lock` (and with it every later claim) forever.
+/// Returns a blocking stream.
+fn connect_within(path: &Path, timeout: Duration) -> std::io::Result<UnixStream> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let deadline = std::time::Instant::now() + timeout;
+    // SAFETY: sockaddr_un is plain data; all-zero is a valid (empty) value.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "socket path too long",
+        ));
+    }
+    for (d, b) in addr.sun_path.iter_mut().zip(bytes) {
+        *d = *b as libc::c_char;
+    }
+    let len = (std::mem::size_of::<libc::sa_family_t>() + bytes.len() + 1) as libc::socklen_t;
+    // SAFETY: plain socket creation; the result is checked and owned at once.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a fresh descriptor nothing else owns.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let left = || deadline.saturating_duration_since(std::time::Instant::now());
+    let timed_out = || std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out");
+    loop {
+        // SAFETY: `addr` is a valid sockaddr_un of `len` bytes.
+        let r = unsafe {
+            libc::connect(
+                fd.as_raw_fd(),
+                (&addr as *const libc::sockaddr_un).cast(),
+                len,
+            )
+        };
+        if r == 0 {
+            break;
+        }
+        let e = std::io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            // The owner's backlog is full: retry until the deadline.
+            Some(libc::EAGAIN) => {
+                if left().is_zero() {
+                    return Err(timed_out());
+                }
+                std::thread::sleep(left().min(Duration::from_millis(10)));
+            }
+            Some(libc::EINPROGRESS) => {
+                let mut p = libc::pollfd {
+                    fd: fd.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let ms = left().as_millis().min(i32::MAX as u128) as i32;
+                // SAFETY: one valid pollfd.
+                match unsafe { libc::poll(&mut p, 1, ms) } {
+                    0 => return Err(timed_out()),
+                    n if n < 0 => {
+                        let e = std::io::Error::last_os_error();
+                        if e.kind() != std::io::ErrorKind::Interrupted {
+                            return Err(e);
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                let mut err: libc::c_int = 0;
+                let mut l = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                // SAFETY: `err` and `l` are valid for writes of the sizes given.
+                if unsafe {
+                    libc::getsockopt(
+                        fd.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_ERROR,
+                        (&mut err as *mut libc::c_int).cast(),
+                        &mut l,
+                    )
+                } < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if err != 0 {
+                    return Err(std::io::Error::from_raw_os_error(err));
+                }
+                break;
+            }
+            _ => return Err(e),
+        }
+    }
+    let s = UnixStream::from(fd);
+    s.set_nonblocking(false)?;
+    Ok(s)
 }
 
 /// Binds `path` owner-only. The runtime dir is already the user's alone; the mode makes the
@@ -565,6 +670,49 @@ mod tests {
             claim_socket(&stale, Mode::Normal, "", e_cb),
             Ok(Claim::Primary(_))
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_wedged_owner_times_out_without_losing_its_socket() {
+        let dir = dirs::home_dir()
+            .unwrap()
+            .join("tmp")
+            .join(format!("oto-instance-wedged-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(SOCKET_NAME);
+        let _ = std::fs::remove_file(&path);
+        // A listener that never accepts, with the smallest backlog.
+        let l = UnixListener::bind(&path).unwrap();
+        // SAFETY: `l` owns a valid listening socket.
+        assert_eq!(unsafe { libc::listen(l.as_raw_fd(), 0) }, 0);
+        let mut parked = Vec::new();
+        let full = loop {
+            match connect_within(&path, Duration::from_millis(50)) {
+                Ok(c) => parked.push(c),
+                Err(e) => break e,
+            }
+            assert!(parked.len() < 16, "the backlog never filled");
+        };
+        assert_eq!(full.kind(), std::io::ErrorKind::TimedOut);
+        // A normal claim gives up within its budget and leaves the live owner's socket.
+        let start = std::time::Instant::now();
+        let r = claim_socket(&path, Mode::Normal, "t", Arc::new(|_| {}));
+        assert!(matches!(&r, Err(e) if e.contains("timed out")), "{r:?}");
+        assert!(start.elapsed() < BUS_TIMEOUT + Duration::from_secs(1));
+        assert!(path.exists());
+        // The lock was released: a replacing start still gets through.
+        let (cb, seen) = recorder();
+        let _new = match claim_socket(&path, Mode::Replace, "", cb) {
+            Ok(Claim::Primary(i)) => i,
+            _ => panic!("replace"),
+        };
+        assert!(matches!(
+            claim_socket(&path, Mode::Normal, "after", Arc::new(|_| {})),
+            Ok(Claim::Forwarded)
+        ));
+        assert_eq!(wait_for(&seen, 1), vec![Some("after".into())]);
+        drop((parked, l));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -76,8 +76,11 @@ static INSTANCE: Mutex<Option<single_instance::Instance>> = Mutex::new(None);
 static PENDING_ACTIVATE: PendingActivation = PendingActivation::new();
 
 /// Holds the latest activation that arrives before the app handle exists, so a launch that the
-/// claim already answered isn't dropped. Its lock covers both the handle check and the install,
-/// so an activation is either dispatched or delivered at install, never lost in between.
+/// claim already answered isn't dropped. Its lock covers the handle check or install *and* the
+/// dispatch, so an activation is either dispatched or delivered at install, never lost in
+/// between, and activations are dispatched in the order they arrived (a kept one never lands
+/// after a newer one). `dispatch` must therefore not block and must not re-enter this type
+/// ([`present`] only queues onto the app's update channel).
 #[cfg(any(target_os = "linux", test))]
 struct PendingActivation(Mutex<Option<Option<String>>>);
 
@@ -96,22 +99,16 @@ impl PendingActivation {
     ) {
         let mut pending = self.0.lock().unwrap();
         match handle.get() {
-            Some(h) => {
-                drop(pending);
-                dispatch(h, token);
-            }
+            Some(h) => dispatch(h, token),
             None => *pending = Some(token),
         }
     }
 
     /// Installs `h` and delivers the activation kept while there was none.
     fn install<H>(&self, handle: &OnceLock<H>, h: H, dispatch: impl FnOnce(&H, Option<String>)) {
-        let token = {
-            let mut pending = self.0.lock().unwrap();
-            let _ = handle.set(h);
-            pending.take()
-        };
-        if let (Some(token), Some(h)) = (token, handle.get()) {
+        let mut pending = self.0.lock().unwrap();
+        let _ = handle.set(h);
+        if let (Some(token), Some(h)) = (pending.take(), handle.get()) {
             dispatch(h, token);
         }
     }
@@ -1317,6 +1314,35 @@ mod tests {
         pending.activate(&handle, None, record);
         assert_eq!(seen.lock().unwrap().len(), 2);
         assert_eq!(seen.lock().unwrap()[1], (7, None));
+    }
+
+    #[test]
+    fn a_kept_activation_is_dispatched_before_a_newer_one() {
+        for _ in 0..20 {
+            let pending = PendingActivation::new();
+            let handle: OnceLock<u8> = OnceLock::new();
+            let seen = Mutex::new(Vec::new());
+            let started = std::sync::Barrier::new(2);
+            pending.activate(&handle, Some("early".into()), |_, _| unreachable!());
+            std::thread::scope(|sc| {
+                sc.spawn(|| {
+                    pending.install(&handle, 7, |_, t| {
+                        started.wait();
+                        // The newer activation arrives while the kept one is being dispatched.
+                        std::thread::sleep(Duration::from_millis(5));
+                        seen.lock().unwrap().push(t);
+                    })
+                });
+                started.wait();
+                pending.activate(&handle, Some("newer".into()), |_, t| {
+                    seen.lock().unwrap().push(t)
+                });
+            });
+            assert_eq!(
+                *seen.lock().unwrap(),
+                vec![Some("early".to_string()), Some("newer".to_string())]
+            );
+        }
     }
 
     #[test]

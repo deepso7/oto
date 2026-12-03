@@ -149,9 +149,9 @@ impl LinuxInstall {
 /// 1. not an official build → `Unsupported(DevBuild)`;
 /// 2. Flatpak, Snap, `/nix/store`, or a root-owned executable under `/usr` or `/opt` →
 ///    `NotifyOnly(PackageManaged)`;
-/// 3. a verified `$APPIMAGE` that is a regular file owned by this user and writable, in a
-///    trusted folder (owned by this user, not group- or world-writable), on a filesystem with
-///    `renameat2(RENAME_EXCHANGE)`, with the engine holding `engine.lock` →
+/// 3. a verified `$APPIMAGE` that is a regular file owned by this user, writable by it and
+///    not group- or world-writable, in a trusted folder (owned by this user, not group- or
+///    world-writable), on a filesystem with `renameat2(RENAME_EXCHANGE)`, with the engine holding `engine.lock` →
 ///    `SelfUpdatable { bundle: $APPIMAGE }`;
 /// 4. anything else (including `--appimage-extract-and-run`, which has no verified backing
 ///    file) → `NotifyOnly(RequiresManualInstall)`.
@@ -182,7 +182,11 @@ fn classify_with(env: &LinuxInstall, official_build: bool) -> InstallMode {
         .is_ok_and(|m| m.is_dir() && m.uid() == me && m.mode() & 0o022 == 0);
     // Recovery only ever accepts an `.AppImage` target (`validate_tx_paths`).
     let named = b.path.extension().is_some_and(|e| e == "AppImage");
-    let file_ok = named && b.meta.is_file() && b.meta.uid() == me && writable(&b.path);
+    let file_ok = named
+        && b.meta.is_file()
+        && b.meta.uid() == me
+        && b.meta.mode() & 0o022 == 0
+        && writable(&b.path);
     if file_ok
         && trusted_parent
         && super::appimage::exchange_supported(parent)

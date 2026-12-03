@@ -96,8 +96,9 @@ const SHUTDOWN_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 /// The part of [`SHUTDOWN_BUDGET`] kept for unpublishing Oto Microphone after the restore.
 const SERVICE_RESERVE: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// [`state::RestoreTarget::restore`] bounded by `deadline`: each call gets only the time left,
-/// and once it is spent nothing more is tried and the target stays on disk for the next start.
+/// [`state::RestoreTarget::restore_within`] bounded by `deadline`: each call gets only the time
+/// left, and once it is spent nothing more is tried (not even removing the target file, which
+/// then stays on disk for the next start).
 fn restore_by(
     restore: &state::RestoreTarget,
     deadline: std::time::Instant,
@@ -110,7 +111,7 @@ fn restore_by(
         ),
         d => Ok(d),
     };
-    restore.restore(|| current(left()?), |v| set(v, left()?))
+    restore.restore_within(deadline, || current(left()?), |v| set(v, left()?))
 }
 
 /// The HAL driver revision this build ships (`driver/macos/DRIVER_VERSION`), independent of the
@@ -931,6 +932,36 @@ mod tests {
             },
         )
         .unwrap();
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn shutdown_restore_cleanup_respects_the_deadline() {
+        use state::RestoreValue::Uid;
+        use std::time::{Duration, Instant};
+        const MIC: &str = "oto_microphone";
+        let t = TempDir::new();
+        let file = t.0.join("restore-input");
+        let r = state::RestoreTarget::open_with(Some(&t.0), MIC, Ok(Uid("usb".into())), true);
+        r.switch_to_oto(Ok(Uid("usb".into())), |_| Ok(())).unwrap();
+        // The set uses up the budget: restored, but the file is left for the next start.
+        let budget = Duration::from_millis(30);
+        let start = Instant::now();
+        restore_by(
+            &r,
+            start + budget,
+            |_| Ok(Uid(MIC.into())),
+            |_, _| {
+                std::thread::sleep(budget + Duration::from_millis(5));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(start.elapsed() < budget + Duration::from_millis(500));
+        assert!(file.exists(), "no cleanup past the deadline");
+        assert_eq!(r.pending(), None);
+        // The next start sees the default is no longer Oto Microphone and discards it.
+        let _ = state::RestoreTarget::open_with(Some(&t.0), MIC, Ok(Uid("usb".into())), true);
         assert!(!file.exists());
     }
 

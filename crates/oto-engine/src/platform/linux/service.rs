@@ -307,6 +307,8 @@ enum Ev {
         state: LinkSt,
     },
     MetaProp {
+        /// The [`Svc::meta_gen`] of the `default` metadata proxy that reported it.
+        meta_gen: u64,
         subject: u32,
         key: Option<String>,
         value: Option<String>,
@@ -434,6 +436,9 @@ pub(crate) struct Svc {
     last_mic: bool,
     /// `default` metadata property events seen (for confirming our own writes).
     meta_events: u64,
+    /// Bumped on every `default` metadata (re)bind, removal and (dis)connect: queued
+    /// property events of an earlier proxy carry an older one and are ignored.
+    meta_gen: u64,
 }
 
 pub(crate) struct ServiceOpts {
@@ -587,6 +592,7 @@ fn run(inner: Arc<Inner>, efd: EventFd, opts: ServiceOpts, ready: SyncSender<Res
         last_clients: false,
         last_mic: false,
         meta_events: 0,
+        meta_gen: 0,
     }));
     SVC.with(|s| *s.borrow_mut() = Some(svc.clone()));
     WAKE.with(|w| w.set(efd.raw()));
@@ -653,6 +659,8 @@ impl Svc {
             s.stream.leak();
             std::mem::forget(s.cmds);
             std::mem::forget(s.drops);
+            // A queued or timed-out data-loop invoke may still read it (and its wake fd).
+            std::mem::forget(s.quiesce);
         }
         std::mem::forget(self);
     }
@@ -776,6 +784,7 @@ impl Svc {
             .register();
         let seq = core.sync(0).map_err(|e| e.to_string())?.seq();
         self.graph = Graph::default();
+        self.meta_gen += 1;
         self.conn = Some(Conn {
             id: conn_id,
             core,
@@ -831,10 +840,11 @@ impl Svc {
                 self.graph_changed();
             }
             Ev::MetaProp {
+                meta_gen,
                 subject,
                 key,
                 value,
-            } => self.on_meta(subject, key, value),
+            } => self.on_meta(meta_gen, subject, key, value),
             Ev::CoreInfo(v) => {
                 let ok = version_at_least_1(&v);
                 if let Ok(mut g) = self.inner.server_version.lock() {
@@ -944,12 +954,15 @@ impl Svc {
                 // A rebind starts from an empty view: properties are replayed on bind.
                 self.graph.configured_source = None;
                 self.graph.default_source = None;
+                self.meta_gen += 1;
+                let meta_gen = self.meta_gen;
                 if let Ok(m) = conn.registry.bind::<pw::metadata::Metadata, _>(&obj) {
                     conn.proxies.insert(m.upcast_ref().id(), id);
                     let l = m
                         .add_listener_local()
-                        .property(|subject, key, _type, value| {
+                        .property(move |subject, key, _type, value| {
                             push(Ev::MetaProp {
+                                meta_gen,
                                 subject,
                                 key: key.map(str::to_owned),
                                 value: value.map(str::to_owned),
@@ -977,6 +990,7 @@ impl Svc {
             c.proxies.retain(|_, g| *g != id);
             if c.meta.as_ref().is_some_and(|(m, _, _)| *m == id) {
                 c.meta = None;
+                self.meta_gen += 1;
                 self.graph.configured_source = None;
                 self.graph.default_source = None;
                 relevant = true;
@@ -1011,8 +1025,9 @@ impl Svc {
         }
     }
 
-    fn on_meta(&mut self, subject: u32, key: Option<String>, value: Option<String>) {
-        if subject != 0 {
+    fn on_meta(&mut self, meta_gen: u64, subject: u32, key: Option<String>, value: Option<String>) {
+        // Queued by a `default` proxy since replaced: its values are not this binding's.
+        if meta_gen != self.meta_gen || subject != 0 {
             return;
         }
         self.meta_events += 1;
@@ -1068,6 +1083,7 @@ impl Svc {
         // detached the source's stage).
         self.dead = self.conn.take();
         self.graph = Graph::default();
+        self.meta_gen += 1;
         let st = &self.inner.status;
         st.connected.store(false, Release);
         st.snapshot_ready.store(false, Release);
@@ -1708,6 +1724,57 @@ mod tests {
         assert!(version_at_least_1("1.6.2"));
         assert!(!version_at_least_1("0.3.79"));
         assert!(!version_at_least_1(""));
+    }
+
+    #[test]
+    fn stale_metadata_generation_is_ignored() {
+        streams::init();
+        let mainloop = pw::main_loop::MainLoopRc::new(None).unwrap();
+        let context = pw::context::ContextRc::new(&mainloop, None).unwrap();
+        let efd = EventFd::new().unwrap();
+        let mut svc = Svc {
+            conn: None,
+            dead: None,
+            context,
+            mainloop,
+            inner: Arc::new(Inner {
+                queue: Mutex::new(VecDeque::new()),
+                wake: efd.try_clone().unwrap(),
+                status: Status::default(),
+                source: Arc::new(SourceShared::default()),
+                capture: Arc::new(CaptureShared::default()),
+                gens: AtomicU64::new(0),
+                server_version: Mutex::new(None),
+            }),
+            conns: 0,
+            source_wake: -1,
+            graph: Graph::default(),
+            publish: false,
+            source: None,
+            capture: None,
+            stage_out: false,
+            engine: None,
+            hal: None,
+            pending: Vec::new(),
+            next_connect: None,
+            last_physical: None,
+            group: link_group(),
+            last_clients: false,
+            last_mic: false,
+            meta_events: 0,
+            meta_gen: 1,
+        };
+        let src = |v: &str| Some(format!("{{\"name\":\"{v}\"}}"));
+        svc.on_meta(1, 0, Some(KEY_DEFAULT_SOURCE.into()), src("old"));
+        assert_eq!(svc.graph.default_source, src("old"));
+        // Rebind: the replacement starts empty; the old proxy's queued event must not fill it.
+        svc.graph.default_source = None;
+        svc.meta_gen = 2;
+        svc.on_meta(1, 0, Some(KEY_DEFAULT_SOURCE.into()), src("stale"));
+        assert_eq!(svc.graph.default_source, None);
+        assert_eq!(svc.meta_events, 1, "a stale event confirms no write");
+        svc.on_meta(2, 0, Some(KEY_DEFAULT_SOURCE.into()), src("new"));
+        assert_eq!(svc.graph.default_source, src("new"));
     }
 
     #[test]

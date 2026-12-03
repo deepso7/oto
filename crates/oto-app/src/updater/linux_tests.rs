@@ -170,7 +170,7 @@ impl World {
         let cache = t.0.join("cache/work-x");
         fs::create_dir_all(&cache).unwrap();
         let cached = cache.join("Oto-1.1.0.AppImage");
-        fs::write(&cached, &new).unwrap();
+        put_app(&cached, &new);
         let helper_exe = t.0.join("oto-app-binary");
         fs::write(&helper_exe, "exe").unwrap();
         let staged = StagedUpdate::unowned(
@@ -246,8 +246,8 @@ impl World {
     /// The state after a forward exchange: target new, staging old.
     fn swapped(&self, nonce: &Nonce, phase: TxPhase) -> UpdateTx {
         let tx = self.tx(nonce, phase);
-        fs::write(&tx.target_path, &self.new).unwrap();
-        fs::write(&tx.staging_path, &self.old).unwrap();
+        put_app(&tx.target_path, &self.new);
+        put_app(&tx.staging_path, &self.old);
         us::write_tx(&self.paths, &tx).unwrap();
         tx
     }
@@ -258,6 +258,13 @@ impl World {
             sha256: Some(sha(&self.new)),
         }
     }
+}
+
+/// Writes an AppImage the way a real install has it: 0755 whatever the umask.
+fn put_app(p: &Path, b: impl AsRef<[u8]>) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(p, b).unwrap();
+    fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 type HookFactory = Box<dyn FnOnce() -> faults::Guard + Send>;
@@ -464,7 +471,7 @@ fn linux_a_changed_target_or_staging_is_never_exchanged() {
     let ops = Arc::new(LinuxFake::default());
     let (p, rx) = prepare(&w, ops.clone(), None);
     let p = p.unwrap();
-    fs::write(&w.target, fake_appimage(b"someone else's build")).unwrap();
+    put_app(&w.target, fake_appimage(b"someone else's build"));
     p.commit_and_signal().unwrap();
     let out = outcome(&rx);
     assert!(matches!(out, HelperOutcome::Aborted(_)), "{out:?}");
@@ -586,7 +593,7 @@ fn linux_a_crash_between_creating_and_renaming_the_restore_file_is_repaired() {
     // Rolling back, the reverse exchange done (target old, staging new) but not known durable,
     // and a half-written repair file left by a crash.
     let tx = w.tx(&n, TxPhase::RollingBack);
-    fs::write(&tx.staging_path, &w.new).unwrap();
+    put_app(&tx.staging_path, &w.new);
     us::write_tx(&w.paths, &tx).unwrap();
     let restore = oto_engine::update_linux::restore_path(&tx).unwrap();
     fs::write(&restore, b"half").unwrap();
@@ -612,7 +619,7 @@ fn linux_a_crash_between_creating_and_renaming_the_restore_file_is_repaired() {
     assert!(w.others_in_apps().is_empty(), "{:?}", w.others_in_apps());
     // A symlink planted as the repair file is never followed: recovery waits.
     let tx = w.tx(&Nonce::parse("planted").unwrap(), TxPhase::RollingBack);
-    fs::write(&tx.staging_path, &w.new).unwrap();
+    put_app(&tx.staging_path, &w.new);
     us::write_tx(&w.paths, &tx).unwrap();
     let restore = oto_engine::update_linux::restore_path(&tx).unwrap();
     std::os::unix::fs::symlink(&w.target, &restore).unwrap();
@@ -629,7 +636,7 @@ fn linux_helper_death_before_and_after_the_swap() {
     let w = World::new();
     let n = Nonce::parse("deadbefore").unwrap();
     let tx = w.tx(&n, TxPhase::Swapping);
-    fs::write(&tx.staging_path, &w.new).unwrap();
+    put_app(&tx.staging_path, &w.new);
     us::write_tx(&w.paths, &tx).unwrap();
     let ops = LinuxFake::default();
     assert_eq!(
@@ -666,7 +673,7 @@ fn linux_helper_death_before_and_after_the_swap() {
     let w = World::new();
     let n = Nonce::parse("unknown").unwrap();
     let tx = w.swapped(&n, TxPhase::Verifying);
-    fs::write(&tx.target_path, fake_appimage(b"third build")).unwrap();
+    put_app(&tx.target_path, fake_appimage(b"third build"));
     assert!(matches!(
         rec::recover(&w.paths, &ops, &RecoveryMode::Manual),
         RecoveryOutcome::Deferred(_)
@@ -1011,6 +1018,19 @@ fn linux_classification_follows_plan_0005() {
         classify_with(&env(backing(), false, true, fuse_exe), true),
         manual
     );
+    // Group- or world-writable: another user could rewrite it after it is verified.
+    for mode in [0o775, 0o777] {
+        fs::set_permissions(&w.target, fs::Permissions::from_mode(mode)).unwrap();
+        let mut b = backing();
+        if let Some(b) = &mut b {
+            b.meta = fs::metadata(&w.target).unwrap();
+        }
+        assert_eq!(
+            classify_with(&env(b, false, true, fuse_exe), true),
+            manual,
+            "{mode:o}"
+        );
+    }
     fs::set_permissions(&w.target, fs::Permissions::from_mode(0o755)).unwrap();
     let renamed = w.apps.join("oto");
     fs::rename(&w.target, &renamed).unwrap();

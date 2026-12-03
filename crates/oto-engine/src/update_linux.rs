@@ -73,6 +73,13 @@ pub fn owned_regular(f: &File, path: &Path) -> io::Result<fs::Metadata> {
             euid()
         )));
     }
+    // Another user able to write it could swap its bytes between hashing and running.
+    if m.mode() & 0o022 != 0 {
+        return Err(io::Error::other(format!(
+            "{} is group- or world-writable",
+            path.display()
+        )));
+    }
     Ok(m)
 }
 
@@ -677,6 +684,12 @@ mod tests {
             .collect()
     }
 
+    /// Writes an AppImage the way a real install has it: 0755 whatever the umask.
+    fn put(p: &Path, b: &[u8]) {
+        fs::write(p, b).unwrap();
+        fs::set_permissions(p, fs::Permissions::from_mode(APPIMAGE_MODE)).unwrap();
+    }
+
     fn tx_in(dir: &Path) -> UpdateTx {
         // Whatever the umask: the folder must be writable by this user only.
         fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
@@ -706,8 +719,8 @@ mod tests {
         let t = TempDir::new();
         fs::create_dir_all(&t.0).unwrap();
         let tx = tx_in(&t.0);
-        fs::write(&tx.target_path, b"old").unwrap();
-        fs::write(&tx.staging_path, b"new").unwrap();
+        put(&tx.target_path, b"old");
+        put(&tx.staging_path, b"new");
         assert_eq!(
             installed_version(&tx.target_path, &tx).as_deref(),
             Some("1.0.0")
@@ -716,7 +729,7 @@ mod tests {
             installed_version(&tx.staging_path, &tx).as_deref(),
             Some("1.1.0")
         );
-        fs::write(&tx.staging_path, b"other").unwrap();
+        put(&tx.staging_path, b"other");
         assert_eq!(installed_version(&tx.staging_path, &tx), None);
         // A symlink to the right bytes is not the installed app.
         let link = t.0.join("link.AppImage");
@@ -733,8 +746,8 @@ mod tests {
         let t = TempDir::new();
         fs::create_dir_all(&t.0).unwrap();
         let tx = tx_in(&t.0);
-        fs::write(&tx.target_path, b"old").unwrap();
-        fs::write(&tx.staging_path, b"new").unwrap();
+        put(&tx.target_path, b"old");
+        put(&tx.staging_path, b"new");
         // Wrong direction: refused, untouched.
         let e = exchange_tx(&tx, Exchange::Back).unwrap_err();
         assert!(!is_uncertain_durability(&e));
@@ -760,7 +773,7 @@ mod tests {
         // A symlinked staging path is refused.
         fs::remove_file(&tx.staging_path).unwrap();
         let elsewhere = t.0.join("elsewhere");
-        fs::write(&elsewhere, b"new").unwrap();
+        put(&elsewhere, b"new");
         std::os::unix::fs::symlink(&elsewhere, &tx.staging_path).unwrap();
         assert!(exchange_tx(&tx, Exchange::Forward).is_err());
         assert_eq!(fs::read(&tx.target_path).unwrap(), b"old");
@@ -771,7 +784,7 @@ mod tests {
         let t = TempDir::new();
         fs::create_dir_all(&t.0).unwrap();
         let tx = tx_in(&t.0);
-        fs::write(&tx.target_path, b"old").unwrap();
+        put(&tx.target_path, b"old");
         let ino_before = fs::metadata(&tx.target_path).unwrap().ino();
         // A crash between creating and renaming the repair file left one behind.
         let restore = restore_path(&tx).unwrap();
@@ -795,11 +808,11 @@ mod tests {
         assert!(repair_rollback(&tx).is_err());
         drop(g);
         // The target isn't the old build: refused, untouched.
-        fs::write(&tx.target_path, b"new").unwrap();
+        put(&tx.target_path, b"new");
         assert!(repair_rollback(&tx).is_err());
         assert_eq!(fs::read(&tx.target_path).unwrap(), b"new");
         // A symlink or directory where the repair file goes is never followed or removed.
-        fs::write(&tx.target_path, b"old").unwrap();
+        put(&tx.target_path, b"old");
         std::os::unix::fs::symlink(t.0.join("x"), &restore).unwrap();
         assert!(repair_rollback(&tx).is_err());
         assert!(
@@ -819,14 +832,24 @@ mod tests {
         let t = TempDir::new();
         fs::create_dir_all(&t.0).unwrap();
         let tx = tx_in(&t.0);
-        fs::write(&tx.target_path, b"old").unwrap();
-        fs::write(&tx.staging_path, b"new").unwrap();
+        put(&tx.target_path, b"old");
+        put(&tx.staging_path, b"new");
         // Group- or world-writable, a symlinked folder, or files in different folders: refused.
         for mode in [0o775, 0o757] {
             fs::set_permissions(&t.0, fs::Permissions::from_mode(mode)).unwrap();
             assert!(exchange_tx(&tx, Exchange::Forward).is_err(), "{mode:o}");
         }
         fs::set_permissions(&t.0, fs::Permissions::from_mode(0o755)).unwrap();
+        // A group- or world-writable AppImage could be rewritten after it is verified.
+        for mode in [0o775, 0o777] {
+            fs::set_permissions(&tx.target_path, fs::Permissions::from_mode(mode)).unwrap();
+            let f = File::open(&tx.target_path).unwrap();
+            assert!(owned_regular(&f, &tx.target_path).is_err(), "{mode:o}");
+            let dir = PinnedDir::of(&[&tx.target_path]).unwrap();
+            assert!(dir.verified(&tx.target_path).is_err(), "{mode:o}");
+            assert!(exchange_tx(&tx, Exchange::Forward).is_err(), "{mode:o}");
+        }
+        fs::set_permissions(&tx.target_path, fs::Permissions::from_mode(0o755)).unwrap();
         let link = t.0.with_extension("link");
         let _ = fs::remove_file(&link);
         std::os::unix::fs::symlink(&t.0, &link).unwrap();
@@ -839,8 +862,8 @@ mod tests {
         let moved = t.0.with_extension("moved");
         fs::rename(&t.0, &moved).unwrap();
         fs::create_dir(&t.0).unwrap();
-        fs::write(&tx.target_path, b"evil").unwrap();
-        fs::write(&tx.staging_path, b"evil").unwrap();
+        put(&tx.target_path, b"evil");
+        put(&tx.staging_path, b"evil");
         assert_eq!(dir.verified(&tx.target_path).unwrap().1, sha(b"old"));
         dir.exchange(&tx.staging_path, &tx.target_path).unwrap();
         assert_eq!(fs::read(moved.join("Oto.AppImage")).unwrap(), b"new");
@@ -854,7 +877,7 @@ mod tests {
         fs::create_dir_all(&t.0).unwrap();
         let tx = tx_in(&t.0);
         let sh = fs::read("/bin/sh").unwrap();
-        fs::write(&tx.target_path, &sh).unwrap();
+        put(&tx.target_path, &sh);
         fs::set_permissions(&tx.target_path, fs::Permissions::from_mode(0o755)).unwrap();
         let out = t.0.join("out");
         let script = format!("echo \"$0 $(readlink /proc/$$/exe)\" > {}", out.display());
