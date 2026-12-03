@@ -99,7 +99,9 @@ impl InstanceLock {
 impl Drop for InstanceLock {
     fn drop(&mut self) {
         // The next holder writes its own PID; clearing ours means a stale PID is never read
-        // back while the lock is free. Best-effort, before the close releases the lock.
+        // back while the lock is free. Best-effort, before the close releases the lock. A
+        // wedged shutdown (`Engine::teardown`, e.g. a stalled state filesystem) leaks the lock
+        // with `mem::forget` instead, so this never runs there.
         let _ = self.file.set_len(0);
     }
 }
@@ -350,18 +352,19 @@ impl RestoreTarget {
         current: impl FnOnce() -> Current,
         set: impl FnOnce(&RestoreValue) -> Result<(), String>,
     ) -> Result<(), String> {
-        self.restore_inner(current, set, None)
+        self.restore_inner(current, set, None).map(|_| ())
     }
 
     /// [`Self::restore`], but removing the file on disk waits only until `deadline`: past it
     /// (a stalled filesystem) the file is left for the next start, which discards it once the
-    /// default is no longer Oto Microphone.
+    /// default is no longer Oto Microphone. The [`CleanupOutcome`] says whether a removal
+    /// worker may still be running ([`CleanupOutcome::TimedOut`]).
     pub fn restore_within(
         &self,
         deadline: Instant,
         current: impl FnOnce() -> Current,
         set: impl FnOnce(&RestoreValue) -> Result<(), String>,
-    ) -> Result<(), String> {
+    ) -> Result<CleanupOutcome, String> {
         self.restore_inner(current, set, Some(deadline))
     }
 
@@ -370,18 +373,19 @@ impl RestoreTarget {
         current: impl FnOnce() -> Current,
         set: impl FnOnce(&RestoreValue) -> Result<(), String>,
         deadline: Option<Instant>,
-    ) -> Result<(), String> {
+    ) -> Result<CleanupOutcome, String> {
         let mut prev = self.lock();
         let Some(target) = prev.clone() else {
-            return Ok(());
+            return Ok(CleanupOutcome::Finished);
         };
         if current()?.is(&self.mic) {
             set(&target)?;
         }
         *prev = None;
-        match (deadline, &self.file) {
+        Ok(match (deadline, &self.file) {
             (None, _) => {
                 let _ = self.store(None);
+                CleanupOutcome::Finished
             }
             (Some(deadline), Some(file)) => {
                 let file = file.clone();
@@ -389,11 +393,10 @@ impl RestoreTarget {
                     if fs::remove_file(&file).is_ok() {
                         let _ = sync_dir(&file);
                     }
-                });
+                })
             }
-            (Some(_), None) => {}
-        }
-        Ok(())
+            (Some(_), None) => CleanupOutcome::Finished,
+        })
     }
 
     /// The system default input changed. If it is no longer Oto Microphone, the user (or we)
@@ -424,12 +427,26 @@ impl RestoreTarget {
     }
 }
 
-/// Runs `f` on a helper thread and waits for it until `deadline`. Returns whether it finished
-/// in time; past the deadline (or if it cannot start) it is left to finish, or not, alone.
-fn run_within(deadline: Instant, f: impl FnOnce() + Send + 'static) -> bool {
+/// How the bounded removal of the restore file after a restore ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CleanupOutcome {
+    /// Nothing is left running: the removal finished in time, or there was nothing to remove.
+    Finished,
+    /// No worker was started (no time left, or the spawn failed): the file stays on disk for
+    /// the next start's cleanup under `engine.lock`.
+    Skipped,
+    /// A worker was started and missed the deadline; it may still remove the file later, so
+    /// `engine.lock` must not be released while this process lives (a newer engine's record
+    /// could be deleted).
+    TimedOut,
+}
+
+/// Runs `f` on a helper thread and waits for it until `deadline`. Past the deadline it is left
+/// to finish, or not, alone ([`CleanupOutcome::TimedOut`]).
+fn run_within(deadline: Instant, f: impl FnOnce() + Send + 'static) -> CleanupOutcome {
     let left = deadline.saturating_duration_since(Instant::now());
     if left.is_zero() {
-        return false;
+        return CleanupOutcome::Skipped;
     }
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let spawned = std::thread::Builder::new()
@@ -438,7 +455,13 @@ fn run_within(deadline: Instant, f: impl FnOnce() + Send + 'static) -> bool {
             f();
             let _ = tx.send(());
         });
-    spawned.is_ok() && rx.recv_timeout(left).is_ok()
+    match spawned {
+        Err(_) => CleanupOutcome::Skipped,
+        Ok(_) => match rx.recv_timeout(left) {
+            Ok(()) => CleanupOutcome::Finished,
+            Err(_) => CleanupOutcome::TimedOut,
+        },
+    }
 }
 
 fn read(file: &Path) -> Option<String> {
@@ -972,13 +995,19 @@ pub(crate) mod tests {
         // Already expired: never started, returns at once.
         let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let r2 = ran.clone();
-        assert!(!run_within(Instant::now(), move || r2.store(true, Relaxed)));
+        assert_eq!(
+            run_within(Instant::now(), move || r2.store(true, Relaxed)),
+            CleanupOutcome::Skipped
+        );
         // A stalled filesystem: stops waiting at the deadline.
         let start = Instant::now();
         let budget = Duration::from_millis(40);
-        assert!(!run_within(start + budget, || {
-            std::thread::sleep(Duration::from_secs(2))
-        }));
+        assert_eq!(
+            run_within(start + budget, || std::thread::sleep(Duration::from_secs(
+                2
+            ))),
+            CleanupOutcome::TimedOut
+        );
         let took = start.elapsed();
         assert!(
             took >= budget && took < budget + Duration::from_millis(500),
@@ -990,10 +1019,12 @@ pub(crate) mod tests {
         let file = t.0.join(RESTORE_FILE);
         fs::write(&file, "x").unwrap();
         let f2 = file.clone();
-        assert!(run_within(
-            Instant::now() + Duration::from_secs(5),
-            move || { fs::remove_file(&f2).unwrap() }
-        ));
+        assert_eq!(
+            run_within(Instant::now() + Duration::from_secs(5), move || {
+                fs::remove_file(&f2).unwrap()
+            }),
+            CleanupOutcome::Finished
+        );
         assert!(!file.exists());
         assert!(!ran.load(Relaxed));
     }

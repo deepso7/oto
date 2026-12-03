@@ -104,7 +104,7 @@ fn restore_by(
     deadline: std::time::Instant,
     current: impl FnOnce(std::time::Duration) -> Result<state::RestoreValue, String>,
     set: impl FnOnce(&state::RestoreValue, std::time::Duration) -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<state::CleanupOutcome, String> {
     let left = || match deadline.saturating_duration_since(std::time::Instant::now()) {
         d if d.is_zero() => Err(
             "out of time to restore the previous microphone (kept for the next start)".to_string(),
@@ -112,6 +112,24 @@ fn restore_by(
         d => Ok(d),
     };
     restore.restore_within(deadline, || current(left()?), |v| set(v, left()?))
+}
+
+/// Releases `engine.lock` (its `Drop` clears the holder PID) unless something is `wedged`, in
+/// which case it is leaked until the process exits and a [`SHUTDOWN_WEDGED`] error returned:
+/// never release it while a wedged worker might still capture, publish or touch the state
+/// directory, and never run `Drop`'s truncate on a filesystem that may be stalled.
+fn release_lock_unless_wedged(
+    lock: Option<state::InstanceLock>,
+    wedged: &[String],
+) -> Result<(), String> {
+    if wedged.is_empty() {
+        drop(lock);
+        return Ok(());
+    }
+    if let Some(l) = lock {
+        std::mem::forget(l);
+    }
+    Err(format!("{SHUTDOWN_WEDGED}: {}", wedged.join("; ")))
 }
 
 /// The HAL driver revision this build ships (`driver/macos/DRIVER_VERSION`), independent of the
@@ -580,30 +598,34 @@ impl Engine {
         // Restore only once the control thread is gone; a wedged one could switch back. It
         // leaves the service time to unpublish within the same budget.
         let restored = if wedged.is_empty() {
-            self.restore.get().map_or(Ok(()), |r| {
-                restore_by(
-                    r,
-                    deadline.checked_sub(SERVICE_RESERVE).unwrap_or(deadline),
-                    platform::sys::configured_default_within,
-                    platform::sys::set_configured_default_within,
-                )
-            })
+            self.restore
+                .get()
+                .map_or(Ok(state::CleanupOutcome::Finished), |r| {
+                    restore_by(
+                        r,
+                        deadline.checked_sub(SERVICE_RESERVE).unwrap_or(deadline),
+                        platform::sys::configured_default_within,
+                        platform::sys::set_configured_default_within,
+                    )
+                })
         } else {
             Err("the previous microphone was not restored (kept for the next start)".into())
         };
+        // A removal worker still running past the deadline (stalled state filesystem) could
+        // delete a newer engine's restore-input: wedged, so engine.lock is kept. `Skipped`
+        // started no worker; the file is simply left for the next start.
+        let restored = restored.map(|outcome| {
+            if outcome == state::CleanupOutcome::TimedOut {
+                wedged.push("removing the restore record did not finish in time".to_string());
+            }
+        });
         if let Some(s) = self.service.take() {
             platform::release_service(&s);
             if let Err(e) = s.shutdown(deadline) {
                 wedged.push(e);
             }
         }
-        if !wedged.is_empty() {
-            // Never release engine.lock while a wedged worker might still capture or publish.
-            if let Some(l) = self.lock.take() {
-                std::mem::forget(l);
-            }
-            return Err(format!("{SHUTDOWN_WEDGED}: {}", wedged.join("; ")));
-        }
+        release_lock_unless_wedged(self.lock.take(), &wedged)?;
         restored
     }
 
@@ -920,8 +942,8 @@ mod tests {
         );
         assert!(e.unwrap_err().contains("kept for the next start"));
         assert!(file.exists());
-        // In time: restored and cleared.
-        restore_by(
+        // In time: restored and cleared, with no worker left behind.
+        let outcome = restore_by(
             &r,
             Instant::now() + Duration::from_secs(1),
             |_| Ok(Uid(MIC.into())),
@@ -932,6 +954,7 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!(outcome, state::CleanupOutcome::Finished);
         assert!(!file.exists());
     }
 
@@ -947,7 +970,7 @@ mod tests {
         // The set uses up the budget: restored, but the file is left for the next start.
         let budget = Duration::from_millis(30);
         let start = Instant::now();
-        restore_by(
+        let outcome = restore_by(
             &r,
             start + budget,
             |_| Ok(Uid(MIC.into())),
@@ -958,11 +981,35 @@ mod tests {
         )
         .unwrap();
         assert!(start.elapsed() < budget + Duration::from_millis(500));
+        // No worker was started, so shutdown is not wedged by it.
+        assert_eq!(outcome, state::CleanupOutcome::Skipped);
         assert!(file.exists(), "no cleanup past the deadline");
         assert_eq!(r.pending(), None);
         // The next start sees the default is no longer Oto Microphone and discards it.
         let _ = state::RestoreTarget::open_with(Some(&t.0), MIC, Ok(Uid("usb".into())), true);
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_timed_out_cleanup_keeps_engine_lock() {
+        let t = TempDir::new();
+        // Normal teardown: released, so the next engine can start.
+        let lock = state::InstanceLock::acquire(Some(&t.0)).unwrap();
+        release_lock_unless_wedged(lock, &[]).unwrap();
+        // A cleanup worker still running: wedged, and engine.lock is kept so no newer engine
+        // can write a restore-input the stalled worker might delete.
+        let lock = state::InstanceLock::acquire(Some(&t.0)).unwrap();
+        assert!(lock.is_some());
+        let e = release_lock_unless_wedged(
+            lock,
+            &["removing the restore record did not finish in time".into()],
+        )
+        .unwrap_err();
+        assert!(is_shutdown_wedged(&e), "{e}");
+        assert_eq!(
+            state::InstanceLock::acquire(Some(&t.0)).err().as_deref(),
+            Some(ALREADY_RUNNING)
+        );
     }
 
     fn tx(nonce: &Nonce, phase: TxPhase) -> UpdateTx {
