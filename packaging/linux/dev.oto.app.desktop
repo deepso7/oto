@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Oto
+GenericName=Microphone Noise Removal
+Comment=Remove background noise from your microphone with a virtual "Oto Microphone"
+Exec=oto-app
+Icon=dev.oto.app
+Terminal=false
+Categories=AudioVideo;Audio;
+Keywords=microphone;noise;suppression;voice;audio;pipewire;
+StartupNotify=true
+StartupWMClass=dev.oto.app
+SingleMainWindow=true
