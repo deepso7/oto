@@ -89,7 +89,9 @@ pub(crate) enum AfterCommit<E> {
     Running(E),
     /// Restoring failed, so the engine was restarted with the same settings.
     Restarted(E),
-    /// Restoring failed and so did the restart.
+    /// Restoring failed and so did the restart; or the shutdown wedged (a worker may still be
+    /// running, so `engine.lock` is kept), in which case neither a restore nor a restart was
+    /// attempted.
     Failed(String),
 }
 

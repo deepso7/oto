@@ -171,7 +171,9 @@ impl Graph {
     }
 
     /// All-ports admission for the capture stream `capture`, pinned to the node with
-    /// `object.serial == serial`, negotiated with `channels` input channels.
+    /// `object.serial == serial`, negotiated with `channels` input channels. Links that failed
+    /// (`Error`) or were torn down (`Unlinked`) carry no audio and are ignored, as in
+    /// [`clients_active`](Self::clients_active): they neither cover a port nor reject.
     pub fn verify_peer(&self, capture: u32, serial: u64, channels: u32, group: &str) -> Verdict {
         let ports: BTreeSet<u32> = self
             .ports
@@ -186,7 +188,9 @@ impl Graph {
             ));
         }
         let mut covered: BTreeMap<u32, u32> = BTreeMap::new();
-        for l in self.links.values().filter(|l| l.in_node == capture) {
+        for l in self.links.values().filter(|l| {
+            l.in_node == capture && !matches!(l.state, LinkSt::Error | LinkSt::Unlinked)
+        }) {
             let Some(src) = self.nodes.get(&l.out_node) else {
                 return Verdict::Rejected(format!(
                     "link {} from unknown node {}",
@@ -466,6 +470,26 @@ pub(crate) mod tests {
         ));
         // Zero channels never verifies.
         assert_ne!(g.verify_peer(11, 200, 0, GROUP), Verdict::Verified);
+    }
+
+    #[test]
+    fn failed_links_do_not_cover_ports() {
+        let mut g = graph();
+        g.links.insert(1, link(1, 20, 11, 111));
+        g.links.insert(2, link(2, 20, 11, 112));
+        assert_eq!(g.verify_peer(11, 200, 2, GROUP), Verdict::Verified);
+        // FR's link failed or was torn down: that port is not covered.
+        for st in [LinkSt::Error, LinkSt::Unlinked] {
+            g.links.get_mut(&2).unwrap().state = st;
+            assert_eq!(g.verify_peer(11, 200, 2, GROUP), Verdict::Pending, "{st:?}");
+        }
+        // A replacement link on the same port is not a "second link".
+        g.links.insert(3, link(3, 20, 11, 112));
+        assert_eq!(g.verify_peer(11, 200, 2, GROUP), Verdict::Verified);
+        // Paused still counts.
+        g.links.remove(&2);
+        g.links.get_mut(&3).unwrap().state = LinkSt::Paused;
+        assert_eq!(g.verify_peer(11, 200, 2, GROUP), Verdict::Verified);
     }
 
     #[test]

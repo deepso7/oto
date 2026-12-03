@@ -874,9 +874,16 @@ pub(crate) mod tests {
         assert!(check(&t, "0.8.0", "14.0", &k).is_err());
 
         let mut m = manifest("0.9.0", &"ab".repeat(32), 1, "12.0");
+        // A platform key that differs from this target's on every target.
+        let elsewhere = if PLATFORM == oto_sign::manifest::PLATFORM_MACOS {
+            oto_sign::manifest::PLATFORM_LINUX_X86_64_APPIMAGE
+        } else {
+            oto_sign::manifest::PLATFORM_MACOS
+        };
+        assert_ne!(elsewhere, PLATFORM);
         let asset = m.platforms.remove(PLATFORM).unwrap();
-        m.platforms.insert("linux-aarch64-appimage".into(), asset);
-        m.platforms.get_mut("linux-aarch64-appimage").unwrap().url =
+        m.platforms.insert(elsewhere.into(), asset);
+        m.platforms.get_mut(elsewhere).unwrap().url =
             "https://github.com/deepso7/oto/releases/download/v0.9.0/Oto.AppImage".into();
         serve(&t, signed(&m, &[("a", &KEY_A)]));
         let e = check(&t, "0.8.0", "14.0", &k).unwrap_err();

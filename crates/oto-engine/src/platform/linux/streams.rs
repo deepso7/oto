@@ -345,14 +345,21 @@ impl Hosted {
                 }
             })
             .map_err(|e| format!("cannot spawn {name}: {e}"))?;
-        let h = Self {
+        let mut h = Self {
             quit,
             thread: Some(thread),
         };
         match ready_rx.recv_timeout(Duration::from_secs(3)) {
             Ok(Ok(())) => Ok(h),
             Ok(Err(e)) => Err(e),
-            Err(_) => Err(format!("{name}: PipeWire did not answer")),
+            Err(_) => {
+                // The thread is stuck in PipeWire: ask it to quit (the eventfd keeps the signal
+                // for when it reaches its loop) and detach it instead of joining, so this returns
+                // at the timeout rather than whenever PipeWire answers.
+                h.quit.signal();
+                drop(h.thread.take());
+                Err(format!("{name}: PipeWire did not answer"))
+            }
         }
     }
 }
@@ -686,8 +693,17 @@ unsafe extern "C" fn on_tone(data: *mut c_void) {
 }
 
 impl ToneSource {
-    /// A source node `name` with one channel per frequency (`FL`, `FR`, … or `MONO`).
+    /// A source node `name` with one channel per frequency (`MONO`, or `FL`, `FR`, `FC`, `LFE`):
+    /// 1 to 4 channels, so `audio.channels` and `audio.position` always agree.
     pub fn start(name: &str, freqs: &[f64]) -> Result<Self, String> {
+        const NAMES: [&str; 4] = ["FL", "FR", "FC", "LFE"];
+        if !(1..=NAMES.len()).contains(&freqs.len()) {
+            return Err(format!(
+                "a tone source needs 1 to {} channels, not {}",
+                NAMES.len(),
+                freqs.len()
+            ));
+        }
         let name = name.to_owned();
         let freqs = freqs.to_vec();
         let h = Hosted::spawn("oto-test-mic", move |core| {
@@ -702,11 +718,10 @@ impl ToneSource {
             p.insert("node.name", name.as_str());
             p.insert("node.description", name.as_str());
             p.insert("audio.channels", n.to_string());
-            let names = ["FL", "FR", "FC", "LFE"];
             let pos = if n == 1 {
                 "MONO".to_string()
             } else {
-                names[..n.min(4)].join(",")
+                NAMES[..n].join(",")
             };
             p.insert("audio.position", pos.as_str());
             p.insert("priority.session", "1000");

@@ -86,7 +86,7 @@ const PLATFORM_HELP: [(&str, &str); 3] = [
 const PLATFORM_HELP: [(&str, &str); 3] = [
     (
         "{STATUS_HELP}",
-        "PipeWire and Oto Microphone status. Exits 1 when PipeWire is not reachable.",
+        "PipeWire and Oto Microphone status. Exits 1 when PipeWire is unreachable or older than 1.0.",
     ),
     ("{NEEDS}", "needs PipeWire"),
     ("{POWER_LOSS}", "the computer lost power"),
@@ -566,9 +566,14 @@ fn recover_message(out: oto_engine::update_recovery::RecoveryOutcome) -> Result<
              yourself."
         )),
         R::CommitPending(e) => Err(format!(
-            "The update to the new version is committed, but finishing it failed: {e}. Oto \
-             stays stopped until it is finished; run `oto recover-update` again once the disk \
-             problem is fixed.{}",
+            "The update to the new version is committed, but finishing it failed: {e}.{} Run \
+             `oto recover-update` again once the disk problem is fixed.{}",
+            // Only on Linux does a committed journal still on disk block the engine.
+            if cfg!(target_os = "linux") {
+                " Oto stays stopped until it is finished."
+            } else {
+                ""
+            },
             oto_engine::update_state::updater_log_path()
                 .map(|p| format!(" Details: {}", p.display()))
                 .unwrap_or_default()
@@ -1050,6 +1055,7 @@ fn latency(a: Args) -> Result<(), String> {
             .str("platform", std::env::consts::OS)
             .str("stimulus", r.stimulus.name())
             .str("tier", tier_name(a.tier))
+            .str("requested_model", r.requested_model.name())
             .str("strength", strength_name(a.strength))
             .str("enhance", a.enhance.as_str())
             .bool("denoise", !a.no_denoise)

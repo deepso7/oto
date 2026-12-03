@@ -51,6 +51,8 @@ struct LinuxFake {
     launched_restored: Mutex<Vec<PathBuf>>,
     candidate: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     terminated: Mutex<Vec<u32>>,
+    /// Runs inside `terminate` (once), like a real stopped process releasing what it held.
+    on_terminate: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     logs: Mutex<Vec<String>>,
 }
 
@@ -73,6 +75,9 @@ impl RecoveryOps for LinuxFake {
     fn terminate(&self, pid: u32, _: Duration) -> bool {
         self.procs.lock().unwrap().retain(|(x, _)| *x != pid);
         self.terminated.lock().unwrap().push(pid);
+        if let Some(f) = self.on_terminate.lock().unwrap().take() {
+            f();
+        }
         true
     }
     fn launch_restored(&self, target: &Path) -> Result<(), String> {
@@ -927,13 +932,8 @@ fn linux_a_hung_candidate_is_identified_by_start_time_and_rolled_back() {
     tx.candidate_start_ticks = me.start_ticks;
     us::write_tx(&w.paths, &tx).unwrap();
     let engine = hold();
-    // Stopping the candidate releases its engine.lock.
-    let released = Arc::new(Mutex::new(Some(engine)));
-    let r2 = released.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(200));
-        r2.lock().unwrap().take();
-    });
+    // Stopping the candidate releases its engine.lock (it exits inside `terminate`).
+    *ops.on_terminate.lock().unwrap() = Some(Box::new(move || drop(engine)));
     let r = rec::recover(&w.paths, &ops, &RecoveryMode::Manual);
     assert_eq!(
         r,
@@ -950,6 +950,8 @@ fn linux_classification_follows_plan_0005() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let w = World::new();
     let m = fs::metadata(&w.target).unwrap();
+    // Un-overrides the handoff on this worker thread when done, even on a panic.
+    let _guard = appimage::FakeHandoffGuard::new();
     appimage::fake_handoff(Some((m.dev(), m.ino())), true);
     let backing = || appimage::verify_appimage_backing(&w.target);
     let env = |appimage, sandboxed, lock, exe: Option<&str>| LinuxInstall {
@@ -1065,5 +1067,52 @@ fn linux_classification_follows_plan_0005() {
         manual
     );
     let _ = fs::remove_file(&in_tmp);
-    appimage::fake_handoff(None, false);
+}
+
+#[test]
+fn linux_startup_identity_checks_the_backing_without_hashing_it() {
+    use std::os::unix::fs::MetadataExt;
+    let _guard = appimage::FakeHandoffGuard::new();
+    // The restored AppImage starting normally, mid-recovery.
+    let w = World::new();
+    let n = Nonce::parse("startupid").unwrap();
+    w.swapped(&n, TxPhase::Verifying);
+    let m = fs::metadata(&w.target).unwrap();
+    appimage::fake_handoff(Some((m.dev(), m.ino())), true);
+    appimage::HASHES.with(|h| h.set(0));
+    let me = appimage::backing_path_of(&w.target);
+    assert_eq!(me.as_deref(), Some(w.target.as_path()));
+    let mode = startup_mode(me);
+    assert!(
+        matches!(&mode, RecoveryMode::Startup { exe, .. } if *exe == w.target),
+        "{mode:?}"
+    );
+    assert_eq!(
+        appimage::HASHES.with(|h| h.get()),
+        0,
+        "startup never digests the AppImage"
+    );
+    // The counter does see a digest (so the zero above means something).
+    appimage::verify_appimage_backing(&w.target)
+        .unwrap()
+        .sha256()
+        .unwrap();
+    assert_eq!(appimage::HASHES.with(|h| h.get()), 1);
+    // And with that mode, the restored app carries on instead of rolling itself back again.
+    let ops = LinuxFake::default();
+    let out = rec::recover(&w.paths, &ops, &mode);
+    assert_eq!(out, RecoveryOutcome::Relaunched);
+    assert!(out.startup_should_exit());
+
+    // Not a verified AppImage (no handoff, or not FUSE-mounted): no identity at all, so never
+    // "the restored app", and no fallback to the executable inside a FUSE `$APPDIR`.
+    appimage::fake_handoff(None, true);
+    assert_eq!(appimage::backing_path_of(&w.target), None);
+    assert_eq!(
+        Identity::current_path(Some(Path::new("/tmp/.mount_x/usr/bin/oto-app"))),
+        None
+    );
+    assert!(matches!(startup_mode(None), RecoveryMode::Manual));
+    appimage::fake_handoff(Some((m.dev(), m.ino())), false);
+    assert_eq!(appimage::backing_path_of(&w.target), None);
 }

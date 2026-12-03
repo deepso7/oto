@@ -19,7 +19,7 @@ The first command builds the audio driver and installs it, which needs your pass
 ## Try it from source (Linux)
 
 ```bash
-sudo apt install build-essential pkg-config libclang-dev libpipewire-0.3-dev
+sudo apt install build-essential pkg-config libclang-dev libpipewire-0.3-dev libxkbcommon-dev
 cargo run --release -p oto-cli -- run
 ```
 

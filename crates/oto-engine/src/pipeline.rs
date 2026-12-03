@@ -1634,6 +1634,25 @@ mod tests {
     }
 
     #[test]
+    fn trim_on_prime_drops_the_excess_block_before_fading_in() {
+        let target = 2048;
+        let block = 512;
+        let run = |trim: bool| {
+            let sh = shared();
+            let (mut prod, cons) = RingBuffer::new(RING_CAPACITY);
+            let out = OutputStage::new(cons, 48_000.0, target, sh.clone()).unwrap();
+            let mut out = if trim { out.trim_on_prime() } else { out };
+            // Priming ends a whole block above the target, as with PipeWire's same-clock blocks.
+            prod.push_entire_slice(&vec![0.5; target + block]).unwrap();
+            let mut buf = [0.0f32; 128];
+            out.render(&mut buf);
+            sh.fill_frames.load(Relaxed) as usize
+        };
+        assert_eq!(run(true), target, "excess dropped at once");
+        assert_eq!(run(false), target + block, "kept for the drift controller");
+    }
+
+    #[test]
     fn stop_fade_ramps_to_silence_and_reports_done() {
         let sh = shared();
         let (mut prod, cons) = RingBuffer::new(RING_CAPACITY);

@@ -74,19 +74,31 @@ pub enum Via {
 #[derive(Debug)]
 pub struct Instance {
     pub via: Via,
-    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    stop: Option<Stop>,
     thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// How dropping an [`Instance`] tells its thread to finish.
+#[derive(Debug)]
+enum Stop {
+    /// The bus thread awaits this, then releases the name.
+    Bus(tokio::sync::oneshot::Sender<()>),
+    /// The socket thread polls the other end of this pair beside its listener: closing it wakes
+    /// the thread, which stops accepting and closes the listener. (Connecting to the socket's
+    /// path would not do: after a replacing start it leads to the new build.)
+    Socket(UnixStream),
 }
 
 impl Drop for Instance {
     fn drop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
+        match self.stop.take() {
+            Some(Stop::Bus(stop)) => {
+                let _ = stop.send(());
+            }
+            Some(Stop::Socket(wake)) => drop(wake),
+            None => {}
         }
-        // The socket thread blocks in `accept`; leave it, the process is ending.
-        if matches!(self.via, Via::Bus)
-            && let Some(t) = self.thread.take()
-        {
+        if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
     }
@@ -200,20 +212,26 @@ pub fn claim_bus(
                     Ok(RequestNameReply::Exists) | Err(zbus::Error::NameTaken)
                         if mode == Mode::Normal =>
                     {
-                        let forwarded = conn
-                            .call_method(
+                        // A wedged owner must not hold this launch forever.
+                        let forwarded = tokio::time::timeout(
+                            BUS_TIMEOUT,
+                            conn.call_method(
                                 Some(BUS_NAME),
                                 OBJECT_PATH,
                                 Some(BUS_NAME),
                                 "Activate",
                                 &(token.as_str(),),
-                            )
-                            .await;
+                            ),
+                        )
+                        .await;
                         let _ = tx.send(match forwarded {
-                            Ok(_) => Ok(false),
-                            Err(e) => Err(BusError::Failed(format!(
+                            Ok(Ok(_)) => Ok(false),
+                            Ok(Err(e)) => Err(BusError::Failed(format!(
                                 "Oto is already running but didn\u{2019}t answer: {e}"
                             ))),
+                            Err(_) => Err(BusError::Failed(
+                                "Oto is already running but didn\u{2019}t answer in time".into(),
+                            )),
                         });
                     }
                     Ok(other) => {
@@ -231,7 +249,7 @@ pub fn claim_bus(
     match rx.recv() {
         Ok(Ok(true)) => Ok(Claim::Primary(Instance {
             via: Via::Bus,
-            stop: Some(stop_tx),
+            stop: Some(Stop::Bus(stop_tx)),
             thread: Some(thread),
         })),
         Ok(Ok(false)) => {
@@ -457,28 +475,70 @@ pub fn claim_socket(
             Err(e) => return Err(fail(e)),
         },
     };
+    let (wake, woken) = UnixStream::pair().map_err(fail)?;
+    listener.set_nonblocking(true).map_err(fail)?;
     let thread = std::thread::Builder::new()
         .name("oto-instance".into())
-        .spawn(move || {
-            for conn in listener.incoming() {
-                let Ok(conn) = conn else { continue };
-                let _ = conn.set_read_timeout(Some(BUS_TIMEOUT));
-                let mut line = String::new();
-                if BufReader::new(std::io::Read::take(conn, MAX_LINE))
-                    .read_line(&mut line)
-                    .is_ok()
-                    && let Some(token) = parse_line(&line)
-                {
-                    on_activate(token);
-                }
-            }
-        })
+        .spawn(move || serve_socket(listener, woken, on_activate))
         .map_err(fail)?;
     Ok(Claim::Primary(Instance {
         via: Via::Socket(path.to_owned()),
-        stop: None,
+        stop: Some(Stop::Socket(wake)),
         thread: Some(thread),
     }))
+}
+
+/// Answers activation lines on the (non-blocking) `listener` until `woken` becomes readable
+/// (its other end was closed by dropping the [`Instance`]); then closes the listener.
+fn serve_socket(listener: UnixListener, woken: UnixStream, on_activate: OnActivate) {
+    loop {
+        let mut fds = [
+            libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: woken.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: two valid pollfds, both descriptors owned for the whole call.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+        if fds[1].revents != 0 {
+            return;
+        }
+        if fds[0].revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+            return;
+        }
+        loop {
+            let conn = match listener.accept() {
+                Ok((c, _)) => c,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                // `WouldBlock` (drained) or a transient error: back to polling.
+                Err(_) => break,
+            };
+            // Accepted sockets don't inherit `O_NONBLOCK` on Linux; make sure.
+            if conn.set_nonblocking(false).is_err() {
+                continue;
+            }
+            let _ = conn.set_read_timeout(Some(BUS_TIMEOUT));
+            let mut line = String::new();
+            if BufReader::new(std::io::Read::take(conn, MAX_LINE))
+                .read_line(&mut line)
+                .is_ok()
+                && let Some(token) = parse_line(&line)
+            {
+                on_activate(token);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -488,6 +548,25 @@ mod tests {
     use std::sync::Mutex;
 
     type Seen = Arc<Mutex<Vec<Option<String>>>>;
+
+    /// A scratch directory under the system temp dir, removed on drop (also when a test
+    /// panics).
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("oto-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn recorder() -> (OnActivate, Seen) {
         let seen: Seen = Arc::default();
@@ -622,11 +701,8 @@ mod tests {
 
     #[test]
     fn socket_claim_forwards_replaces_and_is_owner_only() {
-        let dir = dirs::home_dir()
-            .unwrap()
-            .join("tmp")
-            .join(format!("oto-instance-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = Scratch::new("instance-test");
+        let dir = &scratch.0;
         let path = dir.join(SOCKET_NAME);
 
         let (a_cb, a_seen) = recorder();
@@ -670,16 +746,69 @@ mod tests {
             claim_socket(&stale, Mode::Normal, "", e_cb),
             Ok(Claim::Primary(_))
         ));
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropping_a_socket_instance_stops_answering() {
+        let scratch = Scratch::new("instance-drop");
+        let path = scratch.0.join(SOCKET_NAME);
+        let (a_cb, a_seen) = recorder();
+        let a = match claim_socket(&path, Mode::Normal, "", a_cb) {
+            Ok(Claim::Primary(i)) => i,
+            _ => panic!("first claim"),
+        };
+        let start = std::time::Instant::now();
+        drop(a);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "the listener thread is joined promptly"
+        );
+        // Nobody listens any more: a connect is refused, nothing reaches the dropped instance.
+        let e = connect_within(&path, Duration::from_millis(200)).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused);
+        // A normal start takes the leftover socket file over cleanly and gets the launches.
+        let (b_cb, b_seen) = recorder();
+        let _b = match claim_socket(&path, Mode::Normal, "", b_cb) {
+            Ok(Claim::Primary(i)) => i,
+            other => panic!("reclaim: {other:?}"),
+        };
+        assert!(matches!(
+            claim_socket(&path, Mode::Normal, "token-c", Arc::new(|_| {})),
+            Ok(Claim::Forwarded)
+        ));
+        assert_eq!(wait_for(&b_seen, 1), vec![Some("token-c".into())]);
+        assert!(a_seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn dropping_a_replaced_socket_instance_leaves_the_new_owner() {
+        let scratch = Scratch::new("instance-drop-replaced");
+        let path = scratch.0.join(SOCKET_NAME);
+        let a = match claim_socket(&path, Mode::Normal, "", Arc::new(|_| {})) {
+            Ok(Claim::Primary(i)) => i,
+            _ => panic!("first claim"),
+        };
+        let (new_cb, new_seen) = recorder();
+        let _new = match claim_socket(&path, Mode::Replace, "", new_cb) {
+            Ok(Claim::Primary(i)) => i,
+            _ => panic!("replace"),
+        };
+        // The outgoing build's listener is on the unlinked socket; dropping it must not wait on
+        // (or disturb) the new owner at the path.
+        let start = std::time::Instant::now();
+        drop(a);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(matches!(
+            claim_socket(&path, Mode::Normal, "t", Arc::new(|_| {})),
+            Ok(Claim::Forwarded)
+        ));
+        assert_eq!(wait_for(&new_seen, 1), vec![Some("t".into())]);
     }
 
     #[test]
     fn a_wedged_owner_times_out_without_losing_its_socket() {
-        let dir = dirs::home_dir()
-            .unwrap()
-            .join("tmp")
-            .join(format!("oto-instance-wedged-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = Scratch::new("instance-wedged");
+        let dir = &scratch.0;
         let path = dir.join(SOCKET_NAME);
         let _ = std::fs::remove_file(&path);
         // A listener that never accepts, with the smallest backlog.
@@ -713,17 +842,13 @@ mod tests {
         ));
         assert_eq!(wait_for(&seen, 1), vec![Some("after".into())]);
         drop((parked, l));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn racing_normal_claims_on_a_stale_socket_leave_one_primary() {
         const N: usize = 8;
-        let dir = dirs::home_dir()
-            .unwrap()
-            .join("tmp")
-            .join(format!("oto-instance-race-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = Scratch::new("instance-race");
+        let dir = &scratch.0;
         let path = dir.join(SOCKET_NAME);
         let lock = dir.join(format!("{SOCKET_NAME}.lock"));
         for _ in 0..20 {
@@ -757,6 +882,5 @@ mod tests {
             drop(results);
             std::fs::remove_file(&path).unwrap();
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

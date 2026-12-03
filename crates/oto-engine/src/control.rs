@@ -20,6 +20,9 @@ pub(crate) enum Msg {
     Hal(HalEvent),
     /// Re-evaluate now (an update candidate just committed).
     Reconcile,
+    /// Report a failure found outside the control thread (an update candidate committed, but
+    /// Oto Microphone did not appear in time) as an [`Event::Error`].
+    Error(String),
 }
 
 /// What the loaded driver allows.
@@ -300,6 +303,7 @@ impl<P: Platform> Control<P> {
                 self.emit(Event::DevicesChanged);
             }
             Msg::Hal(HalEvent::MicClients) | Msg::Reconcile => {}
+            Msg::Error(e) => self.error(e),
             Msg::Hal(HalEvent::StreamDevice) => {
                 // A running device died or changed format: rebuild on the next reconcile.
                 if self.running.is_some() {

@@ -577,7 +577,7 @@ fn latency(state: &Path) {
         state_dir: Some(state.to_owned()),
         ..Default::default()
     };
-    let r = oto_engine::latency::measure(settings, opts, 3.0).expect("latency run");
+    let r = oto_engine::latency::measure(settings, opts, 4.5).expect("latency run");
     let (min, median, max) = r.summary().expect("bursts measured");
     let p95 = r.p95_ms().unwrap();
     eprintln!(

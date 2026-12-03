@@ -7,7 +7,9 @@
 //!
 //! Besides the [`Platform`] the control thread drives, every backend module (`sys`) provides
 //! the same free functions (`driver_status`, `input_devices`, `default_input_uid`,
-//! `configured_default`, `set_configured_default`, …) and the engine-lifetime [`Service`].
+//! `configured_default`, `set_configured_default`, …). Linux also provides the engine-lifetime
+//! [`Service`] (the `oto-pw` thread); other platforms use the no-op `Service` stub defined
+//! in this module.
 
 use std::sync::Arc;
 
@@ -116,7 +118,9 @@ pub(crate) fn start_service(publish: bool, shared: &Arc<Shared>) -> Result<Servi
         })?;
         linux::register(&s.handle);
         if publish {
-            // Apps (and `is_oto_mic_active_checked`) see Oto Microphone once this returns.
+            // Usually apps (and `is_oto_mic_active_checked`) see Oto Microphone once this
+            // returns. Best effort: if PipeWire is unreachable or slow, this gives up after 2 s
+            // and the source appears when the service (re)connects.
             s.wait_published(std::time::Duration::from_secs(2));
         }
         Ok(s)

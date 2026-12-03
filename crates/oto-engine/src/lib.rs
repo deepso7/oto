@@ -424,7 +424,8 @@ fn open_restore(dir: Option<&Path>, mic: &str) -> state::RestoreTarget {
 /// The error for "the virtual microphone's backend is not there".
 pub(crate) fn mic_unavailable_message() -> &'static str {
     if cfg!(target_os = "linux") {
-        "PipeWire audio server is not running: Oto Microphone is not available"
+        "PipeWire audio server is not running or is older than 1.0: Oto Microphone is not \
+         available"
     } else {
         "Oto driver is not installed: Oto Microphone is not available"
     }
@@ -562,16 +563,23 @@ impl Engine {
         if !self.inert.load(Acquire) {
             return Ok(());
         }
-        // Oto Microphone appears only now, right before the candidate starts serving it.
-        if let Some(s) = &self.service {
-            s.publish(std::time::Duration::from_secs(2))?;
-        }
+        // Oto Microphone appears only now, right before the candidate starts serving it. The
+        // update is already durable, so a publish that fails or times out does not keep the
+        // candidate inert: the service keeps publishing enabled (it republishes on reconnect),
+        // and the failure is reported as an `Event::Error` rather than dropped.
+        let published = match &self.service {
+            Some(s) => s.publish(std::time::Duration::from_secs(2)),
+            None => Ok(()),
+        };
         self.restore
             .get_or_init(|| open_restore(self.state_dir.as_deref(), &self.uids.mic));
         self.inert.store(false, Release);
-        self.tx
-            .send(control::Msg::Reconcile)
-            .map_err(|_| "the engine's control thread is gone".to_string())
+        let gone = |_| "the engine's control thread is gone".to_string();
+        if let Err(e) = published {
+            eprintln!("oto: update candidate committed, but {e}");
+            self.tx.send(control::Msg::Error(e)).map_err(gone)?;
+        }
+        self.tx.send(control::Msg::Reconcile).map_err(gone)
     }
 
     /// Stops the engine now, synchronously: streams stopped, control thread joined, the default
@@ -1152,7 +1160,8 @@ mod tests {
         // ...except, on Linux, a committed journal still on disk: its two-phase cleanup hasn't
         // finished, so desktop and CLI engines alike wait for recovery to remove it.
         write_tx(&p, &tx(&n, TxPhase::Committed)).unwrap();
-        let r = admit_and_lock(Some(&t.0), None, || {});
+        // Drop any lock taken right away so `lock_is_free` below sees it released.
+        let r = admit_and_lock(Some(&t.0), None, || {}).map(drop);
         if cfg!(target_os = "linux") {
             assert_eq!(r.err().as_deref(), Some(UPDATING));
         } else {

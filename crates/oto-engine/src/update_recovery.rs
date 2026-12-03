@@ -269,16 +269,39 @@ pub fn commit_two_phase(
 /// earlier attempt removed it but its directory `fsync` failed), the removal's durability is
 /// established on a fresh writeback-error epoch instead: a probe file is created, synced and
 /// unlinked in that directory, which is then synced.
+///
+/// On Linux the old build is a single AppImage file: anything else at `staging` (a directory
+/// or a symlink) is refused with an error rather than removed recursively. On macOS it is an
+/// `.app` bundle directory, removed recursively.
 pub fn remove_staging_durably(staging: &Path) -> io::Result<()> {
     let dir = staging.parent().unwrap_or(Path::new("."));
     match fs::symlink_metadata(staging) {
-        Ok(_) => {
-            remove_path(staging)?;
+        Ok(m) => {
+            remove_staging_entry(staging, &m)?;
             durable::sync_dir(dir)
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => probe_dir_durability(dir),
         Err(e) => Err(e),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn remove_staging_entry(staging: &Path, m: &fs::Metadata) -> io::Result<()> {
+    if !m.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} is not a regular file (an AppImage); refusing to remove it",
+                staging.display()
+            ),
+        ));
+    }
+    fs::remove_file(staging)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn remove_staging_entry(staging: &Path, _m: &fs::Metadata) -> io::Result<()> {
+    remove_path(staging)
 }
 
 /// Creates, syncs and unlinks a probe file in `dir`, then syncs `dir`.
@@ -1188,8 +1211,8 @@ pub(crate) mod tests {
     use crate::update_state::AckRecord;
     use std::cell::{Cell, RefCell};
 
-    /// Bundles are directories holding a `version` file; swaps are three renames; processes
-    /// are a table.
+    /// Bundles are directories holding a `version` file (on Linux, AppImage-like regular files
+    /// holding the version); swaps are three renames; processes are a table.
     #[derive(Default)]
     pub(crate) struct FakeOps {
         pub now: Cell<u64>,
@@ -1213,7 +1236,7 @@ pub(crate) mod tests {
             self.registered.borrow_mut().push(app.into());
         }
         fn bundle_version(&self, app: &Path) -> Option<String> {
-            fs::read_to_string(app.join("version")).ok()
+            fake_version(app)
         }
         fn pid_exe(&self, pid: u32) -> Option<PathBuf> {
             let procs = self.procs.borrow();
@@ -1253,8 +1276,21 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn bundle(path: &Path, version: &str) {
-        fs::create_dir_all(path.join("Contents/MacOS")).unwrap();
-        fs::write(path.join("version"), version).unwrap();
+        if cfg!(target_os = "linux") {
+            fs::write(path, version).unwrap();
+        } else {
+            fs::create_dir_all(path.join("Contents/MacOS")).unwrap();
+            fs::write(path.join("version"), version).unwrap();
+        }
+    }
+
+    /// The version a fake [`bundle`] at `path` holds.
+    pub(crate) fn fake_version(path: &Path) -> Option<String> {
+        if fs::symlink_metadata(path).ok()?.is_file() {
+            fs::read_to_string(path).ok()
+        } else {
+            fs::read_to_string(path.join("version")).ok()
+        }
     }
 
     impl World {
@@ -1307,7 +1343,7 @@ pub(crate) mod tests {
             us::write_tx(&self.paths, &self.tx).unwrap();
         }
         pub fn target_version(&self) -> Option<String> {
-            fs::read_to_string(self.tx.target_path.join("version")).ok()
+            fake_version(&self.tx.target_path)
         }
         pub fn state(&self) -> Option<TxControlState> {
             us::read_tx_state(&self.paths, &self.nonce)
@@ -1705,6 +1741,33 @@ pub(crate) mod tests {
         assert!(w.journal().is_none());
         assert_eq!(us::update_blocked(&w.paths), None);
         assert_eq!(w.state(), Some(TxControlState::Committed));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_staging_cleanup_refuses_anything_but_a_regular_file() {
+        let t = TempDir::new();
+        fs::create_dir_all(&t.0).unwrap();
+        let staging = t.0.join(".oto-staging-abc");
+        // A directory (with contents) is never removed recursively.
+        fs::create_dir_all(staging.join("keep")).unwrap();
+        fs::write(staging.join("keep/file"), "x").unwrap();
+        let e = remove_staging_durably(&staging).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{e}");
+        assert!(staging.join("keep/file").exists());
+        fs::remove_dir_all(&staging).unwrap();
+        // Nor is a symlink (or what it points to).
+        let real = t.0.join("real.AppImage");
+        fs::write(&real, "x").unwrap();
+        std::os::unix::fs::symlink(&real, &staging).unwrap();
+        assert!(remove_staging_durably(&staging).is_err());
+        assert!(real.exists() && fs::symlink_metadata(&staging).is_ok());
+        fs::remove_file(&staging).unwrap();
+        // A regular file is removed; once gone, a second call is fine.
+        fs::write(&staging, "old build").unwrap();
+        remove_staging_durably(&staging).unwrap();
+        assert!(!staging.exists());
+        remove_staging_durably(&staging).unwrap();
     }
 
     #[test]

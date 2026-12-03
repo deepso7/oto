@@ -1639,6 +1639,21 @@ impl Identity {
         }
     }
 
+    /// Only the path [`Identity::current`] would report, without hashing anything: the verified
+    /// AppImage's canonical path on Linux (`None` without one; never the executable inside the
+    /// FUSE mount), the executable elsewhere.
+    pub fn current_path(exe: Option<&Path>) -> Option<PathBuf> {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = exe;
+            super::appimage::current_backing_path()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            exe.map(Path::to_path_buf)
+        }
+    }
+
     /// Whether this is the build `tx` installs: on Linux exactly the target AppImage with the
     /// new digest; elsewhere an executable inside the target bundle.
     fn is_new_build_of(&self, tx: &UpdateTx) -> bool {
@@ -1830,15 +1845,8 @@ pub fn startup_recovery(exe: &Path) -> RecoveryOutcome {
         return RecoveryOutcome::NoTransaction;
     };
     // Linux: the restored app is recognized by its verified AppImage path, never by the
-    // executable inside the FUSE mount.
-    let me = Identity::current(Some(exe)).map_or_else(|| exe.to_path_buf(), |i| i.path);
-    let out = recover_update(
-        &paths,
-        RecoveryMode::Startup {
-            exe: me,
-            version: env!("CARGO_PKG_VERSION").to_owned(),
-        },
-    );
+    // executable inside the FUSE mount; only the path is checked here (no digest on every start).
+    let out = recover_update(&paths, startup_mode(Identity::current_path(Some(exe))));
     if out == RecoveryOutcome::NoTransaction || out == RecoveryOutcome::Resolved {
         cleanup_stale_files(&paths);
         if let Some(cache) = verify::updates_cache_dir() {
@@ -1846,6 +1854,20 @@ pub fn startup_recovery(exe: &Path) -> RecoveryOutcome {
         }
     }
     out
+}
+
+/// The recovery mode a normal start runs with, given [`Identity::current_path`]. Without a
+/// verified identity (Linux outside a verified AppImage: extract-and-run, a package, a plain
+/// binary) this process can't be the restored app, so it recovers like `--recover-update`
+/// would, never claiming to be the target.
+fn startup_mode(me: Option<PathBuf>) -> RecoveryMode {
+    match me {
+        Some(exe) => RecoveryMode::Startup {
+            exe,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        },
+        None => RecoveryMode::Manual,
+    }
 }
 
 /// `update-helper-<nonce> --recover-update`. Returns the exit status.
@@ -2946,7 +2968,11 @@ mod tests {
 
     fn verifying(w: &World, n: &Nonce) -> UpdateTx {
         let staging = w.target.parent().unwrap().join(format!(".Oto-update-{n}"));
-        bundle(&staging, "1.0.0");
+        if cfg!(target_os = "linux") {
+            fs::write(&staging, "1.0.0").unwrap();
+        } else {
+            bundle(&staging, "1.0.0");
+        }
         let now = us::now_unix();
         let tx = UpdateTx {
             nonce: n.clone(),

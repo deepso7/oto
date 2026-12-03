@@ -53,6 +53,40 @@ pub(crate) fn fake_handoff(id: Option<(u64, u64)>, fuse: bool) {
     FUSE_OVERRIDE.with(|f| f.set(Some(fuse)));
 }
 
+/// Drops this thread's [`fake_handoff`] overrides, so the real (process-wide) handoff and
+/// `$APPDIR` check apply again. Tests only.
+#[cfg(test)]
+pub(crate) fn clear_fake_handoff() {
+    HANDOFF_OVERRIDE.with(|h| h.set(None));
+    FUSE_OVERRIDE.with(|f| f.set(None));
+}
+
+/// Calls [`clear_fake_handoff`] when dropped, also when the test panics, so later tests on the
+/// same worker thread see the real environment. Create one before any [`fake_handoff`].
+#[cfg(test)]
+#[must_use]
+pub(crate) struct FakeHandoffGuard(());
+
+#[cfg(test)]
+impl FakeHandoffGuard {
+    pub(crate) fn new() -> Self {
+        Self(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for FakeHandoffGuard {
+    fn drop(&mut self) {
+        clear_fake_handoff();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread hashed a backing AppImage. Tests only.
+    pub(crate) static HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Takes over the runtime's handoff and seals inherited descriptors. **Call first in `main`,
 /// before any thread is spawned**: it removes an environment variable, which is only sound
 /// while this is the only thread.
@@ -138,6 +172,10 @@ fn runs_from_fuse_appdir() -> bool {
     if let Some(f) = FUSE_OVERRIDE.with(|f| f.get()) {
         return f;
     }
+    runs_from_fuse_appdir_real()
+}
+
+fn runs_from_fuse_appdir_real() -> bool {
     let Some(appdir) = std::env::var_os("APPDIR").map(PathBuf::from) else {
         return false;
     };
@@ -159,6 +197,8 @@ pub struct Backing {
 impl Backing {
     /// SHA-256 of the file, read through the verified descriptor (no second open by path).
     pub fn sha256(&self) -> io::Result<String> {
+        #[cfg(test)]
+        HASHES.with(|h| h.set(h.get() + 1));
         update_linux::sha256_fd(&self.file)
     }
 }
@@ -196,6 +236,19 @@ pub fn verify_appimage_backing(path: &Path) -> Option<Backing> {
 pub fn current_backing() -> Option<Backing> {
     let p = PathBuf::from(std::env::var_os("APPIMAGE")?);
     verify_appimage_backing(&p)
+}
+
+/// The canonical path of the AppImage this process provably runs from, verified exactly like
+/// [`current_backing`] (handed-over inode, FUSE `$APPDIR`) but without reading the file: for
+/// callers that need only the path (startup recovery), not the multi-megabyte digest. `None`
+/// when this process isn't a verified AppImage.
+pub fn current_backing_path() -> Option<PathBuf> {
+    backing_path_of(Path::new(&std::env::var_os("APPIMAGE")?))
+}
+
+/// `path` if [`verify_appimage_backing`] accepts it. Opens and `fstat`s it; never reads it.
+pub(crate) fn backing_path_of(path: &Path) -> Option<PathBuf> {
+    verify_appimage_backing(path).map(|b| b.path)
 }
 
 /// Whether `dir`'s filesystem supports `renameat2(RENAME_EXCHANGE)`: exchanges two fresh probe
@@ -314,6 +367,7 @@ mod tests {
         let m = fs::metadata(&img).unwrap();
         let id = (m.dev(), m.ino());
 
+        let _guard = FakeHandoffGuard::new();
         fake_handoff(Some(id), true);
         let b = verify_appimage_backing(&img).expect("the handed-over inode");
         assert_eq!(b.path, img);
@@ -340,8 +394,21 @@ mod tests {
         if (m2.dev(), m2.ino()) != id {
             assert!(verify_appimage_backing(&img).is_none());
         }
-        fake_handoff(None, false);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_guard_restores_the_real_handoff() {
+        let real = (HANDOFF.get().copied(), runs_from_fuse_appdir_real());
+        {
+            let _guard = FakeHandoffGuard::new();
+            fake_handoff(Some((1, 2)), true);
+            assert_eq!(handoff_identity(), Some((1, 2)));
+            assert!(runs_from_fuse_appdir());
+        }
+        assert_eq!(HANDOFF_OVERRIDE.with(|h| h.get()), None);
+        assert_eq!(FUSE_OVERRIDE.with(|f| f.get()), None);
+        assert_eq!((handoff_identity(), runs_from_fuse_appdir()), real);
     }
 
     #[test]

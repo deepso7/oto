@@ -253,30 +253,156 @@ enum Msg {
     Failed(String),
 }
 
-/// Resolves a `Location` against the URL that answered with it (absolute, scheme-relative,
-/// absolute-path or relative-path references). The result is validated by the caller.
+/// A URI reference split into its RFC 3986 components (appendix B): scheme, authority, path,
+/// query and fragment. Absent components are `None`; the path is always there (maybe empty).
+struct UriRef<'a> {
+    scheme: Option<&'a str>,
+    authority: Option<&'a str>,
+    path: &'a str,
+    query: Option<&'a str>,
+    fragment: Option<&'a str>,
+}
+
+impl<'a> UriRef<'a> {
+    fn parse(s: &'a str) -> Self {
+        let (s, fragment) = match s.split_once('#') {
+            Some((a, f)) => (a, Some(f)),
+            None => (s, None),
+        };
+        let (s, query) = match s.split_once('?') {
+            Some((a, q)) => (a, Some(q)),
+            None => (s, None),
+        };
+        // A scheme is `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )` before the first `:`, which
+        // must come before any `/`.
+        let (scheme, s) = match s.split_once(':') {
+            Some((sc, rest))
+                if sc.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && sc
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) =>
+            {
+                (Some(sc), rest)
+            }
+            _ => (None, s),
+        };
+        let (authority, path) = match s.strip_prefix("//") {
+            Some(rest) => {
+                let end = rest.find('/').unwrap_or(rest.len());
+                (Some(&rest[..end]), &rest[end..])
+            }
+            None => (None, s),
+        };
+        Self {
+            scheme,
+            authority,
+            path,
+            query,
+            fragment,
+        }
+    }
+}
+
+/// RFC 3986 §5.2.4: removes `.` and `..` segments from `path`.
+fn remove_dot_segments(path: &str) -> String {
+    let mut input = path;
+    let mut out = String::with_capacity(path.len());
+    let pop_last = |out: &mut String| {
+        let cut = out.rfind('/').unwrap_or(0);
+        out.truncate(cut);
+    };
+    while !input.is_empty() {
+        if let Some(rest) = input.strip_prefix("../") {
+            input = rest;
+        } else if let Some(rest) = input.strip_prefix("./") {
+            input = rest;
+        } else if input.starts_with("/./") {
+            input = &input[2..];
+        } else if input == "/." {
+            input = "/";
+        } else if input.starts_with("/../") {
+            input = &input[3..];
+            pop_last(&mut out);
+        } else if input == "/.." {
+            input = "/";
+            pop_last(&mut out);
+        } else if input == "." || input == ".." {
+            input = "";
+        } else {
+            // Move the first segment (with its leading `/`, if any) to the output.
+            let from = usize::from(input.starts_with('/'));
+            let end = input[from..].find('/').map_or(input.len(), |i| from + i);
+            out.push_str(&input[..end]);
+            input = &input[end..];
+        }
+    }
+    out
+}
+
+/// RFC 3986 §5.2.3: merges a relative-path reference with the base's path.
+fn merge_paths(base_authority: bool, base_path: &str, rel: &str) -> String {
+    if base_authority && base_path.is_empty() {
+        format!("/{rel}")
+    } else {
+        let dir = base_path.rfind('/').map_or("", |i| &base_path[..=i]);
+        format!("{dir}{rel}")
+    }
+}
+
+/// Resolves a `Location` against the URL that answered with it, per RFC 3986 §5.2 (absolute,
+/// scheme-relative, absolute-path, relative-path, query-only and fragment-only references, with
+/// dot segments removed). The result is validated by the caller.
 #[cfg_attr(not(all(target_os = "linux", feature = "updater")), allow(dead_code))]
 pub(crate) fn resolve_location(base: &str, location: &str) -> String {
-    if location.contains("://") {
-        return location.to_owned();
+    let b = UriRef::parse(base);
+    let r = UriRef::parse(location);
+    let (scheme, authority, path, query);
+    if r.scheme.is_some() {
+        scheme = r.scheme;
+        authority = r.authority;
+        path = remove_dot_segments(r.path);
+        query = r.query;
+    } else {
+        scheme = b.scheme;
+        if r.authority.is_some() {
+            authority = r.authority;
+            path = remove_dot_segments(r.path);
+            query = r.query;
+        } else {
+            authority = b.authority;
+            if r.path.is_empty() {
+                path = b.path.to_owned();
+                query = r.query.or(b.query);
+            } else {
+                path = if r.path.starts_with('/') {
+                    remove_dot_segments(r.path)
+                } else {
+                    remove_dot_segments(&merge_paths(b.authority.is_some(), b.path, r.path))
+                };
+                query = r.query;
+            }
+        }
     }
-    let scheme_end = base.find("://").map_or(0, |i| i + 3);
-    if let Some(rest) = location.strip_prefix("//") {
-        return format!("{}{rest}", &base[..scheme_end]);
+    // §5.3: recomposition.
+    let mut out = String::with_capacity(base.len() + location.len());
+    if let Some(s) = scheme {
+        out.push_str(s);
+        out.push(':');
     }
-    let authority_end = base[scheme_end..]
-        .find(['/', '?', '#'])
-        .map_or(base.len(), |i| scheme_end + i);
-    if location.starts_with('/') {
-        return format!("{}{location}", &base[..authority_end]);
+    if let Some(a) = authority {
+        out.push_str("//");
+        out.push_str(a);
     }
-    let path_end = base[authority_end..]
-        .find(['?', '#'])
-        .map_or(base.len(), |i| authority_end + i);
-    let dir_end = base[authority_end..path_end]
-        .rfind('/')
-        .map_or(authority_end, |i| authority_end + i);
-    format!("{}/{location}", &base[..dir_end])
+    out.push_str(&path);
+    if let Some(q) = query {
+        out.push('?');
+        out.push_str(q);
+    }
+    if let Some(f) = r.fragment {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
 }
 
 /// Follows up to [`oto_sign::manifest::MAX_REDIRECTS`] redirects, validating every hop with
@@ -459,6 +585,11 @@ mod linux {
                 .timeout_connect(Some(CONNECT_TIMEOUT))
                 .timeout_send_request(Some(idle))
                 .timeout_recv_response(Some(idle))
+                // The caller's idle bound, per transport read, so a stalled body ends the worker
+                // (and closes its socket) when the caller gives up on it, not at `total`.
+                // (`timeout_recv_body` is a budget for the whole body, which would cut off large
+                // downloads.)
+                .timeout_per_read(Some(idle))
                 .timeout_global(Some(total))
                 .tls_config(tls)
                 .build();
@@ -600,6 +731,8 @@ mod linux {
             assert!(!c.http_status_as_error());
             assert_eq!(c.timeouts().connect, Some(CONNECT_TIMEOUT));
             assert_eq!(c.timeouts().recv_response, Some(Duration::from_secs(7)));
+            assert_eq!(c.timeout_per_read(), Some(Duration::from_secs(7)));
+            assert_eq!(c.timeouts().recv_body, None, "large bodies aren't cut off");
             assert_eq!(c.timeouts().global, Some(Duration::from_secs(9)));
         }
     }
@@ -1474,6 +1607,98 @@ pub(crate) mod tests {
             resolve_location("https://a.example.com", "w"),
             "https://a.example.com/w"
         );
+        // Query-only keeps the base path; fragment-only keeps the base path and query.
+        assert_eq!(
+            resolve_location(base, "?s=2"),
+            "https://a.example.com/x/y/z?s=2"
+        );
+        assert_eq!(
+            resolve_location(base, "#g"),
+            "https://a.example.com/x/y/z?q=1#g"
+        );
+        assert_eq!(
+            resolve_location(base, ""),
+            "https://a.example.com/x/y/z?q=1"
+        );
+        // Dot segments are removed, never climbing above the root.
+        assert_eq!(
+            resolve_location(base, "./a/../b"),
+            "https://a.example.com/x/y/b"
+        );
+        assert_eq!(resolve_location(base, "../w"), "https://a.example.com/x/w");
+        assert_eq!(resolve_location(base, ".."), "https://a.example.com/x/");
+        assert_eq!(resolve_location(base, "/../x"), "https://a.example.com/x");
+        assert_eq!(
+            resolve_location(base, "../../../../g"),
+            "https://a.example.com/g"
+        );
+        assert_eq!(
+            resolve_location(base, "https://b.example.com/a/./b/../c"),
+            "https://b.example.com/a/c"
+        );
+        assert_eq!(
+            resolve_location(base, "//c.example.com/a/../p?x#y"),
+            "https://c.example.com/p?x#y"
+        );
+        // A `://` inside the query doesn't make a relative reference absolute.
+        assert_eq!(
+            resolve_location(base, "/r?to=https://evil.example/"),
+            "https://a.example.com/r?to=https://evil.example/"
+        );
+        // A non-https scheme stays what it is, for the caller to refuse.
+        assert_eq!(
+            resolve_location(base, "http://a.example.com/p"),
+            "http://a.example.com/p"
+        );
+    }
+
+    #[test]
+    fn rfc3986_normal_examples_resolve() {
+        // RFC 3986 §5.4.1 (http scheme kept, as the RFC has it).
+        let base = "http://a/b/c/d;p?q";
+        for (r, want) in [
+            ("g:h", "g:h"),
+            ("g", "http://a/b/c/g"),
+            ("./g", "http://a/b/c/g"),
+            ("g/", "http://a/b/c/g/"),
+            ("/g", "http://a/g"),
+            ("//g", "http://g"),
+            ("?y", "http://a/b/c/d;p?y"),
+            ("g?y", "http://a/b/c/g?y"),
+            ("#s", "http://a/b/c/d;p?q#s"),
+            ("g#s", "http://a/b/c/g#s"),
+            ("g?y#s", "http://a/b/c/g?y#s"),
+            (";x", "http://a/b/c/;x"),
+            ("g;x", "http://a/b/c/g;x"),
+            ("g;x?y#s", "http://a/b/c/g;x?y#s"),
+            ("", "http://a/b/c/d;p?q"),
+            (".", "http://a/b/c/"),
+            ("./", "http://a/b/c/"),
+            ("..", "http://a/b/"),
+            ("../", "http://a/b/"),
+            ("../g", "http://a/b/g"),
+            ("../..", "http://a/"),
+            ("../../", "http://a/"),
+            ("../../g", "http://a/g"),
+            // §5.4.2, abnormal.
+            ("../../../g", "http://a/g"),
+            ("/./g", "http://a/g"),
+            ("/../g", "http://a/g"),
+            ("g.", "http://a/b/c/g."),
+            (".g", "http://a/b/c/.g"),
+            ("g..", "http://a/b/c/g.."),
+            ("..g", "http://a/b/c/..g"),
+            ("./../g", "http://a/b/g"),
+            ("./g/.", "http://a/b/c/g/"),
+            ("g/./h", "http://a/b/c/g/h"),
+            ("g/../h", "http://a/b/c/h"),
+            ("g;x=1/./y", "http://a/b/c/g;x=1/y"),
+            ("g;x=1/../y", "http://a/b/c/y"),
+            ("g?y/./x", "http://a/b/c/g?y/./x"),
+            ("g#s/../x", "http://a/b/c/g#s/../x"),
+        ] {
+            assert_eq!(resolve_location(base, r), want, "{r:?}");
+        }
     }
 
     #[test]

@@ -47,7 +47,10 @@ pub fn update_checks_enabled() -> bool {
 fn checks_enabled_with(feature: bool, no_check: Option<&std::ffi::OsStr>) -> bool {
     feature
         && !no_check.is_some_and(|v| {
-            !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false") && v != "no"
+            !v.is_empty()
+                && v != "0"
+                && !v.eq_ignore_ascii_case("false")
+                && !v.eq_ignore_ascii_case("no")
         })
 }
 
@@ -142,7 +145,7 @@ mod tests {
         for off in ["1", "true", "yes"] {
             assert!(!checks_enabled_with(true, Some(OsStr::new(off))), "{off}");
         }
-        for on in ["", "0", "false", "FALSE", "no"] {
+        for on in ["", "0", "false", "FALSE", "no", "NO", "No"] {
             assert!(checks_enabled_with(true, Some(OsStr::new(on))), "{on:?}");
         }
     }

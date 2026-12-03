@@ -71,7 +71,7 @@ offers the cleaned voice to every app as the "Oto Microphone" PipeWire source. N
 1.0 or newer."""
 section = "sound"
 priority = "optional"
-depends = "libc6 (>= 2.39), libgcc-s1, libpipewire-0.3-0t64 (>= 1.0) | libpipewire-0.3-0 (>= 1.0)"
+depends = "libc6 (>= 2.39), libgcc-s1, libxkbcommon0, libpipewire-0.3-0t64 (>= 1.0) | libpipewire-0.3-0 (>= 1.0)"
 recommends = "mesa-vulkan-drivers, libxkbcommon-x11-0"
 assets = [
     ["target/release/oto-app", "usr/bin/oto-app", "755"],

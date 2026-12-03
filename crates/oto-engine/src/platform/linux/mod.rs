@@ -122,12 +122,20 @@ fn query_within<R: Send + 'static>(
     if let Some(h) = live() {
         return h.with_snapshot(timeout, f);
     }
-    let svc = Service::start(ServiceOpts {
-        publish: false,
-        engine: None,
-        one_shot: true,
-    })?;
-    let r = svc.handle.with_snapshot(timeout, f);
+    // Bound the connection wait too, so a PipeWire stalled mid-connect cannot hold `oto status`
+    // (or any query) past `timeout`.
+    let deadline = Instant::now() + timeout;
+    let svc = Service::start_within(
+        ServiceOpts {
+            publish: false,
+            engine: None,
+            one_shot: true,
+        },
+        Some(timeout),
+    )?;
+    let r = svc
+        .handle
+        .with_snapshot(deadline.saturating_duration_since(Instant::now()), f);
     svc.stop_quietly();
     r
 }
@@ -535,10 +543,23 @@ impl Platform for Linux {
                 return;
             }
         }
-        let _ = self.h.call(Duration::from_secs(2), |svc| {
-            svc.confirm_detached();
-            svc.destroy_capture();
-        });
+        // Both steps are idempotent, so a retry after a timed-out first call (which may still
+        // run late) is safe.
+        let destroy = || {
+            self.h.call(Duration::from_secs(2), |svc| {
+                svc.confirm_detached();
+                svc.destroy_capture();
+            })
+        };
+        if let Err(first) = destroy() {
+            service::debug(|| format!("destroy_capture failed ({first:?}), retrying"));
+            if let Err(e) = destroy() {
+                eprintln!(
+                    "oto: {}; it is destroyed when the PipeWire service stops",
+                    e.message("cannot stop the capture stream")
+                );
+            }
+        }
     }
 
     fn refresh(&mut self) {}

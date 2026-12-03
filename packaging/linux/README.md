@@ -148,7 +148,7 @@ On Ubuntu 24.04 (use it for anything you distribute; newer distros produce binar
 a newer glibc):
 
 ```sh
-sudo apt install build-essential pkg-config libclang-dev libpipewire-0.3-dev \
+sudo apt install build-essential pkg-config libclang-dev libpipewire-0.3-dev libxkbcommon-dev \
     squashfs-tools dpkg-dev docker.io
 cargo install cargo-deb --locked
 

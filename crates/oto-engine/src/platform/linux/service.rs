@@ -456,6 +456,13 @@ pub(crate) struct Service {
 
 impl Service {
     pub fn start(opts: ServiceOpts) -> Result<Self, String> {
+        Self::start_within(opts, None)
+    }
+
+    /// [`start`](Self::start), but gives up after `timeout` (if any) when `oto-pw` has not
+    /// finished its first connection attempt: the thread is then told to stop and detached,
+    /// never joined, so a stalled PipeWire cannot hold the caller past `timeout`.
+    pub fn start_within(opts: ServiceOpts, timeout: Option<Duration>) -> Result<Self, String> {
         streams::init();
         let efd = EventFd::new()?;
         let inner = Arc::new(Inner {
@@ -479,10 +486,24 @@ impl Service {
                 let _ = done_tx.send(());
             })
             .map_err(|e| format!("cannot spawn oto-pw: {e}"))?;
-        match ready_rx.recv() {
+        let ready = match timeout {
+            Some(t) => ready_rx.recv_timeout(t).map_err(|e| match e {
+                std::sync::mpsc::RecvTimeoutError::Timeout => true,
+                std::sync::mpsc::RecvTimeoutError::Disconnected => false,
+            }),
+            None => ready_rx.recv().map_err(|_| false),
+        };
+        match ready {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(e),
-            Err(_) => return Err("oto-pw died during start".into()),
+            Err(true) => {
+                // Stalled connecting: the loop quits once it runs and sees `shutting_down`.
+                inner.status.shutting_down.store(true, Release);
+                inner.signal();
+                drop(thread);
+                return Err("PipeWire did not answer in time".into());
+            }
+            Err(false) => return Err("oto-pw died during start".into()),
         }
         Ok(Self {
             handle: Handle(inner),
@@ -491,8 +512,11 @@ impl Service {
         })
     }
 
-    /// Publishes Oto Microphone (an update candidate's commit), waiting until it is in the
-    /// graph (bounded by `timeout`).
+    /// Publishes Oto Microphone (an update candidate's commit) and waits, bounded by
+    /// `timeout`, until it is in the graph. `Err` when `oto-pw` could not be reached, or when
+    /// Oto Microphone did not appear in time (PipeWire unreachable or slow). Once the call
+    /// reaches `oto-pw`, publishing stays enabled either way, so the source still appears
+    /// when PipeWire (re)connects.
     pub fn publish(&self, timeout: Duration) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
         self.handle
@@ -501,12 +525,20 @@ impl Service {
                 svc.ensure_source();
             })
             .map_err(|e| e.message("cannot publish Oto Microphone"))?;
-        self.wait_published(deadline.saturating_duration_since(Instant::now()));
-        Ok(())
+        if self.wait_published(deadline.saturating_duration_since(Instant::now())) {
+            Ok(())
+        } else {
+            Err(format!(
+                "Oto Microphone did not appear within {} ms; it is published once PipeWire \
+                 (re)connects",
+                timeout.as_millis()
+            ))
+        }
     }
 
     /// Waits (bounded) until Oto Microphone is in the graph, so callers that ask right after
-    /// starting an engine see it. Returns at once if PipeWire is not reachable.
+    /// starting an engine see it. Returns whether it appeared: `false` at once if PipeWire was
+    /// never reached, or once `timeout` passes.
     pub fn wait_published(&self, timeout: Duration) -> bool {
         let st = &self.handle.0.status;
         let end = Instant::now() + timeout;

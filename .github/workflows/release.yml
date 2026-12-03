@@ -242,7 +242,7 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends \
-            libpipewire-0.3-dev libclang-dev pkg-config squashfs-tools fuse3 desktop-file-utils appstream
+            libpipewire-0.3-dev libclang-dev libxkbcommon-dev pkg-config squashfs-tools fuse3 desktop-file-utils appstream
           ldd --version | head -n 1
 
       - name: Install the Rust toolchain

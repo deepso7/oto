@@ -1,6 +1,6 @@
 # Checks Linux support on a clean Ubuntu 24.04 (the Linux build and glibc floor), with no
 # secrets and read-only access (fork PRs included):
-# - the build dependencies are exactly libpipewire-0.3-dev, libclang-dev and pkg-config;
+# - the build dependencies are exactly libpipewire-0.3-dev, libclang-dev, libxkbcommon-dev and pkg-config;
 # - cargo fmt, clippy (warnings are errors) and the workspace tests, including oto-sign and the
 #   counting-allocator no-alloc tests;
 # - the PipeWire backend against Noble's stock PipeWire 1.0.x and WirePlumber 0.4.17, in the
@@ -22,6 +22,7 @@ on:
       - scripts/linux/**
       - packaging/linux/**
       - .github/workflows/linux-*.yml
+      - .github/workflows/release.yml
   push:
     branches: [main]
     paths:
@@ -32,6 +33,7 @@ on:
       - scripts/linux/**
       - packaging/linux/**
       - .github/workflows/linux-*.yml
+      - .github/workflows/release.yml
 
 permissions:
   contents: read
@@ -48,7 +50,7 @@ env:
   CARGO_TERM_COLOR: always
   # Build dependencies (proven sufficient here) plus what the tests and packaging run.
   APT_PACKAGES: >-
-    libpipewire-0.3-dev libclang-dev pkg-config
+    libpipewire-0.3-dev libclang-dev libxkbcommon-dev pkg-config
     pipewire pipewire-bin wireplumber pipewire-pulse dbus-x11 dbus-bin
     squashfs-tools fuse3 desktop-file-utils appstream
 
@@ -65,7 +67,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends libpipewire-0.3-dev libclang-dev pkg-config
+          sudo apt-get install -y -q --no-install-recommends libpipewire-0.3-dev libclang-dev libxkbcommon-dev pkg-config
 
       - name: Install the Rust toolchain
         run: |
@@ -249,7 +251,7 @@ jobs:
           cargo test --release --locked -p oto-app -- packaged_appimage --test-threads=1 --nocapture 2>&1 | tee "$log"
           ran="$(grep -cE '^test .*packaged_appimage.* \.\.\. ok$' "$log" || true)"
           if [ "$ran" -eq 0 ]; then
-            echo "::notice::no packaged_appimage tests yet (Plan 0005, Phase 3)"
-          else
-            echo "$ran packaged AppImage tests passed"
+            echo "::error::no packaged_appimage tests ran (filter matched nothing, or none passed)"
+            exit 1
           fi
+          echo "$ran packaged AppImage tests passed"
