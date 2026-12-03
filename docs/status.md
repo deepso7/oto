@@ -2,35 +2,38 @@
 
 [← Docs index](README.md)
 
-- **`oto-dsp`**: the v1 chain (80 Hz high-pass → denoise → −1 dBFS limiter). Non-finite input is zeroed at the chain's entry. Two models ([plan 0001](plans/0001-deepfilternet3-default.md)): **DeepFilterNet3** is the default (40 ms chain latency, 6.7% of an M2 Pro core in `oto bench`) and the original **RNNoise** (2018 weights, through `nnnoiseless`) runs in Low CPU mode (20 ms, 0.44%). DeepFilterNet3 is the `dfn3` cargo feature, on by default; `--no-default-features` builds an RNNoise-only app with no `tract`. Debug builds load it too: `tract-*` are built without debug assertions (one of them rejects the model's graph) and the model crates with `opt-level = 3`.
-- **Realtime path**: RNNoise runs inside the audio callback, which does not allocate after its first callback (`no_alloc` tests in `oto-dsp` and `oto-engine`). DeepFilterNet3 allocates about 1,700 times per frame inside `tract`, so it runs on a realtime worker thread fed through two rings with a 7.3 ms reserve; the callback side is allocation-free and falls back to the dry signal if the worker is late. If DeepFilterNet3 cannot load, the engine runs RNNoise, says so once and does not retry until the mode changes.
-- **DeepFilterNet3 weights licence**: cleared. Upstream commit `7b14b89` (closing issue #700) states that code and weights are MIT/Apache-2.0.
-- **`driver/macos`**: the C HAL plug-in. A visible "Oto Microphone" and a hidden "Oto Sink" share one clock; the sink loops to the mic through time-tagged slots, so it plays silence (never stale audio) when nothing is playing. Signing comes from `SIGN_ID` in the environment and defaults to ad-hoc; `make release` refuses anything but a Developer ID identity.
-- **`oto-engine`**: the Core Audio backend behind a `Platform` trait (Linux PipeWire comes next). It captures the chosen mic, runs the chain, and plays into Oto Sink with fill-driven `rubato` drift control. It runs only while an app records from Oto Microphone, handles hot-plug and default-device changes, allows one engine at a time, and remembers the previous default input on disk so a crash cannot strand the system on a silent microphone. Inputs with more than two channels use the first channel.
-- **More models** ([models.md](models.md)): DPDFNet-2 (Max tier) and FastEnhancer-S (Fast tier) through ONNX Runtime, behind the `onnx` feature (on by default). The app's Model picker replaces the Low CPU switch. Apple silicon only (no prebuilt x86_64 ONNX Runtime). FastEnhancer's weights licence is not cleared: evaluation only, left out of releases.
-- **`oto-cli`**: `oto run | devices | status | latency | bench`.
-- **`oto-app`**: Rune menu-bar app with a status item via `tray-icon`, a popover, strength and device controls, meters and settings. The status line shows the running model and its latency. Onboarding has three real steps: install the driver, allow the microphone, and optionally use Oto as the system microphone. The popover has a Model picker (DeepFilterNet3, DPDFNet-2, FastEnhancer-S, RNNoise), shown only when the build has more than one model; a switch during a call fades out for 10 ms and reloads the model before stopping the streams.
-- **Driver install from the app**: the app installs only the prebuilt driver inside its own bundle (or the repo build in debug builds), checks its signature, and runs a fixed command sequence as root. It never runs a script or a build as root. Settings can uninstall it.
-- **App bundle**: `scripts/macos/bundle.sh` builds `target/bundle/Oto.app` with the microphone usage description, the driver, `Contents/Helpers/oto-hal-helper`, and `THIRD_PARTY_NOTICES.md` inside. With `OTO_FEATURES=dfn3,onnx` (arm64, including the updater): 67 MB unpacked, 39 MB zipped (`ditto` → `oto-sign extract-verify` round-trip verified); a clean release build of the app takes ~212 s. Start at login registers the bundle and is unavailable when running outside one.
-- **App and driver update flow** ([plan 0003](plans/0003-app-updates.md)): decoupled HAL driver revision (`driver/macos/DRIVER_VERSION`, `'otvr'` `CFStringRef` custom property on `Oto Microphone`, engine-enforced `DriverStatus` compatibility, kernel-locked `oto-hal-helper` with atomic `renamex_np` swap and post-auth non-root `--check-audio-idle`), shared `oto-sign` crate (single Ed25519-signed envelope + bounded Rust ZIP extractor), draft-then-publish CI pipeline (`.github/workflows/macos-release.yml` + `macos-pr-check.yml`), ephemeral `NSURLSession` updater, atomic `renamex_np` bundle swap + single-writer commit/rollback + `oto recover-update`, and Rune UI/tray controls (`Updates` card, banners, driver-state notices). Pending before first live release: generating the offline Ed25519 keypair into `TRUSTED_KEYS` + GitHub `release` environment, enabling Immutable Releases + `v*` tag ruleset, wiring `deepso7/homebrew-oto`, and manual E2E runs on exported Developer ID builds.
+As of `v0.0.10` plus the Linux work on `feat/linux-support` ([plan 0005](plans/0005-linux-support.md)).
 
-Measured on an M2 Pro running macOS 27.0.1, 11 Nov 2026:
-- **Latency** (`oto latency --no-denoise`, 48 kHz mics): DeepFilterNet3 62.6 ms on a USB mic (Elgato Wave:1) and 60.8 ms on the built-in mic; Low CPU mode 35.4 ms and 34.3 ms.
-- **Noise removed**: a pink-noise-and-hum clip through `oto run --input-raw` at Balanced drops from about −6 to −30 dBFS with DeepFilterNet3 and to −14 dBFS with RNNoise.
-- **CPU in a call**: 3% of a core with DeepFilterNet3 (worker p50 0.2 ms, p99 1.3 ms per 5.3 ms block), 0.6% in Low CPU mode. 0% when idle.
-- **Soak**: 30 minutes of DeepFilterNet3 with a forced client: no underruns, resyncs or starvations; worker max 2.0 ms. A first run that overlapped a full workspace build had one underrun and no late callbacks.
+| Platform | Virtual microphone | State |
+|---|---|---|
+| macOS 12+ (Apple silicon and Intel) | Core Audio HAL plug-in (`driver/macos`), loopback through a hidden sink | Released: signed, notarized DMG + in-app updater |
+| Linux `x86_64`, PipeWire ≥ 1.0 | In-process PipeWire `Audio/Source` from `oto-engine`, no driver, no root | In progress ([plan 0005](plans/0005-linux-support.md)) |
+| Browser | Oto-1 compiled to WASM in an `AudioWorklet` (`crates/oto-wasm`, [tryo.to/demo](https://tryo.to/demo)) | Live |
+
+- **`oto-dsp`**: the chain (80 Hz high-pass → Oto-1 denoise → Voice Enhancer → −1 dBFS limiter) at 48 kHz. Non-finite input is zeroed at the chain's entry. It has **no external dependencies**: no ONNX Runtime, no `tract`, no third-party models ([#38](https://github.com/deepso7/oto/pull/38)). Four first-party Oto-1 models (Clean, Isolate, Lite Clean, Lite Isolate, MIT/Apache-2.0) run on hand-written kernels with runtime-dispatched SIMD (AVX2+FMA on `x86_64`, NEON on Apple silicon, SIMD128 in WASM). `HOP = 512`, so every model's chain delay is **21.3 ms**. Voice Enhancer presets (Off, Natural, Warm, Broadcast) add no delay. `[profile.dev.package.oto-dsp] opt-level = 3` keeps debug builds realtime.
+- **Realtime path**: every model runs **inline in the audio callback**; there is no DSP worker thread any more ([#39](https://github.com/deepso7/oto/pull/39)). The callback does not allocate after its first call (`no_alloc` tests in `oto-dsp` and `oto-engine`). Voice Isolation fails closed: on a load or inference fault Oto-1 Isolate outputs silence, never the raw mic (`oto fault-check`).
+- **`driver/macos`**: the C HAL plug-in. A visible "Oto Microphone" and a hidden "Oto Sink" share one clock; the sink loops to the mic through time-tagged slots, so it plays silence (never stale audio) when nothing is playing. Its revision (`driver/macos/DRIVER_VERSION`) is checked by the engine.
+- **`oto-engine`**: OS audio behind a `Platform` trait. On macOS it captures the chosen mic, runs the chain and plays into Oto Sink with fill-driven `rubato` drift control. It runs the chain only while an app records from Oto Microphone, handles hot-plug and default-device changes, allows one engine at a time, and remembers the previous default input on disk so a crash cannot strand the system on a silent microphone. The Linux backend (`platform/linux/`) is being built: a process-wide PipeWire service that publishes `oto_microphone` and a capture stream pinned to the physical mic in one clock group.
+- **`oto-cli`**: `oto run | devices | status | latency | bench | process | fault-check | recover-update`.
+- **`oto-app`**: Rune menu-bar app (`tray-icon` status item on macOS) with a popover that toggles Oto on and off, live mic monitoring, mode, strength, Voice Enhancer and device controls, meters, onboarding (install the driver, allow the microphone, optionally make Oto the system microphone) and settings. Linux tray/window, single-instance and XDG autostart are plan 0005 Phase 2.
+- **Driver install from the app (macOS)**: the app installs only the prebuilt driver inside its own bundle, checks its signature, and runs a fixed command sequence as root through `oto-hal-helper`. Settings can uninstall it. Linux needs no driver.
+- **Updates** ([plan 0003](plans/0003-app-updates.md)): Ed25519-signed `update.json` (`oto-sign`), bounded ZIP extraction, atomic `renamex_np` bundle swap with commit/rollback and `oto recover-update`, decoupled driver revisions. `oto-sign` already knows the Linux AppImage platform and can merge per-platform manifest fragments (`merge-payload`); the Linux updater itself is plan 0005 Phase 3.
+- **Release pipeline**: `release-plz` + `.github/workflows/macos-release.yml` publish `Oto-<ver>.dmg`, `Oto-<ver>-macos.zip` and `update.json` (v0.0.10 is the latest). The app is 25 MB; the `oto` CLI 4.9 MB. The Homebrew cask (`packaging/homebrew/oto.rb`) is rendered by CI once the `deepso7/homebrew-oto` tap and its token exist.
+- **Linux packaging** (`packaging/linux/`, `scripts/linux/`): `oto_<ver>_amd64.deb`, `Oto-<ver>-linux-x86_64.AppImage` (pinned, reproducible `type2-runtime` with the `OTO_APPIMAGE_FD` patch; needs FUSE 3, not `libfuse2`) and `oto-<ver>-linux-x86_64.tar.gz`, built on Ubuntu 24.04 with no bundled system libraries. See [`packaging/linux/README.md`](../packaging/linux/README.md). Not yet wired into CI.
+
+Measured on an i7-9750H (`rem`, Ubuntu 26.04, PipeWire 1.6.2), release build, Dec 2026: **Oto-1 Clean 2.25% of a core** (p99 348 µs per 10.7 ms hop), **Oto-1 Lite 1.15%** (p99 159 µs). On Apple silicon Oto-1 Clean uses about 1.7% of a core and Lite about 0.8%. 0% when no app is recording.
 
 Not done yet:
-- A published release. `scripts/macos/release.sh` builds a universal (arm64 + x86_64), Developer ID signed, notarized and stapled app inside a notarized DMG (0.0.1: 48 MB, accepted by Apple and by `spctl` on 11 Nov 2026), but the DMG hasn't been installed on a Mac that never ran Oto. See `packaging/macos/README.md`.
-- A real install, the admin prompt and the microphone prompt have not been exercised from the bundled app.
-- "Hear the difference" test, and a listening comparison of the two modes with a real TV recording.
+- Linux: the PipeWire backend, Linux onboarding and copy, tray/window, updater, `linux-pr-check.yml` and the Linux release job (plan 0005 Phases 1–4), and a measured end-to-end latency (target ≤ 42 ms median).
+- macOS: install of a published DMG on a Mac that never ran Oto, the Homebrew tap, and live E2E runs of the updater.
 - Which apps are using Oto Microphone (only "in use" is shown).
 - Live checks for unplug, sleep and Bluetooth mics.
-- Shortcut, Linux, and live macOS E2E verification of the updater and Homebrew tap (plus generating the offline Ed25519 update signing key).
 
 ```bash
 cargo test
+# macOS
 make -C driver/macos && scripts/macos/install-driver.sh
-cargo run --release -p oto-cli -- run
 scripts/macos/bundle.sh && open target/bundle/Oto.app
+# Either OS
+cargo run --release -p oto-cli -- run
 ```

@@ -24,7 +24,7 @@ You don't need to install anything to hear Oto-1 on your own microphone. The liv
 
 ## Browser demo caveats
 
-- **48 kHz only.** The browser demo does not bundle a resampler; if your browser opens the `AudioContext` at another sample rate (such as 44.1 kHz), Oto-1 stays bypassed (and Oto-1 Isolate stays silent unless you check Bypass). The native macOS app resamples any input rate automatically.
+- **48 kHz only.** The browser demo does not bundle a resampler; if your browser opens the `AudioContext` at another sample rate (such as 44.1 kHz), Oto-1 stays bypassed (and Oto-1 Isolate stays silent unless you check Bypass). The native macOS and Linux apps resample any input rate automatically.
 - **Added latency.** Chain delay is 1024 samples (**21.33 ms**), plus your browser's own `AudioContext` and device latency, which the live view reports in the log.
 - **Timer precision.** Without cross-origin isolation headers, `performance.now()` is coarsened in Workers and `Date.now()` runs in 1 ms steps inside the worklet. Use `oto bench --live` or `pnpm bench 5` in `web/` for microsecond-accurate timings.
 

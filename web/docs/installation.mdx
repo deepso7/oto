@@ -1,12 +1,17 @@
 ---
 title: Installation & Setup
-description: Download the signed macOS app or build Oto from source, install the virtual microphone driver, and test your audio in five seconds.
+description: Install Oto on macOS (signed DMG) or Linux (.deb, AppImage or tarball for PipeWire), or build it from source, and test your audio in five seconds.
 sidebar:
   label: Installation & Setup
   order: 2
 ---
 
-Oto runs on **macOS 12.0 (Monterey) or newer** on both Apple Silicon and Intel Macs. Linux (PipeWire) support is planned next.
+Oto runs on:
+
+- **macOS 12.0 (Monterey) or newer**, on both Apple Silicon and Intel Macs.
+- **Linux on `x86_64` with PipeWire 1.0 or newer** as the session's audio server: Ubuntu 24.04, Fedora 40, Debian 13 or newer (glibc 2.39+).
+
+Downloads for the latest version are on the [home page](https://tryo.to/#download) and on [GitHub Releases](https://github.com/deepso7/oto/releases/latest), each with a `.sha256` checksum.
 
 ## Install on macOS
 
@@ -30,9 +35,88 @@ Oto runs on **macOS 12.0 (Monterey) or newer** on both Apple Silicon and Intel M
 macOS only allows virtual input devices through a Core Audio HAL plug-in. Loading or updating that plug-in requires restarting `coreaudiod`. Oto blocks driver installation while an app is actively recording from **Oto Microphone**. If other audio is playing or recording when you install, Oto writes the driver to disk without interrupting it and asks you to restart your Mac so macOS loads it cleanly.
 :::
 
+## Install on Linux
+
+Oto adds **Oto Microphone** to PipeWire from its own process while it runs and removes it when it quits. There is no driver to install, nothing runs as root, no config file or PipeWire restart, and no microphone-permission step. Apps using PulseAudio (Chrome, Discord, Electron apps) see it through `pipewire-pulse`; Flatpak apps see it like any other microphone.
+
+Pick one of three packages. All contain the same two programs: `oto-app` (the desktop app) and `oto` (the command-line tool).
+
+### Debian and Ubuntu: `.deb`
+
+```bash
+sudo apt install ./oto_<version>_amd64.deb
+```
+
+This installs `/usr/bin/oto-app`, `/usr/bin/oto`, the desktop entry and icons, and pulls in `libpipewire-0.3` (1.0 or newer). Launch **Oto** from your app grid. A `.deb` install never updates itself: Oto tells you when a release is out, and you install the new `.deb` (or update through your package manager).
+
+### Any distro: AppImage
+
+```bash
+chmod +x Oto-<version>-linux-x86_64.AppImage
+./Oto-<version>-linux-x86_64.AppImage
+```
+
+The AppImage mounts itself with **FUSE 3**: it needs `/dev/fuse` and `fusermount3` (package `fuse3`, installed by default on Ubuntu 24.04 and Fedora). It does **not** need the old `libfuse2`.
+
+Keep it in a directory only you can write to, such as `~/Applications` or `~/.local/bin`, and it updates itself in place. In `/tmp`, a shared directory, or on a FAT or FUSE filesystem it only tells you about new releases.
+
+:::note[No FUSE? Use extract-and-run]
+In containers, or anywhere `/dev/fuse` is unavailable, run it without mounting:
+
+```bash
+./Oto-<version>-linux-x86_64.AppImage --appimage-extract-and-run
+```
+
+Self-update is off in this mode (Oto only notifies you about new releases), and each version leaves an `appimage_extracted_*` directory in `$TMPDIR` (or `/tmp`) that you can delete while Oto isn't running.
+:::
+
+### Manual install: `.tar.gz`
+
+```bash
+tar -xzf oto-<version>-linux-x86_64.tar.gz
+cd oto-<version>-linux-x86_64
+cp -r bin share ~/.local/        # or: sudo cp -r bin share /usr/local/
+```
+
+The tarball has an FHS layout (`bin/`, `share/applications`, `share/icons`, …) and never updates itself. It is also the base for AUR `-bin` and Nix packages.
+
+### Requirements
+
+- **PipeWire 1.0 or newer** with WirePlumber (0.4.17 or 0.5.x). Check with `pactl info | grep "Server Name"`, which should mention PipeWire. PulseAudio-only and JACK-only systems are not supported.
+- **A Vulkan driver** for the app's window: `mesa-vulkan-drivers` on Ubuntu/Debian (the `.deb` recommends it) or NVIDIA's proprietary driver. The `oto` CLI doesn't need one.
+- Wayland and X11 both work.
+
+### First launch
+
+<Steps>
+  <Step title="Start Oto">
+    Open **Oto** from your app grid (or run `oto-app`). Onboarding has a single optional step: make **Oto Microphone** your default input, or pick it individually in Zoom, Meet, Discord, Slack, OBS, or your browser. If PipeWire isn't running, Oto says so instead.
+  </Step>
+  <Step title="Find Oto in the tray">
+    Oto lives in the system tray on KDE Plasma, Xfce, Cinnamon, Budgie and Ubuntu's GNOME. Without a tray it opens as an ordinary window, and closing that window quits Oto.
+  </Step>
+  <Step title="Run Hear the Difference">
+    Record a 5-second clip and flip between your raw microphone and the cleaned signal before joining a call.
+  </Step>
+</Steps>
+
+:::tip[Tray icon on stock GNOME (Fedora, Debian)]
+Stock GNOME Shell has no tray. Install and enable the AppIndicator extension, then log out and back in:
+
+```bash
+sudo apt install gnome-shell-extension-appindicator   # Debian/Ubuntu
+sudo dnf install gnome-shell-extension-appindicator   # Fedora
+gnome-extensions enable appindicatorsupport@rgcjonas.gmail.com
+```
+
+Oto follows the tray as it comes and goes: enable the extension while Oto runs and it moves into the tray.
+:::
+
 ## Build from source
 
 If you want to hack on Oto or use the headless `oto` CLI (which isn't bundled on `PATH` by the `.dmg`), you need a Rust toolchain and Xcode command-line tools.
+
+**macOS:**
 
 ```bash
 git clone https://github.com/deepso7/oto.git
@@ -45,15 +129,35 @@ scripts/macos/install-driver.sh
 scripts/macos/bundle.sh && open target/bundle/Oto.app
 ```
 
-To run the headless `oto` CLI without the menu-bar UI (on both Apple Silicon and Intel Macs):
+**Linux** (Ubuntu 24.04 or newer; other distros need the equivalent PipeWire and Clang development packages):
+
+```bash
+sudo apt install build-essential pkg-config libclang-dev libpipewire-0.3-dev
+git clone https://github.com/deepso7/oto.git
+cd oto
+cargo run --release -p oto-app
+```
+
+To run the headless `oto` CLI without the UI, on either OS:
 
 ```bash
 cargo run --release -p oto-cli -- run
 ```
 
+To build the Linux `.deb`, AppImage and tarball yourself, see [`packaging/linux/README.md`](https://github.com/deepso7/oto/blob/main/packaging/linux/README.md).
+
 ## Updates and recovery
 
-Oto checks for signed releases automatically every 24 hours (or on demand in **Settings → Updates**). Updates are verified with an offline Ed25519 signature (`oto-sign`), extracted through a bounded Rust ZIP verifier, and swapped into place atomically—never interrupting an active call.
+Oto checks for signed releases automatically every 24 hours (or on demand in **Settings → Updates**). Updates are verified with an offline Ed25519 signature (`oto-sign`) and swapped into place atomically—never interrupting an active call.
+
+| Install | Updates |
+| --- | --- |
+| macOS app in **Applications** | Downloads, verifies and swaps itself |
+| Linux AppImage in a private, user-owned directory | Downloads, verifies and swaps itself |
+| Linux `.deb`, tarball, AppImage via `--appimage-extract-and-run` or in a shared directory | Notifies you; update through your package manager or by downloading the new release |
+| Linux, built from source | No update checks |
+
+On Linux, set `OTO_NO_UPDATE_CHECK=1` to turn update checks off entirely.
 
 If a power loss or crash ever interrupts an update mid-swap, run the recovery command from a source checkout (see [Build from source](#build-from-source)):
 
@@ -65,8 +169,20 @@ It safely finishes or rolls back the interrupted update and does nothing if ever
 
 ## Uninstall
 
+### macOS
+
 To remove Oto completely:
 
 1. If **Oto Microphone** is currently your default input in macOS **System Settings → Sound**, switch back to your physical microphone first (Oto only restores your previous default automatically when Oto itself set it and you uninstall from inside the app).
 2. Open Oto's **Settings** and click **Uninstall Driver** (or run `scripts/macos/uninstall-driver.sh` from a source checkout).
 3. Quit Oto and move **Oto.app** to the Trash.
+
+### Linux
+
+Quit Oto first: if it made **Oto Microphone** your default input, it restores your previous microphone on quit. **Oto Microphone** disappears as soon as Oto stops, and nothing system-wide is left behind.
+
+- **`.deb`:** `sudo apt remove oto`
+- **AppImage:** delete the `.AppImage` file.
+- **Tarball:** delete the `bin/oto`, `bin/oto-app` and `share/` files you copied.
+
+Turn off **Start at login** in Settings first, or delete `~/.config/autostart/dev.oto.app.desktop`. Settings live in `~/.config/oto/` and state in `~/.local/state/oto/`.
