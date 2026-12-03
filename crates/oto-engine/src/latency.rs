@@ -159,7 +159,7 @@ pub fn measure(
 }
 
 /// Run the engine for `seconds` with `stimulus` bursts in place of the mic signal and measure
-/// each burst's trip to Oto Microphone. Needs the driver.
+/// each burst's trip to Oto Microphone. Needs the driver (macOS) or PipeWire (Linux).
 pub fn measure_with_stimulus(
     settings: Settings,
     mut opts: EngineOptions,
@@ -168,7 +168,16 @@ pub fn measure_with_stimulus(
 ) -> Result<LatencyReport, String> {
     let uids = opts.uids();
     if !matches!(sys::driver_status(&uids), crate::DriverStatus::Loaded(_)) {
-        return Err("Oto driver is not installed (Oto Microphone / Oto Sink not found)".into());
+        return Err(if cfg!(target_os = "linux") {
+            "PipeWire is not running (or older than 1.0)".into()
+        } else {
+            "Oto driver is not installed (Oto Microphone / Oto Sink not found)".into()
+        });
+    }
+    if cfg!(target_os = "linux") {
+        // The recorder below is an ordinary client, but run regardless of client detection
+        // (as `oto bench --live` does), so the measurement never depends on it.
+        opts.force_clients_active = true;
     }
     let period_s = stimulus.period_s();
     let window_ns = (period_s * 0.8 * 1e9) as u64;
@@ -176,10 +185,20 @@ pub fn measure_with_stimulus(
     opts.probe = Some(probe.clone());
     let engine = Engine::start_with(settings, opts)?;
 
-    let rate = sys::device_status(&uids.mic, true)
-        .map(|d| d.sample_rate)
-        .filter(|r| *r > 0.0)
-        .ok_or("cannot read Oto Microphone's sample rate")?;
+    // On Linux Oto Microphone appears once the engine's connection has its first snapshot.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let rate = loop {
+        let r = sys::device_status(&uids.mic, true)
+            .map(|d| d.sample_rate)
+            .filter(|r| *r > 0.0);
+        match r {
+            Some(r) => break r,
+            None if Instant::now() < deadline && cfg!(target_os = "linux") => {
+                std::thread::sleep(Duration::from_millis(50))
+            }
+            None => return Err("cannot read Oto Microphone's sample rate".into()),
+        }
+    };
     let (mut prod, mut cons) = rtrb::RingBuffer::<(u64, f64)>::new(1024);
     let p = probe.clone();
     let last_recorded_ns = Arc::new(AtomicU64::new(0));

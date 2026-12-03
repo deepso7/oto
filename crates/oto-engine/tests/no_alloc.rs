@@ -264,3 +264,107 @@ fn the_counter_works() {
     assert!(calls >= 1 && bytes >= 16);
     drop(v);
 }
+
+/// The PipeWire backend's realtime callbacks (Linux), driven with fake `pw_buffer`s through the
+/// exact code `process` runs: a stereo capture buffer through validation, downmix, `MAX_BLOCK`
+/// splitting and the inline chain; the source callback's command handling, generation check
+/// and render into a `pw_buffer` (with `size` in frames); then fail-closed invalidation, the
+/// uninstall handoff onto the drop ring and the data-loop quiesce. Zero heap calls.
+#[cfg(target_os = "linux")]
+#[test]
+fn pipewire_process_callbacks_never_allocate() {
+    use oto_engine::pipewire_rt::fake::{FakeBuf, source};
+    use oto_engine::pipewire_rt::{CaptureRt, CaptureShared, SourceCmd, first_sample_ns};
+    use std::sync::atomic::Ordering::Release;
+
+    let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for model in [Model::Oto1Clean, Model::Oto1LiteIsolate] {
+        let shared = Arc::new(Shared::new(Arc::new(Levels::default()), None));
+        let (prod, cons) = RingBuffer::new(RING_CAPACITY);
+        let stage = CaptureStage::new(
+            48_000.0,
+            Chain::with_model(model).unwrap(),
+            prod,
+            shared.clone(),
+        )
+        .unwrap();
+        let out = OutputStage::new(cons, 48_000.0, 640, shared.clone())
+            .unwrap()
+            .trim_on_prime();
+        let (mut src, mut cmds, mut drops, sh) = source(Some(shared.clone()));
+        let cap_sh = Arc::new(CaptureShared::default());
+        cap_sh.channels.store(2, Release);
+        cap_sh.peer_verified.store(true, Release);
+        let mut cap = CaptureRt {
+            generation: 1,
+            stage,
+            source: sh.clone(),
+            cap: cap_sh.clone(),
+            engine: shared.clone(),
+            stream: std::ptr::null_mut(),
+        };
+        sh.active_capture_gen.store(1, Release);
+        assert!(
+            cmds.push(SourceCmd::Install {
+                generation: 1,
+                stage: Box::new(out)
+            })
+            .is_ok()
+        );
+        let speech = signal::noisy_speech(48_000 * 2, 3);
+        let mut inb = FakeBuf::new(4096 * 2 * 2 + 512);
+        let mut outb = FakeBuf::new(4096);
+        outb.pw.requested = 512;
+        let mut at = 0;
+        let mut feed = |b: &mut FakeBuf, frames: usize| {
+            for f in 0..frames {
+                let x = speech[at];
+                at = (at + 1) % speech.len();
+                b.mem[2 * f] = x;
+                b.mem[2 * f + 1] = -x;
+            }
+            b.set_chunk(frames, 2);
+        };
+        // The first capture callback primes the model: the documented exception.
+        feed(&mut inb, 512);
+        unsafe { cap.consume(inb.ptr(), 1) }.unwrap();
+        unsafe { src.process(outb.ptr(), 0) };
+        let mut t: oto_engine::pipewire_rt::PwTime = unsafe { std::mem::zeroed() };
+        t.now = 1_000_000_000;
+        t.rate.num = 1;
+        t.rate.denom = 48_000;
+        let (calls, bytes, ()) = count(|| {
+            for i in 1..1000 {
+                // Every 100th buffer is oversized and split into MAX_BLOCK chunks.
+                let frames = if i % 100 == 0 { 4096 * 2 + 256 } else { 512 };
+                feed(&mut inb, frames);
+                t.delay = i % 7;
+                let first = first_sample_ns(&t, 48_000);
+                unsafe { cap.consume(inb.ptr(), first) }.unwrap();
+                unsafe { src.process(outb.ptr(), 0) };
+                assert_eq!(outb.pw.size, 512);
+            }
+            // A stop fade-out, then invalidation (retired generation): silence from then on.
+            shared.stop_fade.store(STOP_FADE_REQUESTED, Relaxed);
+            unsafe { src.process(outb.ptr(), 0) };
+            sh.active_capture_gen.store(2, Release);
+            feed(&mut inb, 512);
+            assert!(unsafe { cap.consume(inb.ptr(), 0) }.is_err());
+            unsafe { src.process(outb.ptr(), 0) };
+            assert!(outb.samples(512).iter().all(|s| *s == 0.0));
+            // Uninstall hands the stage back on the drop ring (freed later, off this thread).
+            assert!(cmds.push(SourceCmd::Uninstall { generation: 2 }).is_ok());
+            unsafe { src.process(outb.ptr(), 0) };
+            assert!(!src.has_stage());
+        });
+        assert_eq!(
+            calls,
+            0,
+            "{}: the PipeWire callbacks made {calls} heap calls ({bytes} bytes)",
+            model.name()
+        );
+        assert_eq!(shared.overflows.load(Relaxed), 0);
+        assert_eq!(sh.ack_invalidated_gen.load(Relaxed), 1);
+        assert!(drops.pop().is_ok());
+    }
+}

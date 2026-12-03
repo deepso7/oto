@@ -526,6 +526,23 @@ pub fn set_default_input(uid: &str) -> Result<(), String> {
     .map_err(|e| format!("cannot set default input: {}", status_str(e)))
 }
 
+/// The configured default input, as [`crate::state::RestoreTarget`] saves it. Core Audio's
+/// default is a device: "no default" is [`RestoreValue::Unset`] (nothing to restore).
+pub(crate) fn configured_default() -> Result<crate::state::RestoreValue, String> {
+    use crate::state::RestoreValue;
+    default_input_uid().map(|d| d.map_or(RestoreValue::Unset, RestoreValue::Uid))
+}
+
+/// Makes the device in `v` the default input. `Unset` has nothing to put back.
+pub(crate) fn set_configured_default(v: &crate::state::RestoreValue) -> Result<(), String> {
+    use crate::state::RestoreValue;
+    match v {
+        RestoreValue::Uid(uid) => set_default_input(uid),
+        RestoreValue::Unset => Ok(()),
+        RestoreValue::RawJson(_) => Err("not a Core Audio device".into()),
+    }
+}
+
 /// A virtual device's state, for `oto status`.
 pub fn device_status(uid: &str, scope_input: bool) -> Option<crate::DeviceStatus> {
     let dev = device_for_uid(uid)?;

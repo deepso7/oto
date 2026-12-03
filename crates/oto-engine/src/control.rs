@@ -508,9 +508,7 @@ impl<P: Platform> Control<P> {
                     self.fault = true;
                 }
                 Some(_) => {
-                    self.emit(Event::Error(
-                        "Oto driver is not installed: Oto Microphone is not available".into(),
-                    ));
+                    self.emit(Event::Error(crate::mic_unavailable_message().into()));
                     self.fault = true;
                 }
                 None => {}

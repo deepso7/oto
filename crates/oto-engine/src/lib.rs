@@ -3,7 +3,8 @@
 //! The UI and CLI never touch audio directly. They send [`Command`]s and read [`Event`]s, which
 //! keeps the engine free to move into its own process later without changing its callers.
 //! See docs/architecture.md for the design. Threads: the caller's, one control thread (`oto-control`) owning
-//! devices and state, and the two Core Audio IO threads (mic, sink) running the realtime path.
+//! devices and state, and the realtime threads: on macOS the two Core Audio IO threads (mic,
+//! sink); on Linux PipeWire's data thread, with the connection owned by `oto-pw`.
 
 pub use oto_dsp as dsp;
 pub use oto_dsp::VoicePreset;
@@ -32,6 +33,24 @@ pub use update_state::{
 };
 
 pub use control::{available_tiers, model_for};
+pub use platform::{PlatformCaps, platform_caps};
+
+/// The realtime callbacks of the PipeWire backend. Public only for `tests/no_alloc.rs`; not a
+/// stable API.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use platform::linux::rt as pipewire_rt;
+/// Test hooks for the PipeWire integration tests. Not a stable API.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use platform::linux::testing as pipewire_testing;
+
+/// The per-user state directory (`engine.lock`, `restore-input`, update journal):
+/// `~/Library/Application Support/oto` on macOS, `$XDG_STATE_HOME/oto` (or `~/.local/state/oto`)
+/// elsewhere. `None` without a home directory.
+pub fn default_state_dir() -> Option<PathBuf> {
+    state::default_dir()
+}
 
 /// Held by tests that pace audio in real time and by CPU-heavy tests, so the latter cannot
 /// starve the former's simulated callbacks when the harness runs them in parallel.
@@ -53,6 +72,22 @@ pub const ALREADY_RUNNING: &str = "Oto is already running";
 /// unresolved (see [`update_state`]), or when an update candidate is no longer admitted.
 /// Compare with `==`. `oto-app` exits silently on it; `oto` suggests `oto recover-update`.
 pub const UPDATING: &str = "Oto is being updated";
+
+/// Prefix of the error [`Engine::shutdown_and_restore`] returns when a worker thread did not
+/// stop within the shutdown budget, or the audio callback could not be confirmed to have let go
+/// of its state. The engine then keeps `engine.lock` until the process exits (so no other
+/// engine can start while a wedged worker might still capture or publish): callers must not
+/// start another engine in this process. See [`is_shutdown_wedged`].
+pub const SHUTDOWN_WEDGED: &str = "Oto's audio engine did not stop cleanly";
+
+/// Whether `e` is a wedged-shutdown error ([`SHUTDOWN_WEDGED`]).
+pub fn is_shutdown_wedged(e: &str) -> bool {
+    e.starts_with(SHUTDOWN_WEDGED)
+}
+
+/// The whole budget for stopping an engine: control thread, default-input restore and the
+/// PipeWire thread together.
+const SHUTDOWN_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The HAL driver revision this build ships (`driver/macos/DRIVER_VERSION`), independent of the
 /// app version.
@@ -98,6 +133,7 @@ pub(crate) fn driver_compatible(rev: u32, min: u32) -> bool {
 }
 
 /// Parses the driver's `'otvr'` string: a decimal `u32`, nothing else.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn parse_driver_version(s: &str) -> Option<u32> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -205,7 +241,11 @@ impl Strength {
 pub mod names {
     /// The visible virtual input device apps pick.
     pub const MIC_NAME: &str = "Oto Microphone";
+    /// The mic's stable id: the HAL device UID on macOS, the PipeWire `node.name` on Linux.
+    #[cfg(not(target_os = "linux"))]
     pub const MIC_UID: &str = "dev.oto.microphone";
+    #[cfg(target_os = "linux")]
+    pub const MIC_UID: &str = "oto_microphone";
     /// The hidden output device the engine plays cleaned audio into; the driver loops it to the mic.
     pub const SINK_NAME: &str = "Oto Sink";
     pub const SINK_UID: &str = "dev.oto.sink";
@@ -261,6 +301,10 @@ pub struct Engine {
     events: mpsc::Receiver<Event>,
     tx: mpsc::Sender<control::Msg>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// Signalled by `oto-control` as it exits (`JoinHandle` has no timed join).
+    control_done: mpsc::Receiver<()>,
+    /// The engine-lifetime audio service (Linux: `oto-pw`).
+    service: Option<platform::Service>,
     shared: Arc<pipeline::Shared>,
     uids: platform::Uids,
     /// Opened at start, or for an update candidate at [`Engine::commit_candidate`].
@@ -272,6 +316,8 @@ pub struct Engine {
     min_driver: u32,
     /// Released when the engine is dropped (after the streams have stopped).
     lock: Option<state::InstanceLock>,
+    /// Set once torn down (by [`Engine::shutdown_and_restore`] or drop).
+    finished: bool,
 }
 
 /// Update admission (see [`update_state`]), checked before and again after taking
@@ -310,11 +356,21 @@ fn admit_and_lock(
 /// Opens the restore target and puts back a default input a crashed run left behind. A failure
 /// keeps the target for a later retry.
 fn open_restore(dir: Option<&Path>, mic: &str) -> state::RestoreTarget {
-    let restore = state::RestoreTarget::open(dir, mic, platform::sys::default_input_uid());
-    let _ = restore.restore(platform::sys::default_input_uid, |uid| {
-        platform::sys::set_default_input(uid)
-    });
+    let restore = state::RestoreTarget::open(dir, mic, platform::sys::configured_default());
+    let _ = restore.restore(
+        platform::sys::configured_default,
+        platform::sys::set_configured_default,
+    );
     restore
+}
+
+/// The error for "the virtual microphone's backend is not there".
+pub(crate) fn mic_unavailable_message() -> &'static str {
+    if cfg!(target_os = "linux") {
+        "PipeWire audio server is not running: Oto Microphone is not available"
+    } else {
+        "Oto driver is not installed: Oto Microphone is not available"
+    }
 }
 
 impl Engine {
@@ -352,50 +408,73 @@ impl Engine {
         shared.source = opts.source.clone();
         let shared = Arc::new(shared);
         let uids = opts.uids();
+        // The audio service first (Linux: the PipeWire connection), so the restore below and
+        // every query from here on use it. An update candidate connects without publishing
+        // Oto Microphone until it commits.
+        let service = platform::start_service(candidate.is_none(), &shared)?;
         let (tx, rx) = mpsc::channel();
         let (etx, events) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (done_tx, control_done) = mpsc::sync_channel(1);
         let restore = Arc::new(OnceLock::new());
         if candidate.is_none() {
             // Anything pending here is left over from a run that died.
             let _ = restore.set(open_restore(dir.as_deref(), &uids.mic));
         }
-        let (sh, u, tx2, dir2) = (shared.clone(), uids.clone(), tx.clone(), dir.clone());
+        let (sh, tx2) = (shared.clone(), tx.clone());
+        let backend = platform::new_backend(uids.clone(), tx2, dir.clone(), &service);
         let force = opts.force_clients_active;
         let r = restore.clone();
         let inert2 = inert.clone();
         // Runs on the control thread when the system default input changes.
         let on_default: control::Hook = Box::new(move || {
             if let Some(r) = r.get() {
-                r.default_changed(platform::sys::default_input_uid)
+                r.default_changed(platform::sys::configured_default)
             }
         });
-        let thread = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("oto-control".into())
-            .spawn(move || match platform::sys::Backend::new(u, tx2, dir2) {
-                Ok(p) => {
-                    let _ = ready_tx.send(Ok(()));
-                    control::Control::new(p, initial, force, sh, etx)
-                        .on_default_input(on_default)
-                        .with_min_driver(min_driver)
-                        .with_inert(inert2)
-                        .run(rx);
+            .spawn(move || {
+                match backend() {
+                    Ok(p) => {
+                        let _ = ready_tx.send(Ok(()));
+                        control::Control::new(p, initial, force, sh, etx)
+                            .on_default_input(on_default)
+                            .with_min_driver(min_driver)
+                            .with_inert(inert2)
+                            .run(rx);
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                    }
                 }
-                Err(e) => {
-                    let _ = ready_tx.send(Err(e));
-                }
+                let _ = done_tx.send(());
             })
-            .map_err(|e| format!("cannot spawn control thread: {e}"))?;
-        match ready_rx.recv() {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(e),
-            Err(_) => return Err("control thread died during start".into()),
-        }
+            .map_err(|e| format!("cannot spawn control thread: {e}"));
+        let started = spawned.and_then(|t| match ready_rx.recv() {
+            Ok(Ok(())) => Ok(t),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err("control thread died during start".into()),
+        });
+        let thread = match started {
+            Ok(t) => t,
+            Err(e) => {
+                platform::release_service(&service);
+                if let Err(w) = service.shutdown(std::time::Instant::now() + SHUTDOWN_BUDGET) {
+                    // Keep engine.lock: the audio thread may still be running.
+                    std::mem::forget(lock);
+                    return Err(format!("{SHUTDOWN_WEDGED}: {w}"));
+                }
+                return Err(e);
+            }
+        };
         Ok(Self {
             levels,
             events,
             tx,
             thread: Some(thread),
+            control_done,
+            service: Some(service),
             shared,
             uids,
             restore,
@@ -403,6 +482,7 @@ impl Engine {
             inert,
             min_driver,
             lock,
+            finished: false,
         })
     }
 
@@ -425,6 +505,10 @@ impl Engine {
         if !self.inert.load(Acquire) {
             return Ok(());
         }
+        // Oto Microphone appears only now, right before the candidate starts serving it.
+        if let Some(s) = &self.service {
+            s.publish(std::time::Duration::from_secs(2))?;
+        }
         self.restore
             .get_or_init(|| open_restore(self.state_dir.as_deref(), &self.uids.mic));
         self.inert.store(false, Release);
@@ -434,15 +518,60 @@ impl Engine {
     }
 
     /// Stops the engine now, synchronously: streams stopped, control thread joined, the default
-    /// input restored if the engine changed it. Unlike dropping, reports whether the restore
-    /// worked (on `Err` the target is kept on disk for the next run to retry). The instance lock
-    /// is released when this returns.
+    /// input restored if the engine changed it, Oto Microphone unpublished. Unlike dropping,
+    /// reports whether the restore worked (on `Err` the target is kept on disk for the next run
+    /// to retry). The instance lock is released when this returns, except after a wedged
+    /// shutdown ([`is_shutdown_wedged`]), when it is kept until the process exits.
+    ///
+    /// All of it shares one 2 s budget.
     pub fn shutdown_and_restore(mut self) -> Result<(), String> {
-        self.send(Command::Shutdown);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        self.teardown()
+    }
+
+    /// The shutdown sequence, once: (1) stop and join `oto-control`, so nothing can reconcile
+    /// or reclaim the default input; (2) restore the default input through the still-live
+    /// service; (3) unpublish Oto Microphone and join the service. If either thread misses the
+    /// budget, or the audio callback's state was never confirmed released, `engine.lock` is
+    /// leaked and a [`SHUTDOWN_WEDGED`] error returned.
+    fn teardown(&mut self) -> Result<(), String> {
+        if std::mem::replace(&mut self.finished, true) {
+            return Ok(());
         }
-        self.restore_default_input()
+        let deadline = std::time::Instant::now() + SHUTDOWN_BUDGET;
+        let left = || deadline.saturating_duration_since(std::time::Instant::now());
+        self.send(Command::Shutdown);
+        let mut wedged = Vec::new();
+        match self.control_done.recv_timeout(left()) {
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Some(t) = self.thread.take() {
+                    let _ = t.join();
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.thread.take();
+                wedged.push("the control thread did not stop in time".to_string());
+            }
+        }
+        // Restore only once the control thread is gone; a wedged one could switch back.
+        let restored = if wedged.is_empty() {
+            self.restore_default_input()
+        } else {
+            Err("the previous microphone was not restored (kept for the next start)".into())
+        };
+        if let Some(s) = self.service.take() {
+            platform::release_service(&s);
+            if let Err(e) = s.shutdown(deadline) {
+                wedged.push(e);
+            }
+        }
+        if !wedged.is_empty() {
+            // Never release engine.lock while a wedged worker might still capture or publish.
+            if let Some(l) = self.lock.take() {
+                std::mem::forget(l);
+            }
+            return Err(format!("{SHUTDOWN_WEDGED}: {}", wedged.join("; ")));
+        }
+        restored
     }
 
     pub fn send(&self, cmd: Command) {
@@ -465,13 +594,15 @@ impl Engine {
         let last = self.state_dir.as_deref().and_then(state::remembered_input);
         platform::sys::resolve_physical_input(&self.uids, preferred, last.as_deref())
     }
-    /// The Oto HAL driver as Core Audio sees it right now, with its revision.
+    /// The Oto HAL driver as Core Audio sees it right now, with its revision. On Linux:
+    /// `Loaded` iff PipeWire >= 1.0 is reachable, `Unknown` while reconnecting.
     pub fn driver_status() -> DriverStatus {
         platform::sys::driver_status(&EngineOptions::default().uids())
     }
 
     /// Whether some app records from Oto Microphone: `Ok(None)` if there is no Oto
-    /// Microphone, `Err` if Core Audio could not be asked.
+    /// Microphone, `Err` if the audio system could not be asked (on Linux also while PipeWire's
+    /// graph snapshot is incomplete). Level meters (GNOME Settings, pavucontrol) do not count.
     pub fn is_oto_mic_active_checked() -> Result<Option<bool>, String> {
         platform::sys::is_oto_mic_active_checked(&EngineOptions::default().uids())
             .map_err(platform::sys::os_error)
@@ -503,16 +634,18 @@ impl Engine {
         match platform::sys::driver_status(&self.uids) {
             DriverStatus::Loaded(rev) if driver_compatible(rev, self.min_driver) => {}
             DriverStatus::Loaded(rev) => return Err(incompatible_driver_message(rev)),
-            DriverStatus::Absent => {
-                return Err("Oto driver is not installed: Oto Microphone is not available".into());
+            DriverStatus::Absent => return Err(mic_unavailable_message().into()),
+            DriverStatus::Unknown if cfg!(target_os = "linux") => {
+                return Err("PipeWire is reconnecting; try again".into());
             }
             DriverStatus::Unknown => {
                 return Err("cannot tell whether the Oto driver is loaded; try again".into());
             }
         }
-        restore.switch_to_oto(platform::sys::default_input_uid(), |mic| {
-            platform::sys::set_default_input(mic)
-        })
+        restore.switch_to_oto(
+            platform::sys::configured_default(),
+            platform::sys::set_configured_default,
+        )
     }
 
     /// Undo [`Engine::set_default_input_to_oto`] (from this run or adopted from a crashed one)
@@ -522,19 +655,16 @@ impl Engine {
         let Some(restore) = self.restore.get() else {
             return Ok(());
         };
-        restore.restore(platform::sys::default_input_uid, |uid| {
-            platform::sys::set_default_input(uid)
-        })
+        restore.restore(
+            platform::sys::configured_default,
+            platform::sys::set_configured_default,
+        )
     }
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.send(Command::Shutdown);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-        let _ = self.restore_default_input();
+        let _ = self.teardown();
     }
 }
 
@@ -682,7 +812,10 @@ pub struct DeviceStatus {
 /// Driver and device overview for `oto status`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Status {
+    /// macOS: the HAL driver. Linux: `Loaded` iff PipeWire >= 1.0 is reachable.
     pub driver: DriverStatus,
+    /// Linux: the PipeWire server version, when reachable. `None` on macOS.
+    pub audio_server: Option<String>,
     pub microphone: Option<DeviceStatus>,
     pub sink: Option<DeviceStatus>,
     pub default_input: Option<String>,
@@ -692,8 +825,15 @@ pub struct Status {
 pub fn status() -> Status {
     let uids = EngineOptions::default().uids();
     let driver = platform::sys::driver_status(&uids);
+    #[cfg(target_os = "linux")]
+    let audio_server = platform::linux::server_version()
+        .ok()
+        .filter(|v| !v.is_empty());
+    #[cfg(not(target_os = "linux"))]
+    let audio_server = None;
     Status {
         driver,
+        audio_server,
         microphone: platform::sys::device_status(&uids.mic, true),
         sink: platform::sys::device_status(&uids.sink, false),
         default_input: platform::sys::default_input_uid().ok().flatten(),

@@ -1,5 +1,6 @@
 //! `oto`: the headless front end. Runs the engine without a window, lists devices, reports
-//! driver status, and hosts the latency and benchmark tools (see docs/roadmap.md).
+//! driver (macOS) or PipeWire (Linux) status, and hosts the latency and benchmark tools (see
+//! docs/roadmap.md).
 
 use std::fmt::Write as _;
 use std::io::Write;
@@ -26,10 +27,10 @@ USAGE:
     oto devices
         List physical input devices (IDs for --device).
     oto status
-        Driver and device status. Exits 1 when the driver is not installed.
+        {STATUS_HELP}
     oto latency [--seconds N] [--device ID] [--strength S] [--tier TIER] [--enhance PRESET]
                 [--no-denoise] [--stimulus tone|speech] [--json]
-        Measure end-to-end latency through the real Oto Microphone path (needs the driver).
+        Measure end-to-end latency through the real Oto Microphone path ({NEEDS}).
         --no-denoise keeps the tier's model and its delay but bypasses its processing, so it
         cannot suppress the test tone. --stimulus speech injects voiced bursts the models
         keep, to measure with denoising on. Exits 1 if fewer than 80% of the bursts arrive.
@@ -51,7 +52,7 @@ USAGE:
         isolate tier's model and count raw mic samples that leak to the output. Exits 1 on any leak or fallback. --json prints
         the report `tools/eval/eval.py --fault-report` checks.
     oto recover-update
-        Finish or undo an app update that was interrupted (e.g. the Mac lost power mid-update),
+        Finish or undo an app update that was interrupted (e.g. {POWER_LOSS} mid-update),
         and reopen Oto if it rolled back. Safe to run any time; does nothing if no update was
         interrupted.
     oto --version | --help
@@ -70,6 +71,33 @@ Development flags (run, latency, bench --live): --mic-uid UID, --sink-uid UID st
 --force-clients runs as if an app were recording; --input-raw FILE loops mono f32le samples
 in place of the mic signal (the mic still clocks the stream).
 ";
+
+/// What differs in the help text between macOS (HAL driver) and Linux (PipeWire).
+#[cfg(not(target_os = "linux"))]
+const PLATFORM_HELP: [(&str, &str); 3] = [
+    (
+        "{STATUS_HELP}",
+        "Driver and device status. Exits 1 when the driver is not installed.",
+    ),
+    ("{NEEDS}", "needs the driver"),
+    ("{POWER_LOSS}", "the Mac lost power"),
+];
+#[cfg(target_os = "linux")]
+const PLATFORM_HELP: [(&str, &str); 3] = [
+    (
+        "{STATUS_HELP}",
+        "PipeWire and Oto Microphone status. Exits 1 when PipeWire is not reachable.",
+    ),
+    ("{NEEDS}", "needs PipeWire"),
+    ("{POWER_LOSS}", "the computer lost power"),
+];
+
+/// The help text for this platform.
+fn usage() -> String {
+    PLATFORM_HELP
+        .iter()
+        .fold(USAGE.to_string(), |u, (k, v)| u.replace(k, v))
+}
 
 /// The longest `--seconds` accepted: a day. Keeps the value well inside what `Duration` and
 /// the sample counters hold.
@@ -434,7 +462,7 @@ where
 fn main() {
     let (cmd, args) = match parse(std::env::args_os().skip(1)) {
         Ok(Invocation::Help) => {
-            print!("{USAGE}");
+            print!("{}", usage());
             return;
         }
         Ok(Invocation::Version) => {
@@ -443,7 +471,7 @@ fn main() {
         }
         Ok(Invocation::Run(cmd, args)) => (cmd, *args),
         Err(e) => {
-            eprintln!("oto: {e}\n\n{USAGE}");
+            eprintln!("oto: {e}\n\n{}", usage());
             std::process::exit(2);
         }
     };
@@ -513,6 +541,13 @@ fn recover_update() -> Result<(), String> {
     Ok(())
 }
 
+/// How to end a hung app, in this platform's words.
+const FORCE_QUIT: &str = if cfg!(target_os = "macos") {
+    "Force Quit"
+} else {
+    "kill it"
+};
+
 fn recover_message(out: oto_engine::update_recovery::RecoveryOutcome) -> Result<String, String> {
     use oto_engine::update_recovery::RecoveryOutcome as R;
     match out {
@@ -523,7 +558,7 @@ fn recover_message(out: oto_engine::update_recovery::RecoveryOutcome) -> Result<
                                  (about a minute), then try again."
             .into()),
         R::Deferred(why) => Err(format!(
-            "The interrupted update can't be resolved yet: {why}. Quit Oto (Force Quit if it \
+            "The interrupted update can't be resolved yet: {why}. Quit Oto ({FORCE_QUIT} if it \
              hangs) and try again."
         )),
         R::RelaunchFailed(e) => Err(format!(
@@ -686,6 +721,9 @@ fn devices() -> Result<(), String> {
 
 fn status() -> Result<(), String> {
     let s = oto_engine::status();
+    if cfg!(target_os = "linux") {
+        return linux_status(s);
+    }
     println!(
         "driver installed: {}",
         if s.driver.is_loaded() { "yes" } else { "no" }
@@ -701,31 +739,9 @@ fn status() -> Result<(), String> {
         oto_engine::DriverStatus::Unknown => println!("driver revision: unknown"),
         oto_engine::DriverStatus::Absent => {}
     }
-    let show = |label: &str, d: &Option<oto_engine::DeviceStatus>| match d {
-        Some(d) => println!(
-            "{label}: {} ({} Hz, {} ch){}",
-            d.name,
-            d.sample_rate,
-            d.channels,
-            if d.in_use { ", in use" } else { "" }
-        ),
-        None => println!("{label}: not found"),
-    };
-    show("microphone", &s.microphone);
-    show("sink", &s.sink);
-    println!(
-        "default input: {}",
-        s.default_input.as_deref().unwrap_or("none")
-    );
-    println!("inputs:");
-    for d in s.inputs {
-        println!(
-            "  {} {}  ({})",
-            if d.is_default { "*" } else { " " },
-            d.name,
-            d.id
-        );
-    }
+    show_device("microphone", &s.microphone);
+    show_device("sink", &s.sink);
+    show_inputs(&s);
     match s.driver {
         oto_engine::DriverStatus::Loaded(rev) if !s.driver.is_compatible() => {
             return Err(oto_engine::incompatible_driver_message(rev));
@@ -734,6 +750,67 @@ fn status() -> Result<(), String> {
         _ => return Err("the Oto driver is not installed".into()),
     }
     Ok(())
+}
+
+/// `oto status` on Linux: PipeWire reachability and version, and whether Oto Microphone is
+/// published and recorded from. Exits 1 only when PipeWire is unreachable.
+fn linux_status(s: oto_engine::Status) -> Result<(), String> {
+    let reachable = s.driver.is_loaded();
+    match (&s.audio_server, reachable) {
+        (Some(v), true) => println!("PipeWire: {v} (reachable)"),
+        (Some(v), false) => println!("PipeWire: {v} (too old: needs 1.0 or later)"),
+        (None, _) => println!("PipeWire: not reachable"),
+    }
+    match &s.microphone {
+        Some(m) => println!(
+            "Oto Microphone: published ({}){}",
+            m.name,
+            if m.in_use {
+                ", an app is recording"
+            } else {
+                ", idle"
+            }
+        ),
+        None => println!("Oto Microphone: not published (Oto is not running)"),
+    }
+    show_inputs(&s);
+    if !reachable {
+        return Err(if s.audio_server.is_some() {
+            "PipeWire is older than 1.0".into()
+        } else {
+            "PipeWire is not running (or not reachable from this session)".into()
+        });
+    }
+    Ok(())
+}
+
+fn show_device(label: &str, d: &Option<oto_engine::DeviceStatus>) {
+    match d {
+        Some(d) => println!(
+            "{label}: {} ({} Hz, {} ch){}",
+            d.name,
+            d.sample_rate,
+            d.channels,
+            if d.in_use { ", in use" } else { "" }
+        ),
+        None => println!("{label}: not found"),
+    }
+}
+
+fn show_inputs(s: &oto_engine::Status) {
+    println!(
+        "default input: {}",
+        s.default_input.as_deref().unwrap_or("none")
+    );
+    println!("inputs:");
+    for d in &s.inputs {
+        println!(
+            "  {} {}  ({})",
+            if d.is_default { "*" } else { " " },
+            d.name,
+            d.id
+        );
+    }
 }
 
 /// A JSON object written by hand: the output is flat numbers and strings, not worth a serde
@@ -998,7 +1075,7 @@ fn latency(a: Args) -> Result<(), String> {
     match r.summary() {
         Some((min, med, max)) => {
             println!(
-                "end-to-end (mic IO buffer → chain → ring → sink → driver → recorder): \
+                "end-to-end ({PATH}): \
                  median {med:.1} ms, p95 {:.1}, min {min:.1}, max {max:.1} ({} of {} bursts, \
                  {} missed)",
                 r.p95_ms().unwrap_or(f64::NAN),
@@ -1021,6 +1098,13 @@ fn latency(a: Args) -> Result<(), String> {
     );
     r.check()
 }
+
+/// The path `oto latency` measures, in this platform's terms.
+const PATH: &str = if cfg!(target_os = "linux") {
+    "capture quantum → chain → ring → Oto Microphone → recorder"
+} else {
+    "mic IO buffer → chain → ring → sink → driver → recorder"
+};
 
 fn bench(a: Args) -> Result<(), String> {
     let seconds = a.seconds.unwrap_or(10.0);
@@ -1113,9 +1197,11 @@ fn bench_live(a: Args) -> Result<(), String> {
         );
     }
     if s.capture.callbacks == 0 {
-        return Err(
-            "no audio callbacks ran; is the Oto driver installed and a mic present?".into(),
-        );
+        return Err(if cfg!(target_os = "linux") {
+            "no audio callbacks ran; is PipeWire running and a mic present?".into()
+        } else {
+            "no audio callbacks ran; is the Oto driver installed and a mic present?".into()
+        });
     }
     Ok(())
 }

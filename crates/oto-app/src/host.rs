@@ -120,6 +120,12 @@ pub(crate) fn commit_shutdown<E: Teardown>(
             let _ = ack.send(Ok(()));
             AfterCommit::Done
         }
+        Err(msg) if oto_engine::is_shutdown_wedged(&msg) => {
+            // The engine kept `engine.lock` because a worker may still be running: a restart
+            // would only collide with it. Surface the error instead.
+            let _ = ack.send(Err(format!("Oto didn\u{2019}t update: {msg}")));
+            AfterCommit::Failed(msg)
+        }
         Err(msg) => {
             let _ = ack.send(Err(format!(
                 "Couldn\u{2019}t restore your previous microphone, so Oto didn\u{2019}t update: {msg}"
@@ -427,6 +433,16 @@ mod tests {
         );
         assert!(matches!(out, AfterCommit::Failed(e) if e == "no audio hardware"));
         assert!(reply.is_err());
+    }
+
+    #[test]
+    fn a_wedged_shutdown_is_never_restarted() {
+        let wedged = format!("{}: oto-pw did not stop", oto_engine::SHUTDOWN_WEDGED);
+        let (out, reply, torn, restarted) = run_commit(Err(wedged.clone()), Ok(None), Ok(2));
+        assert!(matches!(out, AfterCommit::Failed(e) if e == wedged));
+        assert!(reply.unwrap_err().contains("did not stop"));
+        assert_eq!(torn, 1);
+        assert!(!restarted, "engine.lock is still held by the wedged engine");
     }
 
     #[test]
