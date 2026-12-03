@@ -51,6 +51,9 @@ pub(crate) fn remembered_input(dir: &Path) -> Option<String> {
 /// spawned child (the update helper) never inherits the lock.
 pub(crate) struct InstanceLock {
     file: File,
+    /// Whether `Drop` clears the holder PID (a synchronous write) before closing. Only
+    /// [`Self::release_within`] turns it off, when there is no time left for that write.
+    truncate_on_drop: bool,
 }
 
 impl InstanceLock {
@@ -79,7 +82,10 @@ impl InstanceLock {
                         file.write_all(crate::update_state::lock_holder_record().as_bytes())
                     })
                     .and_then(|()| file.sync_data());
-                Ok(Some(Self { file }))
+                Ok(Some(Self {
+                    file,
+                    truncate_on_drop: true,
+                }))
             }
             Err(TryLockError::WouldBlock) => Err(crate::ALREADY_RUNNING.into()),
             // Locks unsupported on this filesystem: nothing to enforce with.
@@ -89,6 +95,30 @@ impl InstanceLock {
 }
 
 impl InstanceLock {
+    /// Releases the lock (clearing the holder PID, as `Drop` does) waiting only until
+    /// `deadline`. With no time left, or no thread to do it on, the PID write is skipped and
+    /// only the descriptor is closed, which releases the lock without touching the filesystem
+    /// ([`CleanupOutcome::Skipped`]). [`CleanupOutcome::TimedOut`]: the worker still owns the
+    /// lock, so `engine.lock` stays held until the stalled write returns or the process exits.
+    pub(crate) fn release_within(mut self, deadline: Instant) -> CleanupOutcome {
+        if deadline <= Instant::now() {
+            self.truncate_on_drop = false;
+            return CleanupOutcome::Skipped;
+        }
+        /// Owns the lock until the worker takes it; dropped unrun (the spawn failed), it
+        /// closes the lock without the PID write.
+        struct Pending(Option<InstanceLock>);
+        impl Drop for Pending {
+            fn drop(&mut self) {
+                if let Some(l) = &mut self.0 {
+                    l.truncate_on_drop = false;
+                }
+            }
+        }
+        let mut pending = Pending(Some(self));
+        run_within(deadline, move || drop(pending.0.take()))
+    }
+
     #[cfg(all(test, unix))]
     fn raw_fd(&self) -> i32 {
         use std::os::fd::AsRawFd;
@@ -102,7 +132,9 @@ impl Drop for InstanceLock {
         // back while the lock is free. Best-effort, before the close releases the lock. A
         // wedged shutdown (`Engine::teardown`, e.g. a stalled state filesystem) leaks the lock
         // with `mem::forget` instead, so this never runs there.
-        let _ = self.file.set_len(0);
+        if self.truncate_on_drop {
+            let _ = self.file.set_len(0);
+        }
     }
 }
 
@@ -359,20 +391,25 @@ impl RestoreTarget {
     /// (a stalled filesystem) the file is left for the next start, which discards it once the
     /// default is no longer Oto Microphone. The [`CleanupOutcome`] says whether a removal
     /// worker may still be running ([`CleanupOutcome::TimedOut`]).
+    ///
+    /// Without `allow_cleanup` (the engine holds no `engine.lock`) no removal worker is started
+    /// at all: one that outlived the deadline could delete a newer engine's record. The file is
+    /// left for the next start ([`CleanupOutcome::Skipped`]).
     pub fn restore_within(
         &self,
         deadline: Instant,
+        allow_cleanup: bool,
         current: impl FnOnce() -> Current,
         set: impl FnOnce(&RestoreValue) -> Result<(), String>,
     ) -> Result<CleanupOutcome, String> {
-        self.restore_inner(current, set, Some(deadline))
+        self.restore_inner(current, set, Some((deadline, allow_cleanup)))
     }
 
     fn restore_inner(
         &self,
         current: impl FnOnce() -> Current,
         set: impl FnOnce(&RestoreValue) -> Result<(), String>,
-        deadline: Option<Instant>,
+        deadline: Option<(Instant, bool)>,
     ) -> Result<CleanupOutcome, String> {
         let mut prev = self.lock();
         let Some(target) = prev.clone() else {
@@ -387,7 +424,8 @@ impl RestoreTarget {
                 let _ = self.store(None);
                 CleanupOutcome::Finished
             }
-            (Some(deadline), Some(file)) => {
+            (Some((_, false)), Some(_)) => CleanupOutcome::Skipped,
+            (Some((deadline, true)), Some(file)) => {
                 let file = file.clone();
                 run_within(deadline, move || {
                     if fs::remove_file(&file).is_ok() {
@@ -450,14 +488,15 @@ fn run_within(deadline: Instant, f: impl FnOnce() + Send + 'static) -> CleanupOu
     }
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let spawned = std::thread::Builder::new()
-        .name("oto-restore-rm".into())
+        .name("oto-cleanup".into())
         .spawn(move || {
             f();
             let _ = tx.send(());
         });
     match spawned {
         Err(_) => CleanupOutcome::Skipped,
-        Ok(_) => match rx.recv_timeout(left) {
+        // Measured again: the spawn itself must not stretch the wait past `deadline`.
+        Ok(_) => match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(()) => CleanupOutcome::Finished,
             Err(_) => CleanupOutcome::TimedOut,
         },
@@ -776,6 +815,34 @@ pub(crate) mod tests {
         }
         drop(lock);
         // Released: no stale PID is left behind.
+        assert_eq!(crate::update_state::read_lock_holder_pid(&paths), None);
+    }
+
+    #[test]
+    fn lock_release_is_bounded_by_the_deadline() {
+        use std::time::Duration;
+        let t = TempDir::new();
+        let paths = crate::update_state::UpdatePaths::new(&t.0);
+        // In time: the holder PID is cleared and the lock released.
+        let lock = InstanceLock::acquire(Some(&t.0)).unwrap().unwrap();
+        assert_eq!(
+            lock.release_within(Instant::now() + Duration::from_secs(5)),
+            CleanupOutcome::Finished
+        );
+        assert_eq!(crate::update_state::read_lock_holder_pid(&paths), None);
+        // Out of time: no write at all (the PID stays), but closing still releases the lock.
+        let lock = InstanceLock::acquire(Some(&t.0)).unwrap().unwrap();
+        let start = Instant::now();
+        assert_eq!(lock.release_within(start), CleanupOutcome::Skipped);
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert_eq!(
+            crate::update_state::read_lock_holder_pid(&paths),
+            Some(std::process::id())
+        );
+        let again = InstanceLock::acquire(Some(&t.0)).unwrap();
+        assert!(again.is_some(), "released without the truncate");
+        // A fresh holder rewrites the record and normal drops still clear it.
+        drop(again);
         assert_eq!(crate::update_state::read_lock_holder_pid(&paths), None);
     }
 

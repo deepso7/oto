@@ -98,10 +98,12 @@ const SERVICE_RESERVE: std::time::Duration = std::time::Duration::from_millis(50
 
 /// [`state::RestoreTarget::restore_within`] bounded by `deadline`: each call gets only the time
 /// left, and once it is spent nothing more is tried (not even removing the target file, which
-/// then stays on disk for the next start).
+/// then stays on disk for the next start). `allow_cleanup` is whether this engine holds
+/// `engine.lock` ([`state::RestoreTarget::restore_within`]).
 fn restore_by(
     restore: &state::RestoreTarget,
     deadline: std::time::Instant,
+    allow_cleanup: bool,
     current: impl FnOnce(std::time::Duration) -> Result<state::RestoreValue, String>,
     set: impl FnOnce(&state::RestoreValue, std::time::Duration) -> Result<(), String>,
 ) -> Result<state::CleanupOutcome, String> {
@@ -111,23 +113,35 @@ fn restore_by(
         ),
         d => Ok(d),
     };
-    restore.restore_within(deadline, || current(left()?), |v| set(v, left()?))
+    restore.restore_within(
+        deadline,
+        allow_cleanup,
+        || current(left()?),
+        |v| set(v, left()?),
+    )
 }
 
-/// Releases `engine.lock` (its `Drop` clears the holder PID) unless something is `wedged`, in
-/// which case it is leaked until the process exits and a [`SHUTDOWN_WEDGED`] error returned:
-/// never release it while a wedged worker might still capture, publish or touch the state
-/// directory, and never run `Drop`'s truncate on a filesystem that may be stalled.
+/// Releases `engine.lock` (clearing the holder PID, bounded by `deadline`) unless something is
+/// `wedged`, in which case it is leaked until the process exits and a [`SHUTDOWN_WEDGED`] error
+/// returned: never release it while a wedged worker might still capture, publish or touch the
+/// state directory, and never run `Drop`'s truncate on a filesystem that may be stalled. If the
+/// release itself misses the deadline, its worker keeps the lock held and shutdown is wedged.
 fn release_lock_unless_wedged(
     lock: Option<state::InstanceLock>,
-    wedged: &[String],
+    wedged: &mut Vec<String>,
+    deadline: std::time::Instant,
 ) -> Result<(), String> {
-    if wedged.is_empty() {
-        drop(lock);
-        return Ok(());
+    match lock {
+        Some(l) if !wedged.is_empty() => std::mem::forget(l),
+        Some(l) => {
+            if l.release_within(deadline) == state::CleanupOutcome::TimedOut {
+                wedged.push("releasing engine.lock did not finish in time".to_string());
+            }
+        }
+        None => {}
     }
-    if let Some(l) = lock {
-        std::mem::forget(l);
+    if wedged.is_empty() {
+        return Ok(());
     }
     Err(format!("{SHUTDOWN_WEDGED}: {}", wedged.join("; ")))
 }
@@ -604,6 +618,9 @@ impl Engine {
                     restore_by(
                         r,
                         deadline.checked_sub(SERVICE_RESERVE).unwrap_or(deadline),
+                        // No engine.lock: a late removal worker could delete a newer
+                        // engine's record, so none is started.
+                        self.lock.is_some(),
                         platform::sys::configured_default_within,
                         platform::sys::set_configured_default_within,
                     )
@@ -625,7 +642,7 @@ impl Engine {
                 wedged.push(e);
             }
         }
-        release_lock_unless_wedged(self.lock.take(), &wedged)?;
+        release_lock_unless_wedged(self.lock.take(), &mut wedged, deadline)?;
         restored
     }
 
@@ -926,13 +943,14 @@ mod tests {
         // Budget already spent: PipeWire is not even asked, the target stays.
         let past = Instant::now();
         std::thread::sleep(Duration::from_millis(2));
-        assert!(restore_by(&r, past, |_| panic!("read"), |_, _| panic!("set")).is_err());
+        assert!(restore_by(&r, past, true, |_| panic!("read"), |_, _| panic!("set")).is_err());
         assert!(file.exists());
         // The read gets only what is left and uses it up: the set is never tried.
         let budget = Duration::from_millis(50);
         let e = restore_by(
             &r,
             Instant::now() + budget,
+            true,
             |left| {
                 assert!(left <= budget);
                 std::thread::sleep(budget + Duration::from_millis(10));
@@ -946,6 +964,7 @@ mod tests {
         let outcome = restore_by(
             &r,
             Instant::now() + Duration::from_secs(1),
+            true,
             |_| Ok(Uid(MIC.into())),
             |v, left| {
                 assert_eq!(v, &Uid("usb".into()));
@@ -973,6 +992,7 @@ mod tests {
         let outcome = restore_by(
             &r,
             start + budget,
+            true,
             |_| Ok(Uid(MIC.into())),
             |_, _| {
                 std::thread::sleep(budget + Duration::from_millis(5));
@@ -991,18 +1011,49 @@ mod tests {
     }
 
     #[test]
+    fn no_engine_lock_means_no_restore_cleanup_worker() {
+        use state::RestoreValue::Uid;
+        use std::time::{Duration, Instant};
+        const MIC: &str = "oto_microphone";
+        let t = TempDir::new();
+        let file = t.0.join("restore-input");
+        let r = state::RestoreTarget::open_with(Some(&t.0), MIC, Ok(Uid("usb".into())), true);
+        r.switch_to_oto(Ok(Uid("usb".into())), |_| Ok(())).unwrap();
+        assert!(file.exists());
+        // Plenty of time, but no lock: restored, and the record is left for the next start
+        // rather than removed by a worker that could outlive this engine.
+        let outcome = restore_by(
+            &r,
+            Instant::now() + Duration::from_secs(5),
+            false,
+            |_| Ok(Uid(MIC.into())),
+            |v, _| {
+                assert_eq!(v, &Uid("usb".into()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, state::CleanupOutcome::Skipped);
+        assert_eq!(r.pending(), None);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(file.exists(), "no removal worker without engine.lock");
+    }
+
+    #[test]
     fn a_timed_out_cleanup_keeps_engine_lock() {
         let t = TempDir::new();
         // Normal teardown: released, so the next engine can start.
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let lock = state::InstanceLock::acquire(Some(&t.0)).unwrap();
-        release_lock_unless_wedged(lock, &[]).unwrap();
+        release_lock_unless_wedged(lock, &mut Vec::new(), far).unwrap();
         // A cleanup worker still running: wedged, and engine.lock is kept so no newer engine
         // can write a restore-input the stalled worker might delete.
         let lock = state::InstanceLock::acquire(Some(&t.0)).unwrap();
         assert!(lock.is_some());
         let e = release_lock_unless_wedged(
             lock,
-            &["removing the restore record did not finish in time".into()],
+            &mut vec!["removing the restore record did not finish in time".into()],
+            far,
         )
         .unwrap_err();
         assert!(is_shutdown_wedged(&e), "{e}");
