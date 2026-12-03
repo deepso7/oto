@@ -1,7 +1,11 @@
 //! The menu-bar status item. On macOS it's `tray-icon`'s `NSStatusItem`, made on Rune's main
 //! thread from an `AppHandle::update` once the event loop runs (Rune's own `Tray` has no macOS
 //! backend yet). A left click toggles the popover under the item; a right click opens the menu:
-//! the switch, Open Oto, Check for Updates (or Update to vX.Y.Z), Quit. Elsewhere there's no tray yet and the app opens a normal window.
+//! the switch, Open Oto, Check for Updates (or Update to vX.Y.Z), Quit.
+//!
+//! On Linux it's Rune's StatusNotifierItem, shown only once a tray host is known to display it
+//! (see [`linux`] and `sni.rs`); without a host the app shows its window instead, and switches
+//! between the two as hosts come and go.
 
 use std::time::{Duration, Instant};
 
@@ -16,7 +20,14 @@ pub const GLYPH_PT: (u32, u32) = (26, 22);
 /// faint, uneven noise bars go into the o and two even voice bars come out. A template image,
 /// so macOS tints it; off draws it all faint. `scale` pixels per point, straight RGBA, returned
 /// with its pixel width and height.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub fn glyph(scale: u32, on: bool) -> (u32, u32, Vec<u8>) {
+    glyph_rgb(scale, on, [0, 0, 0])
+}
+
+/// [`glyph`] in one colour. GNOME draws a tray pixmap as is (it doesn't tint an alpha-only
+/// template the way macOS does), so Linux asks for a light glyph that reads on its dark panel.
+pub fn glyph_rgb(scale: u32, on: bool, rgb: [u8; 3]) -> (u32, u32, Vec<u8>) {
     let (w, h) = (GLYPH_PT.0 * scale, GLYPH_PT.1 * scale);
     let s = scale as f32;
     let (cx, mid) = (w as f32 / 2.0, h as f32 / 2.0);
@@ -49,7 +60,11 @@ pub fn glyph(scale: u32, on: bool) -> (u32, u32, Vec<u8>) {
                 }
             }
             let a = cover / (SS * SS) as f32 * dim;
-            rgba[((y * w + x) * 4 + 3) as usize] = (a * 255.0).round() as u8;
+            let i = ((y * w + x) * 4) as usize;
+            if a > 0.0 {
+                rgba[i..i + 3].copy_from_slice(&rgb);
+            }
+            rgba[i + 3] = (a * 255.0).round() as u8;
         }
     }
     (w, h, rgba)
@@ -65,6 +80,9 @@ pub fn hid_recently(hidden_at: Option<Instant>) -> bool {
 
 /// Shows the window, under the status item when there is one, else where it was.
 pub fn show_window(s: &mut State, h: &AppHandle<State>) {
+    if !h.is_visible() {
+        s.window_opened();
+    }
     if let Some((x, y)) = s.tray.as_ref().and_then(|t| t.popover_origin(s.size)) {
         // On `DisplayTarget::Primary` Rune's `Rect` is a global rect, in points from the primary
         // display's top-left, that may sit on any display (rune `OverlayPlacement::Rect`; its
@@ -149,6 +167,20 @@ pub fn update_item(s: &mut State, h: &AppHandle<State>) {
     show_window(s, h);
 }
 
+/// Shows the window for another launch of Oto (single-instance activation), with that launch's
+/// activation token when it had one, so Wayland lets the window take focus.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn present(s: &mut State, h: &AppHandle<State>, token: Option<String>) {
+    if !h.is_visible() {
+        s.window_opened();
+    }
+    match token {
+        Some(t) => h.activate(t),
+        None => show_window(s, h),
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn toggle_window(s: &mut State, h: &AppHandle<State>) {
     if h.is_visible() {
         // A hidden popover must not keep the mic or the speakers.
@@ -281,10 +313,356 @@ mod mac {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub use linux::Tray;
+
+#[cfg(target_os = "linux")]
+pub mod linux {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use rune::{AppHandle, TrayEvent, TrayIcon, TrayItem, TraySpec};
+    use tokio::time::Instant;
+
+    use crate::sni;
+    use crate::state::State;
+
+    /// The glyph's colour: light, for GNOME's dark top bar (and most others).
+    const GLYPH_RGB: [u8; 3] = [0xF2, 0xF2, 0xF2];
+    /// How long after asking for the window Oto checks whether it could make one.
+    const WINDOW_CHECK: Duration = Duration::from_secs(3);
+    /// Host signals tend to come in bursts (the watcher's name, then a host): settle first.
+    const SETTLE: Duration = Duration::from_millis(150);
+
+    /// The tray item, once a host is known to show it.
+    pub struct Tray {
+        inner: rune::Tray,
+        /// This attempt's `TraySpec.id`.
+        id: String,
+        /// The switch's state and the update item's label, which the menu is rebuilt from.
+        menu: Mutex<(bool, Option<String>)>,
+    }
+
+    /// The menu: the switch says what picking it does, as GNOME shows no checkmarks.
+    pub fn menu(enabled: bool, update_label: Option<&str>) -> Vec<TrayItem> {
+        vec![
+            TrayItem::action(
+                "toggle",
+                if enabled {
+                    "Turn Noise Cancellation Off"
+                } else {
+                    "Turn Noise Cancellation On"
+                },
+            ),
+            TrayItem::Separator,
+            TrayItem::action("open", "Open Oto\u{2026}"),
+            TrayItem::action("update", update_label.unwrap_or(super::CHECK_FOR_UPDATES)),
+            TrayItem::Separator,
+            TrayItem::action("quit", "Quit Oto"),
+        ]
+    }
+
+    pub fn tooltip(enabled: bool) -> &'static str {
+        if enabled {
+            "Oto \u{2014} On"
+        } else {
+            "Oto \u{2014} Off"
+        }
+    }
+
+    fn spec(id: &str, enabled: bool) -> TraySpec {
+        let (w, h, rgba) = super::glyph_rgb(2, true, GLYPH_RGB);
+        TraySpec::new(id, "Oto", TrayIcon::rgba(w, h, rgba))
+            .tooltip(tooltip(enabled))
+            .menu(menu(enabled, None))
+    }
+
+    impl Tray {
+        pub fn set_enabled(&self, on: bool) {
+            let mut m = self.menu.lock().unwrap();
+            m.0 = on;
+            self.inner.set_menu(menu(m.0, m.1.as_deref()));
+            self.inner.set_tooltip(tooltip(on));
+        }
+
+        /// The update item's label: `None` is "Check for Updates…".
+        pub fn set_update_label(&self, label: Option<&str>) {
+            let mut m = self.menu.lock().unwrap();
+            m.1 = label.map(str::to_owned);
+            self.inner.set_menu(menu(m.0, m.1.as_deref()));
+        }
+
+        /// Wayland doesn't let apps place windows, and Rune's tray has no item position.
+        pub fn popover_origin(&self, _: (f32, f32)) -> Option<(f32, f32)> {
+            None
+        }
+    }
+
+    /// A click on the item: shows the window with the host's activation token (or without,
+    /// where the host gave none), or hides a focused one. The click that just hid it for
+    /// losing focus doesn't bring it back.
+    pub fn activate(s: &mut State, h: &AppHandle<State>, token: Option<String>) {
+        if h.is_visible() && s.focused {
+            s.stop_hear_test();
+            h.hide();
+            return;
+        }
+        if super::hid_recently(s.hidden_at) {
+            return;
+        }
+        s.window_opened();
+        match token {
+            Some(t) => h.activate(t),
+            None => h.open(),
+        }
+    }
+
+    fn on_event(h: &AppHandle<State>, e: TrayEvent) {
+        let h2 = h.clone();
+        match e {
+            TrayEvent::Activate { token } => h.update(move |s, _| activate(s, &h2, token)),
+            TrayEvent::Menu(id) => match id.as_str() {
+                "toggle" => h.update(|s, _| s.toggle()),
+                "open" => h.update(move |s, _| super::show_window(s, &h2)),
+                "update" => h.update(move |s, _| super::update_item(s, &h2)),
+                "quit" => h.update(|s, tx| {
+                    s.shutdown();
+                    tx.quit();
+                }),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    /// What the user reads when the window can't be made: Rune draws with Vulkan on Linux.
+    pub fn window_error_message(e: &str) -> String {
+        format!(
+            "Oto couldn\u{2019}t open its window ({e}). Oto draws with Vulkan: install your \
+             graphics driver\u{2019}s Vulkan support (on Ubuntu and Debian: sudo apt install \
+             mesa-vulkan-drivers), then open Oto again."
+        )
+    }
+
+    /// Opens the window as the fallback for having no tray, and checks it really opened: with
+    /// no window and no tray Oto would be unreachable, so it says why and quits instead.
+    pub fn open_window(s: &mut State, h: &AppHandle<State>) {
+        if !h.is_visible() {
+            s.window_opened();
+        }
+        h.open();
+        let h = h.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(WINDOW_CHECK);
+            let Some(e) = h.window_error() else { return };
+            let msg = window_error_message(&e);
+            eprintln!("oto: {msg}");
+            h.update(|s, tx| {
+                if s.tray.is_none() && !s.popover {
+                    crate::WINDOW_FAILED.store(true, std::sync::atomic::Ordering::Release);
+                    s.shutdown();
+                    tx.quit();
+                }
+            });
+        });
+    }
+
+    /// No tray: the window, with its own close button.
+    fn fallback(h: &AppHandle<State>, why: &str) {
+        eprintln!("oto: {why}; showing Oto\u{2019}s window instead");
+        let h2 = h.clone();
+        h.update(move |s, _| {
+            s.tray = None;
+            s.popover = false;
+            open_window(s, &h2);
+        });
+    }
+
+    /// Makes a tray item with a fresh id and installs it if the host shows it in time.
+    async fn install(conn: &zbus::Connection, h: &AppHandle<State>, attempt: &mut u32) -> bool {
+        *attempt += 1;
+        let id = sni::attempt_id(std::process::id(), *attempt);
+        let events = h.clone();
+        let made = sni::create_and_verify(conn, &id, sni::VERIFY_BUDGET, || {
+            rune::Tray::new(spec(&id, true), move |e| on_event(&events, e))
+        })
+        .await;
+        let inner = match made {
+            Ok((t, true)) => t,
+            Ok((_, false)) => {
+                eprintln!("oto: the tray host didn\u{2019}t list Oto\u{2019}s icon ({id}) in time");
+                return false;
+            }
+            Err(e) => {
+                eprintln!("oto: couldn\u{2019}t make a tray icon: {e}");
+                return false;
+            }
+        };
+        let tray = Tray {
+            inner,
+            id,
+            menu: Mutex::new((true, None)),
+        };
+        eprintln!("oto: tray icon {} is up", tray.id);
+        let h2 = h.clone();
+        h.update(move |s, _| {
+            tray.set_enabled(s.prefs.enabled);
+            tray.set_update_label(s.update_label().as_deref());
+            s.tray = Some(tray);
+            s.popover = true;
+            // A fallback window that's up stays up, now a popover: it hides on losing focus
+            // once it has had focus.
+            s.focused_since_open = s.focused;
+            crate::ui_ready();
+            if s.onboarding() && !h2.is_visible() {
+                crate::open_setup_soon(&h2);
+            }
+        });
+        true
+    }
+
+    /// The tray host went: drop the item and show the window.
+    fn lost(h: &AppHandle<State>) {
+        eprintln!("oto: the tray host went away; showing Oto\u{2019}s window");
+        let h2 = h.clone();
+        h.update(move |s, _| {
+            s.tray = None;
+            s.popover = false;
+            open_window(s, &h2);
+        });
+    }
+
+    async fn run(h: AppHandle<State>, autostart: bool) {
+        let built = tokio::time::timeout(
+            Duration::from_secs(3),
+            zbus::connection::Builder::session().build(),
+        )
+        .await;
+        let conn = match built {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => return fallback(&h, &format!("no session bus ({e})")),
+            Err(_) => return fallback(&h, "the session bus didn\u{2019}t answer"),
+        };
+        // Subscribe first, then probe: a host that appears in between still wakes us.
+        let mut signals = match sni::subscribe_host(&conn).await {
+            Ok(s) => s,
+            Err(e) => return fallback(&h, &format!("couldn\u{2019}t watch for a tray host ({e})")),
+        };
+        let mut present = sni::host_registered(&conn).await;
+        if !present && autostart {
+            // At login the tray extension may not have loaded yet.
+            let deadline = Instant::now() + sni::AUTOSTART_HOST_WAIT;
+            while !present && signals.next_before(deadline).await {
+                present = sni::host_registered(&conn).await;
+            }
+        }
+        let mut attempt = 0;
+        let mut shown = present && install(&conn, &h, &mut attempt).await;
+        if !shown {
+            fallback(
+                &h,
+                if present {
+                    "the tray host didn\u{2019}t show Oto\u{2019}s icon"
+                } else {
+                    "no tray host (on GNOME, the AppIndicator extension shows tray icons)"
+                },
+            );
+        }
+        while signals.next().await.is_some() {
+            tokio::time::sleep(SETTLE).await;
+            while signals.next_before(Instant::now() + SETTLE).await {}
+            let now = sni::host_registered(&conn).await;
+            if now && !shown {
+                shown = install(&conn, &h, &mut attempt).await;
+            } else if !now && shown {
+                shown = false;
+                lost(&h);
+            }
+        }
+    }
+
+    /// Starts tracking tray hosts on a thread of its own: the item when a host shows it, the
+    /// window otherwise, switching as hosts come and go. `autostart` waits for a host first.
+    pub fn start(h: AppHandle<State>, autostart: bool) {
+        let h2 = h.clone();
+        let spawned = std::thread::Builder::new()
+            .name("oto-tray".into())
+            .spawn(move || {
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt.block_on(run(h2, autostart)),
+                    Err(e) => fallback(&h2, &format!("no tray thread ({e})")),
+                }
+            });
+        if let Err(e) = spawned {
+            fallback(&h, &format!("no tray thread ({e})"));
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_menu_says_what_the_switch_does() {
+            let labels = |m: Vec<TrayItem>| -> Vec<String> {
+                m.into_iter()
+                    .map(|i| match i {
+                        TrayItem::Action { label, .. } => label,
+                        _ => "-".into(),
+                    })
+                    .collect()
+            };
+            assert_eq!(
+                labels(menu(true, None)),
+                [
+                    "Turn Noise Cancellation Off",
+                    "-",
+                    "Open Oto\u{2026}",
+                    "Check for Updates\u{2026}",
+                    "-",
+                    "Quit Oto"
+                ]
+            );
+            let off = labels(menu(false, Some("Update to v0.2.0\u{2026}")));
+            assert_eq!(off[0], "Turn Noise Cancellation On");
+            assert_eq!(off[3], "Update to v0.2.0\u{2026}");
+            assert_eq!(tooltip(true), "Oto \u{2014} On");
+            assert_eq!(tooltip(false), "Oto \u{2014} Off");
+        }
+
+        #[test]
+        fn the_glyph_is_light() {
+            let (w, h, rgba) = super::super::glyph_rgb(2, true, GLYPH_RGB);
+            assert_eq!(rgba.len(), (w * h * 4) as usize);
+            let inked: Vec<&[u8]> = rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| &p[..])
+                .filter(|p| p[3] > 0)
+                .collect();
+            assert!(!inked.is_empty());
+            assert!(inked.iter().all(|p| p[..3] == GLYPH_RGB));
+            // A valid tray spec (Rune checks the pixel count).
+            let _ = spec("dev.oto.app-1-1", true);
+        }
+
+        #[test]
+        fn a_failed_window_says_vulkan() {
+            let m = window_error_message("no suitable GPU adapter");
+            assert!(m.contains("no suitable GPU adapter") && m.contains("Vulkan"));
+            assert!(m.contains("mesa-vulkan-drivers"));
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub use other::Tray;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod other {
     use rune::AppHandle;
 

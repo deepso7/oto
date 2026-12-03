@@ -1,6 +1,7 @@
 //! Oto's menu-bar app. `cargo run -p oto-app` starts it in the menu bar (the window opens on
 //! its own only when the driver still needs installing); a click on the status item opens the
-//! popover. `cargo run -p oto-app -- --snap oto.png --scene main-on-with-levels` renders a
+//! popover. On Linux the status item is a StatusNotifierItem where a tray host shows one, and
+//! otherwise Oto is a small window whose close button quits. `cargo run -p oto-app -- --snap oto.png --scene main-on-with-levels` renders a
 //! scene headless; `--list-scenes` lists them.
 
 mod driver;
@@ -9,6 +10,10 @@ mod login;
 mod meter;
 mod permission;
 mod prefs;
+#[cfg(target_os = "linux")]
+mod single_instance;
+#[cfg(target_os = "linux")]
+mod sni;
 mod state;
 mod tray;
 mod updater;
@@ -56,6 +61,17 @@ static REFRESHING: AtomicBool = AtomicBool::new(false);
 /// starts are the update's candidate. Taken at commit, so a later restart is an ordinary one.
 static CANDIDATE: Mutex<Option<CandidateToken>> = Mutex::new(None);
 
+/// The window couldn't be made and nothing else could show Oto: exit with an error.
+pub(crate) static WINDOW_FAILED: AtomicBool = AtomicBool::new(false);
+/// An update candidate's stage-2 ack waits for this: the tray (verified) or the window (drawn
+/// while visible) is up. Taken once.
+static READY_GATE: Mutex<Option<(Nonce, AppHandle<State>)>> = Mutex::new(None);
+/// Started from the login item: wait a little for a tray host (Linux).
+static AUTOSTART: AtomicBool = AtomicBool::new(false);
+/// This process's single-instance claim (Linux), held for as long as it runs.
+#[cfg(target_os = "linux")]
+static INSTANCE: Mutex<Option<single_instance::Instance>> = Mutex::new(None);
+
 /// This build's version, which an update must be newer than.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// When the first automatic update check runs after launch.
@@ -86,12 +102,21 @@ fn demo() -> State {
     );
     s.popover = cfg!(target_os = "macos");
     s.install_mode = InstallMode::SelfUpdatable {
-        bundle: PathBuf::from("/Applications/Oto.app"),
+        bundle: PathBuf::from(if cfg!(target_os = "linux") {
+            "/home/me/Applications/Oto.AppImage"
+        } else {
+            "/Applications/Oto.app"
+        }),
     };
     s.devices = vec![
         InputDevice {
             id: "builtin".into(),
-            name: "MacBook Pro Microphone".into(),
+            name: if cfg!(target_os = "linux") {
+                "Built-in Audio Analog Stereo"
+            } else {
+                "MacBook Pro Microphone"
+            }
+            .into(),
             is_default: true,
         },
         InputDevice {
@@ -373,7 +398,7 @@ pub(crate) fn apply_probe(s: &mut State, p: Probe, h: &AppHandle<State>) {
 
 /// Opens the window for setup once the status item has had time to take its place, so the
 /// window lands under it. Does nothing if setup is no longer due or the window is up.
-fn open_setup_soon(h: &AppHandle<State>) {
+pub(crate) fn open_setup_soon(h: &AppHandle<State>) {
     let h = h.clone();
     std::thread::spawn(move || {
         std::thread::sleep(TRAY_SETTLE);
@@ -680,7 +705,12 @@ fn check_update(job: UpdateJob) {
                 updater::keys::TRUSTED_KEYS,
                 &job.cancel,
             ),
-            None => Err("Updates need macOS.".into()),
+            None => Err(if cfg!(target_os = "linux") {
+                "Couldn\u{2019}t read this system\u{2019}s version, so Oto can\u{2019}t check for updates."
+            } else {
+                "Updates need macOS."
+            }
+            .into()),
         };
         h.update(move |s, _| s.update_checked(job.generation, r));
     });
@@ -765,10 +795,38 @@ fn apply_update(job: UpdateJob, staged: StagedUpdate, target: PathBuf) {
     });
 }
 
-/// Opens a project page with `/usr/bin/open`.
+/// The detached `xdg-open` for `url`: `https://` only, no stdio, its own process group.
+#[cfg(target_os = "linux")]
+fn xdg_open(url: &str) -> Result<std::process::Command, String> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    if !url.starts_with("https://") || url.chars().any(char::is_control) {
+        return Err("Oto only opens https:// pages.".into());
+    }
+    let mut cmd = std::process::Command::new("xdg-open");
+    cmd.arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    Ok(cmd)
+}
+
+/// Opens a project page with `/usr/bin/open` (macOS) or `xdg-open` (Linux).
 fn open_url(url: &str) -> Result<(), String> {
     if !state::openable_url(url) {
         return Err("Oto only opens its GitHub pages.".into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut child = xdg_open(url)?
+            .spawn()
+            .map_err(|e| format!("Couldn\u{2019}t open {url}: {e}"))?;
+        // Reap it whenever it ends; the browser itself outlives it.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
     }
     #[cfg(target_os = "macos")]
     {
@@ -778,7 +836,7 @@ fn open_url(url: &str) -> Result<(), String> {
             .map(|_| ())
             .map_err(|e| format!("Couldn't open {url}: {e}"))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         Err(format!("Open {url} in your browser."))
     }
@@ -793,6 +851,39 @@ fn schedule_update_checks(h: AppHandle<State>) {
             std::thread::sleep(UPDATE_TICK);
         }
     });
+}
+
+/// The UI is up: the tray item a host shows (verified), or the window drawn while visible. An
+/// update candidate (whose engine already holds `engine.lock`) now writes stage 2.
+pub(crate) fn ui_ready() {
+    if let Some((nonce, h)) = READY_GATE.lock().unwrap().take() {
+        candidate_ready(nonce, h);
+    }
+}
+
+/// Claims this session's one Oto (Linux). A normal start that finds another Oto shows that one
+/// and exits; an update's committed new build takes over from the build it replaced.
+#[cfg(target_os = "linux")]
+fn claim_instance(mode: single_instance::Mode) {
+    let on_activate: single_instance::OnActivate = Arc::new(|token| {
+        if let Some(h) = HANDLE.get() {
+            let h2 = h.clone();
+            h.update(move |s, _| tray::present(s, &h2, token));
+        }
+    });
+    match single_instance::claim(mode, on_activate) {
+        Ok(single_instance::Claim::Primary(i)) => {
+            if let single_instance::Via::Socket(path) = &i.via {
+                eprintln!("oto: no session bus; answering {}", path.display());
+            }
+            *INSTANCE.lock().unwrap() = Some(i);
+        }
+        Ok(single_instance::Claim::Forwarded) => {
+            eprintln!("oto: Oto is already running; showing it.");
+            std::process::exit(0);
+        }
+        Err(e) => eprintln!("oto: couldn\u{2019}t check for another Oto: {e}"),
+    }
 }
 
 /// The candidate is up (engine with `engine.lock`, status item or window): writes stage 2 and
@@ -813,6 +904,9 @@ fn candidate_ready(nonce: Nonce, h: AppHandle<State>) {
                 let h2 = h.clone();
                 h.update(move |s, _| {
                     s.commit_candidate();
+                    // Only now, committed, does the new build take `dev.oto.app` over.
+                    #[cfg(target_os = "linux")]
+                    std::thread::spawn(|| claim_instance(single_instance::Mode::Replace));
                     if s.onboarding() {
                         open_setup_soon(&h2);
                     }
@@ -869,7 +963,11 @@ fn live(h: AppHandle<State>) -> State {
             // Before the status item exists: a second Oto (or one started mid-update) leaves no
             // trace.
             if e == oto_engine::ALREADY_RUNNING {
-                eprintln!("oto: Oto is already running. Look for it in the menu bar.");
+                if cfg!(target_os = "linux") {
+                    eprintln!("oto: Oto is already running. Look for it in the system tray.");
+                } else {
+                    eprintln!("oto: Oto is already running. Look for it in the menu bar.");
+                }
             }
             std::process::exit(0);
         }
@@ -878,12 +976,26 @@ fn live(h: AppHandle<State>) -> State {
         Ok(Err(_)) | Err(_) if candidate.is_some() => std::process::exit(0),
         _ => {}
     }
+    if let Some(nonce) = candidate {
+        *READY_GATE.lock().unwrap() = Some((nonce, h.clone()));
+    }
     let h2 = h.clone();
+    #[cfg(target_os = "linux")]
+    {
+        // An update's candidate never waits for a host: `--autostart` is only the login item's.
+        let autostart = AUTOSTART.load(Ordering::Acquire);
+        h.update(move |_, _| {
+            tray::linux::start(h2.clone(), autostart);
+            schedule_update_checks(h2);
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
     h.update(move |s, _| {
         match tray::Tray::new(h2.clone(), s.prefs.enabled) {
             Ok(t) => {
                 s.tray = Some(t);
                 s.popover = true;
+                ui_ready();
                 if s.onboarding() {
                     open_setup_soon(&h2);
                 }
@@ -892,9 +1004,6 @@ fn live(h: AppHandle<State>) -> State {
                 eprintln!("oto: no status item ({e}); opening a window instead");
                 h2.open();
             }
-        }
-        if let Some(nonce) = candidate {
-            candidate_ready(nonce, h2.clone());
         }
         schedule_update_checks(h2.clone());
     });
@@ -905,15 +1014,33 @@ fn live(h: AppHandle<State>) -> State {
 /// Oto raised (the installer's password prompt, the microphone prompt) has the focus:
 /// [`after_prompt`] deals with it once that's gone.
 fn on_focus(s: &mut State, focused: bool, tx: &mut Tx) {
-    s.focused = focused;
-    if focused {
-        refresh();
-    } else if s.popover && !s.holding() {
+    if s.focus_changed(focused) {
         s.open = None;
         // A hidden popover must not keep the mic or the speakers.
         s.stop_hear_test();
         s.hidden_at = Some(Instant::now());
         tx.close_window();
+    } else if focused {
+        refresh();
+    }
+}
+
+/// Closing the window without a tray (Linux's fallback) quits: nothing could bring it back.
+/// The engine shuts down and puts the default input back.
+fn on_close(s: &mut State, tx: &mut Tx) {
+    if cfg!(target_os = "linux") && s.tray.is_none() && !s.popover {
+        s.shutdown();
+        tx.quit();
+    }
+}
+
+/// After each frame the window drew: once it's drawn while visible, the fallback window is up.
+fn on_frame_drawn(rt: &rune::Runtime<State>) {
+    if rt.state.tray.is_none()
+        && READY_GATE.lock().unwrap().is_some()
+        && HANDLE.get().is_some_and(|h| h.is_visible())
+    {
+        ui_ready();
     }
 }
 
@@ -945,10 +1072,42 @@ fn window_options() -> rune::ConfiguredWindowOptions {
     )
 }
 
+#[cfg(target_os = "linux")]
+fn window_options() -> rune::WindowOptions {
+    // One configuration for both the tray popover and the fallback window: Rune fixes window
+    // options when the app starts, and Oto switches between the two as tray hosts come and go.
+    rune::WindowOptions {
+        borderless: true,
+        transparent: true,
+        resizable: false,
+        min_size: Some((0.0, 0.0)),
+        ..Default::default()
+    }
+}
+
+/// How this process starts once [`dispatch_cli`] returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Launch {
+    /// A normal start (from the launcher, a terminal, or the login item).
+    Normal,
+    /// The old build, restored after a rolled-back update.
+    Restored,
+    /// An update's new build, inert until its update commits.
+    Candidate,
+    /// Rune's tooling (`--snap`, `--list-scenes`, …): demo state only.
+    Tooling,
+}
+
+/// Rune's tooling flags, which render demo state; `--autostart` is Oto's own.
+fn is_tooling(args: impl IntoIterator<Item = String>) -> bool {
+    args.into_iter()
+        .any(|a| a.starts_with("--") && a != login::AUTOSTART_ARG)
+}
+
 /// Handles the update modes before anything else starts: the helper, manual recovery, the
 /// restored app waiting for the helper, the candidate's admission, and normal startup's
 /// recovery and admission check. Returns only when the app should start.
-fn dispatch_cli() {
+fn dispatch_cli() -> Launch {
     let mode = match apply::parse_cli_mode(std::env::args_os().skip(1)) {
         Ok(m) => m,
         Err(e) => {
@@ -971,19 +1130,27 @@ fn dispatch_cli() {
                 // Not (or no longer) this update's candidate: no side effects at all.
                 None => std::process::exit(0),
             }
+            Launch::Candidate
         }
         CliMode::WaitUpdateRelease => {
             if let Some(paths) = UpdatePaths::default_location() {
                 apply::wait_for_update_release(&paths, Duration::from_secs(5));
             }
             normal_startup(exe().as_deref());
+            Launch::Restored
         }
         CliMode::Normal => {
             // Rune's tooling (`--snap`, `--list-scenes`, …) renders demo state: leave the real
             // update state alone.
-            if !std::env::args().skip(1).any(|a| a.starts_with("--")) {
-                normal_startup(exe().as_deref());
+            if is_tooling(std::env::args().skip(1)) {
+                return Launch::Tooling;
             }
+            normal_startup(exe().as_deref());
+            AUTOSTART.store(
+                std::env::args().skip(1).any(|a| a == login::AUTOSTART_ARG),
+                Ordering::Release,
+            );
+            Launch::Normal
         }
     }
 }
@@ -1005,7 +1172,16 @@ fn normal_startup(exe: Option<&Path>) {
 }
 
 fn main() {
-    dispatch_cli();
+    let launch = dispatch_cli();
+    // After the update modes are settled: never for the helper or recovery, and an update's
+    // candidate claims only once its update commits (`candidate_ready`).
+    #[cfg(target_os = "linux")]
+    if matches!(launch, Launch::Normal | Launch::Restored) {
+        claim_instance(single_instance::Mode::Normal);
+    }
+    let _ = launch;
+    // Wayland `app_id` and X11 `WM_CLASS`, matching `StartupWMClass` in dev.oto.app.desktop.
+    rune::set_app_id("dev.oto.app");
     let spec = AppSpec {
         scenes: SCENES,
         ..AppSpec::new("Oto", (view::WIDTH, 560.0), demo, view::view)
@@ -1014,11 +1190,17 @@ fn main() {
         .windowless()
         .fit_content_height()
         .on_focus(on_focus)
+        .on_close(on_close)
+        .on_frame_drawn(on_frame_drawn)
         .on_reopen(on_reopen)
         .on_quit(|s, _| s.shutdown());
     #[cfg(target_os = "macos")]
     {
         app = app.accessory().configured_options(window_options());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        app = app.window_options(window_options());
     }
     let h = app.handle();
     let _ = HANDLE.set(h.clone());
@@ -1029,7 +1211,13 @@ fn main() {
             live(h)
         }
     });
-    app.run();
+    if let Err(e) = app.try_run() {
+        #[cfg(target_os = "linux")]
+        eprintln!("oto: {}", tray::linux::window_error_message(&e));
+        #[cfg(not(target_os = "linux"))]
+        eprintln!("oto: {e}");
+        WINDOW_FAILED.store(true, Ordering::Release);
+    }
     // Dropping the engine stops audio and puts back the default input if "Use Oto as the
     // system microphone" changed it: give the host thread a moment to do that.
     if let Some(host) = HOST.lock().unwrap().take() {
@@ -1038,11 +1226,51 @@ fn main() {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+    if WINDOW_FAILED.load(Ordering::Acquire) {
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autostart_is_not_a_tooling_flag() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(!is_tooling(args(&[])));
+        assert!(!is_tooling(args(&["--autostart"])));
+        assert!(is_tooling(args(&["--snap", "x.png"])));
+        assert!(is_tooling(args(&["--autostart", "--list-scenes"])));
+        // The update ack never carries `--autostart`, so a candidate never waits for a host.
+        assert_eq!(
+            apply::parse_cli_mode(["--autostart".into()]).unwrap(),
+            CliMode::Normal
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn xdg_open_takes_only_https() {
+        for bad in [
+            "http://github.com/deepso7/oto/",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "-e https://x",
+            "https://github.com/deepso7/oto/\nx",
+        ] {
+            assert!(xdg_open(bad).is_err(), "{bad}");
+        }
+        let cmd = xdg_open("https://github.com/deepso7/oto/releases").unwrap();
+        assert_eq!(cmd.get_program(), "xdg-open");
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            ["https://github.com/deepso7/oto/releases"]
+        );
+        // And the app's own check in front of it.
+        assert!(open_url("http://github.com/deepso7/oto/").is_err());
+        assert!(open_url("https://example.com/").is_err());
+    }
 
     #[test]
     fn canceled_monitor_publication_never_replaces_active_session() {

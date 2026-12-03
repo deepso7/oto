@@ -9,7 +9,7 @@ use std::sync::mpsc::{Sender, SyncSender};
 use oto_engine::dsp::Model;
 use oto_engine::{
     BUNDLED_DRIVER_VERSION, Command, DriverStatus, Event, InputDevice,
-    MIN_COMPATIBLE_DRIVER_VERSION, Settings, Strength, Tier, VoicePreset,
+    MIN_COMPATIBLE_DRIVER_VERSION, PlatformCaps, Settings, Strength, Tier, VoicePreset,
 };
 
 use crate::driver::{Outcome, REBOOT_MESSAGE, UninstallOutcome};
@@ -34,6 +34,26 @@ pub const CALL_CHECK_FAILED: &str =
     "Couldn't verify whether a call is active. Try again in a moment.";
 /// What a driver install or update warns about before the password prompt.
 pub const DRIVER_PAUSE: &str = "Asks for your password. Audio will pause briefly in all apps (or finish on your next restart if audio is playing).";
+/// What Linux shows instead of any driver installer when PipeWire can't be reached.
+pub const PIPEWIRE_MISSING: &str = "PipeWire audio server is not running, so there is no Oto Microphone. Start it (systemctl --user start pipewire wireplumber), then open Oto again.";
+/// What the system-microphone switch and the mic test need on Linux.
+pub const NEEDS_PIPEWIRE: &str = "Needs the PipeWire audio server.";
+/// macOS's needs, for tests of the driver install and permission flows on any host.
+#[cfg(test)]
+pub const MACOS_CAPS: PlatformCaps = PlatformCaps {
+    needs_driver_install: true,
+    needs_mic_permission: true,
+};
+/// Linux's needs: neither a driver nor a permission.
+#[cfg(test)]
+pub const LINUX_CAPS: PlatformCaps = PlatformCaps {
+    needs_driver_install: false,
+    needs_mic_permission: false,
+};
+/// Linux's popover hides on losing focus only once it had focus since it opened: GNOME may
+/// refuse focus to a window opened without an activation token, and a window that never had
+/// focus must not vanish the moment it appears.
+pub const BLUR_NEEDS_FOCUS_FIRST: bool = cfg!(target_os = "linux");
 /// How long between automatic update checks, seconds.
 pub const UPDATE_INTERVAL_SECS: u64 = 24 * 60 * 60;
 
@@ -529,6 +549,11 @@ pub struct State {
     pub popover: bool,
     /// The window has keyboard focus.
     pub focused: bool,
+    /// The window had focus at least once since it last opened ([`BLUR_NEEDS_FOCUS_FIRST`]).
+    pub focused_since_open: bool,
+    /// What this platform needs before Oto Microphone works: a driver install and a
+    /// microphone permission on macOS, nothing on Linux.
+    pub caps: PlatformCaps,
     /// The window's current content size, for placing it under the status item.
     pub size: (f32, f32),
     /// When the popover last hid for losing focus.
@@ -610,6 +635,13 @@ impl State {
             tray: None,
             popover: false,
             focused: false,
+            focused_since_open: false,
+            // Tests of the driver and permission flows run on every host; Linux's own tests set
+            // `LINUX_CAPS`.
+            #[cfg(test)]
+            caps: MACOS_CAPS,
+            #[cfg(not(test))]
+            caps: oto_engine::platform_caps(),
             size: (crate::view::WIDTH, 400.0),
             hidden_at: None,
             driver_status: if driver_installed {
@@ -630,11 +662,41 @@ impl State {
 
     /// Setup shows until the user finishes it, and again whenever the driver is missing (unless
     /// they said "not now").
+    /// Linux has no driver to install: a missing driver there is PipeWire not running, which
+    /// the main page reports ([`State::pipewire_missing`]) instead of sending the user to setup.
     pub fn onboarding(&self) -> bool {
         self.driver_known
             && !self.candidate_pending
             && !self.skipped_onboarding
-            && (!self.prefs.onboarded || !self.driver_installed)
+            && (!self.prefs.onboarded || (self.caps.needs_driver_install && !self.driver_installed))
+    }
+
+    /// Linux: PipeWire is known to be unreachable (`DriverStatus::Absent`), so there is no Oto
+    /// Microphone and no installer can help.
+    pub fn pipewire_missing(&self) -> bool {
+        !self.caps.needs_driver_install && self.driver_known && !self.driver_installed
+    }
+
+    /// The window shows its own drag bar and close button: Linux without a tray, where the
+    /// window has no system frame (it's borderless, to round its corners) and closing it quits.
+    pub fn window_bar(&self) -> bool {
+        cfg!(target_os = "linux") && self.tray.is_none() && !self.popover
+    }
+
+    /// The window was asked to open: it has not had focus since.
+    pub fn window_opened(&mut self) {
+        self.focused_since_open = false;
+    }
+
+    /// The window gained or lost focus. True when losing it should hide the popover: a popover,
+    /// no prompt of Oto's holding it, and (on Linux) only after it had focus since opening.
+    pub fn focus_changed(&mut self, focused: bool) -> bool {
+        self.focused = focused;
+        if focused {
+            self.focused_since_open = true;
+            return false;
+        }
+        self.popover && !self.holding() && (!BLUR_NEEDS_FOCUS_FIRST || self.focused_since_open)
     }
 
     /// The popover must stay up although it lost focus: a system prompt Oto raised has it.
@@ -1124,8 +1186,12 @@ impl State {
         } else if self.engine != EngineState::Running {
             Some("Waits for Oto\u{2019}s audio engine.")
         } else if !self.driver_installed {
-            Some("Needs the audio driver.")
-        } else if self.mic != Mic::Authorized {
+            Some(if self.caps.needs_driver_install {
+                "Needs the audio driver."
+            } else {
+                NEEDS_PIPEWIRE
+            })
+        } else if self.caps.needs_mic_permission && self.mic != Mic::Authorized {
             Some("Needs microphone access.")
         } else {
             None
@@ -1322,8 +1388,10 @@ impl State {
         if !self.install.busy() {
             self.take_driver(&p);
         }
-        // Someone who already has the driver and the permission has nothing to set up.
-        if first && p.is_loaded() && p.mic == Mic::Authorized && !self.prefs.onboarded {
+        // Someone who already has the driver and the permission has nothing to set up (on
+        // Linux: PipeWire is running).
+        let mic_ok = p.mic == Mic::Authorized || !self.caps.needs_mic_permission;
+        if first && p.is_loaded() && mic_ok && !self.prefs.onboarded {
             self.prefs.onboarded = true;
             self.save();
         }
@@ -1333,7 +1401,7 @@ impl State {
     /// The step-two button: ask macOS, or, once it has said no, open System Settings (macOS
     /// asks only once).
     pub fn allow_mic(&mut self) {
-        if self.candidate_pending {
+        if self.candidate_pending || !self.caps.needs_mic_permission {
             return;
         }
         match self.mic {
@@ -1359,7 +1427,7 @@ impl State {
     /// Setup is over: by "Done", or by "Not Now" once the driver is in (the main screen keeps
     /// saying what's missing). Without a driver "Not Now" only lasts until Oto quits.
     pub fn leave_onboarding(&mut self) {
-        if self.driver_installed {
+        if self.driver_installed || !self.caps.needs_driver_install {
             self.prefs.onboarded = true;
             self.save();
         } else {
@@ -1379,8 +1447,12 @@ impl State {
         )
     }
 
-    /// The loaded driver's revision, if one is loaded.
+    /// The loaded driver's revision, if one is loaded. Linux has no driver (its status stands
+    /// for PipeWire), so there's never one there.
     pub fn loaded_driver(&self) -> Option<u32> {
+        if !self.caps.needs_driver_install {
+            return None;
+        }
         match self.driver_status {
             DriverStatus::Loaded(r) => Some(r),
             _ => None,
@@ -1420,7 +1492,10 @@ impl State {
     }
 
     pub fn start_install(&mut self) {
-        if !self.install.busy() && self.install_blocked().is_none() && !self.newer_driver_present()
+        if self.caps.needs_driver_install
+            && !self.install.busy()
+            && self.install_blocked().is_none()
+            && !self.newer_driver_present()
         {
             self.install = Install::Running;
             (self.hooks.install)();
@@ -1458,7 +1533,10 @@ impl State {
     }
 
     pub fn start_uninstall(&mut self) {
-        if !self.install.busy() && self.install_blocked().is_none() {
+        if self.caps.needs_driver_install
+            && !self.install.busy()
+            && self.install_blocked().is_none()
+        {
             self.install = Install::Removing;
             // Stay on the settings page rather than jumping to setup when the driver goes.
             self.skipped_onboarding = true;
@@ -1525,13 +1603,17 @@ impl State {
 
     fn set_update(&mut self, u: UpdateState) {
         self.update = u;
-        let label = self
-            .update
-            .info()
-            .map(|i| format!("Update to v{}\u{2026}", i.version));
+        let label = self.update_label();
         if let Some(t) = &self.tray {
             t.set_update_label(label.as_deref());
         }
+    }
+
+    /// The tray menu's update item with an offer ("Update to vX.Y.Z…"); `None` without one.
+    pub fn update_label(&self) -> Option<String> {
+        self.update
+            .info()
+            .map(|i| format!("Update to v{}\u{2026}", i.version))
     }
 
     /// The current update operation's generation (tests play the hooks' part with it).
@@ -1811,13 +1893,15 @@ impl State {
             EngineState::Running => {}
         }
         if !self.driver_installed {
-            return if self.driver_known {
+            return if self.driver_known && !self.caps.needs_driver_install {
+                "PipeWire is not running".into()
+            } else if self.driver_known {
                 "Driver not installed".into()
             } else {
                 "Starting\u{2026}".into()
             };
         }
-        if self.mic.blocked() {
+        if self.caps.needs_mic_permission && self.mic.blocked() {
             return "No microphone access".into();
         }
         if !self.prefs.enabled {
@@ -1877,6 +1961,131 @@ mod tests {
             },
         ];
         s
+    }
+
+    // ----- Linux: no driver, no permission ----------------------------------------------------
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_needs_neither_a_driver_nor_a_permission() {
+        assert_eq!(oto_engine::platform_caps(), LINUX_CAPS);
+    }
+
+    /// A first Linux launch, before the first probe.
+    fn linux_first_launch() -> State {
+        let mut s = State::new(Prefs::default(), false);
+        s.caps = LINUX_CAPS;
+        s.link = Link::Record(Vec::new());
+        s.driver_known = false;
+        s.hooks.install = || panic!("Linux never installs a driver");
+        s.hooks.uninstall = || panic!("Linux never uninstalls a driver");
+        s.hooks.request_mic = || panic!("Linux never asks for the microphone");
+        s
+    }
+
+    #[test]
+    fn linux_with_pipewire_skips_setup_entirely() {
+        let mut s = linux_first_launch();
+        assert!(!s.onboarding(), "nothing decided before the first probe");
+        // PipeWire answers; the permission isn't a thing on Linux, whatever the probe says.
+        s.probed(Probe::new(
+            DriverStatus::Loaded(BUNDLED_DRIVER_VERSION),
+            None,
+            Mic::NotDetermined,
+        ));
+        assert!(s.prefs.onboarded, "nothing to set up");
+        assert!(!s.onboarding());
+        assert!(!s.pipewire_missing());
+        assert_eq!(s.hear_blocked(), None);
+        assert_eq!(
+            s.loaded_driver(),
+            None,
+            "no driver to compare updates against"
+        );
+        assert_eq!(s.status(), "Waiting for an app to use Oto Microphone");
+        // Driver and permission actions do nothing (the hooks would panic).
+        s.start_install();
+        s.start_uninstall();
+        s.allow_mic();
+        assert_eq!(s.install, Install::Idle);
+        // The system microphone works without a driver install.
+        s.set_system_mic(true);
+        assert!(requests(&s).contains(&Request::SystemMic(true)));
+    }
+
+    #[test]
+    fn linux_without_pipewire_reports_it_and_never_offers_an_installer() {
+        let mut s = linux_first_launch();
+        s.probed(Probe::new(DriverStatus::Absent, None, Mic::Authorized));
+        assert!(s.pipewire_missing());
+        assert!(!s.prefs.onboarded);
+        assert!(s.onboarding(), "a first launch still greets the user");
+        assert_eq!(s.hear_blocked(), Some(NEEDS_PIPEWIRE));
+        assert_eq!(s.status(), "PipeWire is not running");
+        s.start_install();
+        assert_eq!(s.install, Install::Idle);
+        // "Done" finishes setup although PipeWire is missing: there's nothing to install.
+        s.leave_onboarding();
+        assert!(s.prefs.onboarded && !s.skipped_onboarding);
+        assert!(!s.onboarding());
+        // PipeWire comes back.
+        s.probed(Probe::new(
+            DriverStatus::Loaded(BUNDLED_DRIVER_VERSION),
+            None,
+            Mic::Authorized,
+        ));
+        assert!(!s.pipewire_missing());
+        assert_eq!(s.hear_blocked(), None);
+    }
+
+    #[test]
+    fn macos_still_installs_and_asks() {
+        let mut s = State::new(Prefs::default(), false);
+        s.caps = MACOS_CAPS;
+        s.driver_known = false;
+        s.probed(Probe::new(DriverStatus::Absent, None, Mic::NotDetermined));
+        assert!(!s.pipewire_missing());
+        assert!(s.onboarding());
+        assert_eq!(s.hear_blocked(), Some("Needs the audio driver."));
+        assert_eq!(s.status(), "Driver not installed");
+    }
+
+    #[test]
+    fn the_popover_hides_on_blur_only_after_it_had_focus() {
+        let mut s = state();
+        s.popover = true;
+        s.window_opened();
+        // Opened without an activation token: Wayland may never give it focus.
+        assert_eq!(s.focus_changed(false), !BLUR_NEEDS_FOCUS_FIRST);
+        // Focus came, then went: hide.
+        assert!(!s.focus_changed(true));
+        assert!(s.focused && s.focused_since_open);
+        assert!(s.focus_changed(false));
+        // Reopened: unarmed again until focus arrives.
+        s.window_opened();
+        assert!(!s.focused_since_open);
+        assert_eq!(s.focus_changed(false), !BLUR_NEEDS_FOCUS_FIRST);
+        // A prompt Oto raised holds it.
+        s.focus_changed(true);
+        s.mic_requesting = true;
+        assert!(!s.focus_changed(false));
+        s.mic_requesting = false;
+        // The fallback window (no popover) never hides on blur.
+        s.popover = false;
+        s.focus_changed(true);
+        assert!(!s.focus_changed(false));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_fallback_window_has_its_own_bar() {
+        let mut s = state();
+        assert!(
+            s.window_bar(),
+            "no tray: the window brings its own drag bar and close"
+        );
+        s.popover = true;
+        assert!(!s.window_bar(), "a tray popover doesn't");
     }
 
     fn requests(s: &State) -> &[Request] {

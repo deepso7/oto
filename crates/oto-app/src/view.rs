@@ -12,9 +12,9 @@ use rune_kit::{
 use crate::meter::{BAR_H, BAR_W};
 use crate::permission::Mic;
 use crate::state::{
-    DRIVER_PAUSE, DriverUiState, EngineState, HEAR_TEST, HearTest, Install, MODES, Open, Page,
-    SETTINGS_TABS, STRENGTHS, SettingsTab, State, UpdateState, VOICE_PRESETS, install_mode_note,
-    openable_url, tier_name, update_driver_note,
+    DRIVER_PAUSE, DriverUiState, EngineState, HEAR_TEST, HearTest, Install, MODES, NEEDS_PIPEWIRE,
+    Open, PIPEWIRE_MISSING, Page, SETTINGS_TABS, STRENGTHS, SettingsTab, State, UpdateState,
+    VOICE_PRESETS, install_mode_note, openable_url, tier_name, update_driver_note,
 };
 use crate::updater::apply::InstallMode;
 use crate::updater::verify::UNRECOGNIZED_KEY_MESSAGE;
@@ -233,14 +233,58 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .w_full()
         .fill(p.backdrop)
         .padding(PAD)
-        .gap(8.0)
+        .gap(8.0);
+    if s.window_bar() {
+        window = window.pt(4.0).child(window_bar(&p));
+    }
+    window = window
         .child(body)
         .on_layout(|s: &mut State, r: [f32; 4]| s.size = (r[2], r[3]));
     if s.popover {
         // Liquid Glass behind the whole popover; the window clips itself to the same radius.
         window = window.radius(RADIUS).system_material(SystemMaterial::Glass);
+    } else if cfg!(target_os = "linux") {
+        // Linux's window is borderless and transparent in both modes (Rune fixes the window's
+        // options when the app starts): the card rounds itself.
+        window = window
+            .radius(RADIUS)
+            .continuous_corners()
+            .border(p.hair, p.t.separator);
     }
     el().key("root").w_full().child(window).children(layer)
+}
+
+/// The fallback window's own title bar (Linux without a tray): drag it to move the window; the
+/// button quits, since without a tray nothing could bring a closed window back.
+fn window_bar(p: &Paint) -> El {
+    let close = IconButton::new(p.k.glyph.close)
+        .variant(IconButtonVariant::GhostMuted)
+        .label("Quit Oto")
+        .on_press_tx(|s: &mut State, tx| {
+            s.shutdown();
+            tx.quit();
+        })
+        .build(&p.k)
+        .key("window-close");
+    row()
+        .key("window-bar")
+        .w_full()
+        .h(22.0)
+        .center_y()
+        .window_drag()
+        .child(el().key("window-bar-start").size(22.0, 22.0).a11y_hidden())
+        .child(
+            el().key("window-bar-grip")
+                .grow(1.0)
+                .center()
+                .a11y_hidden()
+                .child(
+                    el().size(36.0, 4.0)
+                        .radius(2.0)
+                        .fill(p.t.text_secondary.alpha(0.35)),
+                ),
+        )
+        .child(close)
 }
 
 /// A tile on the glass: translucent, continuous corners, lit along its top edge.
@@ -1133,7 +1177,15 @@ fn main_page(s: &State, p: &Paint) -> El {
         .gap(10.0)
         .child(header(p, "Oto", None, Some(gear)))
         .child(hero(s, p, hero_title, state_line));
-    if !s.driver_installed && s.driver_known {
+    if s.pipewire_missing() {
+        page = page.child(notice(
+            p,
+            "pipewire-missing",
+            &p.k.c.warning,
+            PIPEWIRE_MISSING,
+            None,
+        ));
+    } else if !s.driver_installed && s.driver_known && s.caps.needs_driver_install {
         page = page.child(notice(
             p,
             "driver-missing",
@@ -1141,10 +1193,10 @@ fn main_page(s: &State, p: &Paint) -> El {
             "The audio driver isn\u{2019}t installed, so there is no Oto Microphone yet.",
             Some(("Set Up\u{2026}", |s| s.skipped_onboarding = false)),
         ));
-    } else if let Some(n) = mic_notice(s, p) {
+    } else if let Some(n) = mic_notice(s, p).filter(|_| s.caps.needs_mic_permission) {
         page = page.child(n);
     }
-    if let Some(b) = driver_banner(s, p) {
+    if let Some(b) = driver_banner(s, p).filter(|_| s.caps.needs_driver_install) {
         page = page.child(b);
     }
     if let Some(b) = update_banner(s, p) {
@@ -1542,8 +1594,10 @@ fn general_settings(s: &State, p: &Paint) -> Vec<El> {
                 "system-mic-about",
                 if s.driver_installed {
                     "Restores your previous mic when turned off or quit."
-                } else {
+                } else if s.caps.needs_driver_install {
                     "Needs the audio driver."
+                } else {
+                    NEEDS_PIPEWIRE
                 },
             )
             .pb(6.0),
@@ -1654,10 +1708,12 @@ fn general_settings(s: &State, p: &Paint) -> Vec<El> {
         _ => {}
     }
 
-    vec![
-        general,
-        updates_card(s, p),
-        driver,
+    let mut out = vec![general, updates_card(s, p)];
+    // Linux has no driver: Oto Microphone lives in Oto's own process.
+    if s.caps.needs_driver_install {
+        out.push(driver);
+    }
+    out.push(
         row()
             .key("about")
             .w_full()
@@ -1675,7 +1731,8 @@ fn general_settings(s: &State, p: &Paint) -> Vec<El> {
                     .build(&p.k)
                     .key("quit"),
             ),
-    ]
+    );
+    out
 }
 
 fn settings_page(s: &State, p: &Paint, layer: &mut Vec<El>) -> El {
@@ -1770,9 +1827,11 @@ fn updates_card(s: &State, p: &Paint) -> El {
         UpdateState::Ready(_) => notes([Some("Ready to install."), s.apply_blocked()]),
         UpdateState::Applying => Some("Restarting\u{2026}".into()),
         UpdateState::UnrecognizedKey { .. } => Some(UNRECOGNIZED_KEY_MESSAGE.into()),
-        UpdateState::IncompatibleOs { version, min_os } => {
-            Some(format!("Oto {version} needs macOS {min_os} or later."))
-        }
+        UpdateState::IncompatibleOs { version, min_os } => Some(if cfg!(target_os = "linux") {
+            format!("Oto {version} needs a newer Linux (glibc {min_os} or later).")
+        } else {
+            format!("Oto {version} needs macOS {min_os} or later.")
+        }),
         UpdateState::Failed(e) => Some(e.clone()),
     };
     let mut c = card(p, "updates")
@@ -1864,7 +1923,100 @@ fn step(p: &Paint, n: usize, title: &str, detail: &str, done: bool, trailing: Op
     r
 }
 
+/// Linux setup: nothing to install and no permission to ask, so just the optional system
+/// microphone, and PipeWire's state.
+fn onboarding_linux(s: &State, p: &Paint) -> El {
+    let system_mic = small_switch(
+        p,
+        "system-mic",
+        "Use Oto as the system microphone",
+        s.prefs.system_microphone,
+        s.driver_installed,
+        |s| s.set_system_mic(!s.prefs.system_microphone),
+    );
+    let steps = card(p, "steps")
+        .py(4.0)
+        .child(step(
+            p,
+            1,
+            "Oto Microphone",
+            if s.driver_installed {
+                "Ready. It shows up in every app\u{2019}s microphone list while Oto runs."
+            } else {
+                "Waits for the PipeWire audio server."
+            },
+            s.driver_installed,
+            None,
+        ))
+        .child(separator(p, "sep1"))
+        .child(step(
+            p,
+            2,
+            "Use Oto as the system microphone",
+            "Optional. Or choose \u{201c}Oto Microphone\u{201d} in Zoom, Meet, Discord or any app.",
+            s.prefs.system_microphone && s.driver_installed,
+            Some(system_mic),
+        ));
+    let mut page = col()
+        .key("onboarding")
+        .w_full()
+        .gap(12.0)
+        .child(header(p, "Oto", None, None))
+        .child(
+            col()
+                .key("intro")
+                .w_full()
+                .gap(6.0)
+                .pt(4.0)
+                .child(text("Set up Oto Microphone").key("h1").font(H1).color(p.t.text).role("heading"))
+                .child(
+                    text("Oto adds a virtual microphone that removes background noise. Any app that can pick a mic can use it.")
+                        .key("lede")
+                        .font(BODY)
+                        .color(p.t.text_secondary)
+                        .wrap()
+                        .w_full(),
+                ),
+        )
+        .child(steps);
+    if s.pipewire_missing() {
+        page = page.child(notice(
+            p,
+            "pipewire-missing",
+            &p.k.c.warning,
+            PIPEWIRE_MISSING,
+            None,
+        ));
+    }
+    if let EngineState::Failed(msg) = &s.engine {
+        page = page.child(engine_card(p, msg));
+    }
+    if let Some(e) = &s.error {
+        page = page.child(error_banner(p, e, |s| s.dismiss_error()));
+    }
+    page.child(
+        row()
+            .key("actions")
+            .w_full()
+            .gap(8.0)
+            .pt(4.0)
+            .center_y()
+            .justify_end()
+            .child(
+                Button::new("Done")
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Large)
+                    .on_press(|s: &mut State| s.leave_onboarding())
+                    .build(&p.k)
+                    .key("next"),
+            ),
+    )
+}
+
 fn onboarding(s: &State, p: &Paint) -> El {
+    if !s.caps.needs_driver_install {
+        return onboarding_linux(s, p);
+    }
     let restart = !s.driver_installed && s.driver_on_disk;
     let system_mic = small_switch(
         p,
@@ -2064,6 +2216,77 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    // ----- Linux ----------------------------------------------------------------------------
+
+    fn linux(mut s: State) -> State {
+        s.caps = crate::state::LINUX_CAPS;
+        s
+    }
+
+    #[test]
+    fn linux_setup_has_no_driver_or_permission_step() {
+        let mut s = linux(installed());
+        s.prefs.onboarded = false;
+        let mut rt = runtime(s);
+        assert!(rt.find("onboarding").is_some());
+        assert!(rt.find("step1").is_some() && rt.find("step2").is_some());
+        assert!(rt.find("step3").is_none(), "no permission step");
+        assert!(rt.find("skip").is_none());
+        assert!(rt.find("pipewire-missing").is_none());
+        click(&mut rt, "next");
+        assert!(rt.state.prefs.onboarded);
+        assert!(rt.find("main").is_some());
+    }
+
+    #[test]
+    fn linux_without_pipewire_shows_a_banner_and_no_installer() {
+        let mut s = linux(installed());
+        s.prefs.onboarded = false;
+        s.driver_installed = false;
+        s.driver_status = oto_engine::DriverStatus::Absent;
+        let mut rt = runtime(s);
+        assert!(rt.find("pipewire-missing").is_some());
+        assert!(rt.find("pipewire-missing-action").is_none());
+        click(&mut rt, "next");
+        // The main page says the same, with no way to "install" anything.
+        assert!(rt.find("main").is_some());
+        assert!(rt.find("pipewire-missing").is_some());
+        assert!(rt.find("driver-missing").is_none());
+        assert!(rt.find("driver-missing-action").is_none());
+        rt.update(|s, _| s.open_general_settings());
+        rt.frame(1.0);
+        for key in ["install", "uninstall", "driver", "driver-row"] {
+            assert!(rt.find(key).is_none(), "{key}");
+        }
+    }
+
+    #[test]
+    fn linux_settings_have_no_driver_card() {
+        let mut s = linux(installed());
+        s.driver_status = oto_engine::DriverStatus::Loaded(oto_engine::BUNDLED_DRIVER_VERSION);
+        s.on_disk_version = None;
+        s.page = Page::Settings;
+        s.settings_tab = SettingsTab::General;
+        let rt = runtime(s);
+        assert!(rt.find("login").is_some() && rt.find("system-mic").is_some());
+        assert!(rt.find("driver").is_none() && rt.find("install").is_none());
+        assert!(rt.find("quit").is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_fallback_window_bar_quits() {
+        let mut rt = runtime(linux(installed()));
+        assert!(rt.find("window-bar").is_some());
+        click(&mut rt, "window-close");
+        assert!(sent(&rt).contains(&Command::Shutdown));
+        // In the tray popover the bar is gone.
+        let mut s = linux(installed());
+        s.popover = true;
+        let rt = runtime(s);
+        assert!(rt.find("window-bar").is_none());
     }
 
     fn audio_settings_state() -> State {

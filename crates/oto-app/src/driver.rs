@@ -811,6 +811,8 @@ mod tests {
         );
     }
 
+    /// `plist_value` reads through `/usr/bin/plutil`, which only macOS has.
+    #[cfg(target_os = "macos")]
     #[test]
     fn reads_driver_revisions_from_info_plists() {
         let dir = std::env::temp_dir().join(format!("oto-driver-plist-{}", std::process::id()));

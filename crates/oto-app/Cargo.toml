@@ -30,6 +30,14 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 # The microphone-permission completion handler (permission.rs).
 block2 = "0.6"
 
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-# Start at login off macOS (login.rs); macOS writes its own LaunchAgent.
+[target.'cfg(not(any(target_os = "macos", target_os = "linux")))'.dependencies]
+# Start at login off macOS and Linux (login.rs); macOS writes its own LaunchAgent and Linux its
+# own XDG autostart entry.
 auto-launch = "0.6"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Tray-host tracking, StatusNotifierItem verification and single-instance activation over the
+# session bus (tray.rs, single_instance.rs). The same zbus major as Rune's own tray.
+zbus = { version = "6", default-features = false, features = ["tokio", "proxy", "service"] }
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
+futures-util = "0.3"

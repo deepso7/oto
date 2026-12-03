@@ -2625,6 +2625,7 @@ dependencies = [
  "auto-launch",
  "block2 0.6.2",
  "dirs",
+ "futures-util",
  "libc",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -2635,8 +2636,10 @@ dependencies = [
  "rune-kit",
  "serde",
  "serde_json",
+ "tokio",
  "toml 0.9.12+spec-1.1.0",
  "tray-icon",
+ "zbus 6.2.1",
 ]
 
 [[package]]
