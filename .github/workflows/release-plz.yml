@@ -3,10 +3,11 @@
 # On every push to main:
 # - release-pr opens or updates a PR that bumps the workspace version and CHANGELOG.md.
 # - release does nothing until that PR is merged (`release_always = false`). Then it tags
-#   `v<version>` and creates a draft GitHub release (`git_release_draft = true`), and `macos`
-#   builds, signs, notarizes, verifies, uploads the DMG/zip/signed manifest, and publishes it.
+#   `v<version>` and creates a draft GitHub release (`git_release_draft = true`), and `build`
+#   (release.yml) builds, signs, notarizes and verifies the macOS DMG/zip, builds and attests
+#   the Linux .deb/AppImage/.tar.gz, uploads them with the signed manifest, and publishes it.
 #
-# Uses GITHUB_TOKEN. Tags it pushes don't trigger other workflows, which is why the DMG build
+# Uses GITHUB_TOKEN. Tags it pushes don't trigger other workflows, which is why the release build
 # is called from here instead of running on tag push. The release PR needs Settings →
 # Actions → General → "Allow GitHub Actions to create and approve pull requests".
 name: Release-plz
@@ -78,13 +79,16 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  macos:
-    name: macOS DMG
+  build:
+    name: Build and publish
     needs: release
     if: ${{ needs.release.outputs.tag != '' }}
+    # The ceiling for release.yml's jobs; each job there asks for only what it needs.
     permissions:
       contents: write
-    uses: ./.github/workflows/macos-release.yml
+      id-token: write # the linux job's SLSA build provenance
+      attestations: write
+    uses: ./.github/workflows/release.yml
     with:
       tag: ${{ needs.release.outputs.tag }}
     secrets: inherit

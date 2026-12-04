@@ -43,7 +43,7 @@ All models run at **48 kHz** on a single CPU thread—no GPU wakeups, no battery
 | **Oto-1 Lite Clean** | Lighter Noise Cancellation (`--tier lite`) | **21.33 ms** | Inline audio callback | Pure Rust (`oto-dsp`), zero deps | MIT / Apache-2.0 |
 | **Oto-1 Lite Isolate** | Lighter Voice Isolation (fail-closed) | **21.33 ms** | Inline audio callback | Pure Rust (`oto-dsp`), zero deps | MIT / Apache-2.0 |
 
-*Chain delay is one framing hop plus the model's algorithmic lookahead (`frame_samples + latency_samples` at 48 kHz). End-to-end latency also includes macOS Core Audio I/O buffering and the virtual mic loopback.*
+*Chain delay is one framing hop plus the model's algorithmic lookahead (`frame_samples + latency_samples` at 48 kHz). End-to-end latency also includes OS audio buffering: Core Audio I/O and the virtual mic loopback on macOS, the PipeWire graph quantum on Linux.*
 
 ### Why Oto-1 is pure first-party Rust
 

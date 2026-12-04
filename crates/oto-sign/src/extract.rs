@@ -30,7 +30,7 @@ pub const APP_DIR: &str = "Oto.app";
 /// Error returned by cancellable archive operations when the caller's cancel flag is set.
 pub const CANCELLED: &str = "cancelled";
 
-fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+pub(crate) fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|c| c.load(Ordering::Acquire))
 }
 
@@ -74,7 +74,7 @@ pub fn sha256_file(path: &Path) -> Result<(String, u64), String> {
 }
 
 /// Hashes at most `cap + 1` bytes of `r`, stopping early if `cancel` is set.
-fn sha256_reader(
+pub(crate) fn sha256_reader(
     r: &mut impl Read,
     cap: u64,
     cancel: Option<&AtomicBool>,

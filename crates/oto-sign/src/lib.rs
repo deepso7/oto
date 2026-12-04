@@ -6,15 +6,20 @@
 //!   one or more Ed25519 signatures over them (several during key rotation).
 //! - [`manifest`]: the decoded manifest, its size limits and strict URL allowlists.
 //! - [`extract`]: the single bounded ZIP extractor for `Oto-<version>-macos.zip`.
+//! - [`appimage`]: the single-file verifier for `Oto-<version>-<arch>.AppImage`.
 //! - [`semver`]: strict `major.minor.patch` and OS version comparison.
 //!
 //! See docs/plans/0003-app-updates.md, Decision 2.
 
+pub mod appimage;
 pub mod envelope;
 pub mod extract;
 pub mod manifest;
 pub mod semver;
 
+pub use appimage::{
+    VerifiedAppImage, verify_appimage, verify_appimage_cancellable, verify_appimage_file,
+};
 pub use envelope::{
     SignatureEntry, SignedEnvelope, TrustedKey, VerifyError, sign_envelope, verify_envelope,
 };
@@ -23,7 +28,7 @@ pub use extract::{
     inspect_verified_zip_uncompressed_total, inspect_verified_zip_uncompressed_total_cancellable,
     inspect_zip_uncompressed_total, sha256_file,
 };
-pub use manifest::{PlatformAsset, UpdateManifest};
+pub use manifest::{AssetKind, PayloadFragment, PlatformAsset, UpdateManifest, merge_fragments};
 pub use semver::{OsVersion, SemVer};
 
 /// Lowercase hex of `bytes`.

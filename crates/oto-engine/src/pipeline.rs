@@ -944,6 +944,9 @@ pub struct OutputStage {
     stop_step: f32,
     /// Gain of the [`Shared::mute_output`] fade (same step as the stop fade).
     mute_gain: f32,
+    /// When priming ends, drop whatever is above the target at once (see
+    /// [`Self::trim_on_prime`]).
+    prime_trim: bool,
 }
 
 impl OutputStage {
@@ -993,7 +996,18 @@ impl OutputStage {
             stop_gain: 1.0,
             stop_step: (1.0 / (STOP_FADE_S * rate).max(1.0)) as f32,
             mute_gain,
+            prime_trim: false,
         })
+    }
+
+    /// For a producer on the same clock delivering whole blocks (PipeWire's capture and
+    /// source streams in one graph cycle): priming ends with the fill anywhere in
+    /// `[target, target + block)`, and the drift controller would take seconds to drain that
+    /// excess at its maximum rate. Dropped instead while the output is still silent, so the
+    /// fade-in starts at the target latency.
+    pub fn trim_on_prime(mut self) -> Self {
+        self.prime_trim = true;
+        self
     }
 
     /// Start from silence and ramp up: audio is (re)entering after silence or a discontinuity.
@@ -1082,6 +1096,11 @@ impl OutputStage {
                 return;
             }
             self.priming = false;
+            if self.prime_trim {
+                let excess = (fill - target).floor().max(0.0) as usize;
+                self.discard(excess);
+                fill = self.fill_now();
+            }
             self.ctl.rebase();
             self.restart_faded();
         }
@@ -1612,6 +1631,25 @@ mod tests {
             o2.render(&mut buf);
             assert!(buf.iter().all(|&s| s == 0.0));
         }
+    }
+
+    #[test]
+    fn trim_on_prime_drops_the_excess_block_before_fading_in() {
+        let target = 2048;
+        let block = 512;
+        let run = |trim: bool| {
+            let sh = shared();
+            let (mut prod, cons) = RingBuffer::new(RING_CAPACITY);
+            let out = OutputStage::new(cons, 48_000.0, target, sh.clone()).unwrap();
+            let mut out = if trim { out.trim_on_prime() } else { out };
+            // Priming ends a whole block above the target, as with PipeWire's same-clock blocks.
+            prod.push_entire_slice(&vec![0.5; target + block]).unwrap();
+            let mut buf = [0.0f32; 128];
+            out.render(&mut buf);
+            sh.fill_frames.load(Relaxed) as usize
+        };
+        assert_eq!(run(true), target, "excess dropped at once");
+        assert_eq!(run(false), target + block, "kept for the drift controller");
     }
 
     #[test]

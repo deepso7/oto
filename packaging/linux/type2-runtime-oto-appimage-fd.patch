@@ -1,0 +1,52 @@
+--- a/src/runtime/runtime.c
++++ b/src/runtime/runtime.c
+@@ -1469,6 +1469,9 @@ int main(int argc, char* argv[]) {
+         fprintf(stderr, "Running in verbose mode\n");
+     }
+ 
++    /* oto: never let an inherited OTO_APPIMAGE_FD reach the payload; only the FUSE path below sets it */
++    unsetenv("OTO_APPIMAGE_FD");
++
+     char appimage_path[PATH_MAX];
+     char argv0_path[PATH_MAX];
+     char* arg;
+@@ -1723,6 +1726,15 @@ int main(int argc, char* argv[]) {
+         exit(EXIT_EXECERROR);
+     }
+ 
++    /* oto: open the image once; the FUSE daemon mounts this exact inode and the payload receives a dup */
++    int image_fd = open(appimage_path, O_RDONLY | O_CLOEXEC);
++    if (image_fd == -1) {
++        perror("open image error");
++        exit(EXIT_EXECERROR);
++    }
++    char image_fd_path[32];
++    snprintf(image_fd_path, sizeof(image_fd_path), "/proc/self/fd/%d", image_fd);
++
+     if (pipe(keepalive_pipe) == -1) {
+         perror("pipe error");
+         exit(EXIT_EXECERROR);
+@@ -1764,7 +1776,7 @@ int main(int argc, char* argv[]) {
+         child_argv[0] = dir;
+         child_argv[1] = "-o";
+         child_argv[2] = options;
+-        child_argv[3] = dir;
++        child_argv[3] = image_fd_path;
+         child_argv[4] = mount_dir;
+ 
+         if (0 != fusefs_main(5, child_argv, fuse_mounted)) {
+@@ -1836,6 +1848,14 @@ int main(int argc, char* argv[]) {
+ 
+         set_portable_home_and_config(fullpath);
+ 
++        /* oto: hand the backing-image fd to the payload (inherited across execv) */
++        char image_fd_str[16];
++        snprintf(image_fd_str, sizeof(image_fd_str), "%d", image_fd);
++        if (fcntl(image_fd, F_SETFD, 0) == -1 || setenv("OTO_APPIMAGE_FD", image_fd_str, 1) == -1) {
++            perror("image fd handoff error");
++            exit(EXIT_EXECERROR);
++        }
++
+         /* Original working directory */
+         char cwd[1024];
+         if (getcwd(cwd, sizeof(cwd)) != NULL) {

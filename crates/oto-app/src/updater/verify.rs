@@ -15,12 +15,22 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use oto_sign::manifest::{MAX_ARCHIVE_BYTES, MAX_ENVELOPE_BYTES, PLATFORM_MACOS};
+use oto_sign::manifest::{MAX_ARCHIVE_BYTES, MAX_ENVELOPE_BYTES};
 use oto_sign::{OsVersion, SemVer, TrustedKey, UpdateManifest, VerifyError};
 
 use super::http::Transport;
 use super::keys;
 use crate::driver;
+
+/// The manifest platform this build installs: the universal macOS `.zip`, or the x86_64 AppImage.
+#[cfg(not(target_os = "linux"))]
+pub const PLATFORM: &str = oto_sign::manifest::PLATFORM_MACOS;
+/// The manifest platform this build installs: the universal macOS `.zip`, or the x86_64 AppImage.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const PLATFORM: &str = oto_sign::manifest::PLATFORM_LINUX_X86_64_APPIMAGE;
+/// The manifest platform this build installs (reserved for the wave-2 aarch64 AppImage).
+#[cfg(all(target_os = "linux", not(target_arch = "x86_64")))]
+pub const PLATFORM: &str = oto_sign::manifest::PLATFORM_LINUX_AARCH64_APPIMAGE;
 
 /// The app's bundle identifier and executable, which an update must keep.
 pub const APP_BUNDLE_ID: &str = "dev.oto.app";
@@ -224,7 +234,8 @@ impl PartialEq for StagedUpdate {
 
 impl Eq for StagedUpdate {}
 
-/// This Mac's OS version (`NSProcessInfo.operatingSystemVersion`); `None` off macOS.
+/// This Mac's OS version (`NSProcessInfo.operatingSystemVersion`); on Linux the glibc version
+/// (`gnu_get_libc_version()`, e.g. `2.39`), which is what a Linux asset's `min_os` names.
 pub fn current_os_version() -> Option<OsVersion> {
     #[cfg(target_os = "macos")]
     {
@@ -235,10 +246,30 @@ pub fn current_os_version() -> Option<OsVersion> {
             patch: v.patchVersion.max(0) as u64,
         })
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: returns a pointer to a static NUL-terminated string.
+        let v = unsafe { std::ffi::CStr::from_ptr(libc::gnu_get_libc_version()) };
+        parse_glibc_version(v.to_str().ok()?)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         None
     }
+}
+
+/// `2.39`, `2.40.9000` (development builds carry extra parts) → an [`OsVersion`].
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_glibc_version(s: &str) -> Option<OsVersion> {
+    let mut parts = s.trim().split(['.', '-', '+']);
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    Some(OsVersion {
+        major,
+        minor,
+        patch,
+    })
 }
 
 /// Fetches and verifies `update.json` from [`keys::manifest_url`].
@@ -265,7 +296,7 @@ pub fn check_manifest(
     if m.semver()? <= current {
         return Ok(CheckOutcome::UpToDate);
     }
-    let asset = &m.platforms[PLATFORM_MACOS];
+    let asset = &m.platforms[PLATFORM];
     if !asset.supports_os(current_os)? {
         return Ok(CheckOutcome::IncompatibleOs {
             version: m.version.clone(),
@@ -275,12 +306,22 @@ pub fn check_manifest(
     Ok(CheckOutcome::Available(info))
 }
 
-/// The macOS offer in a validated manifest, its URLs checked once more.
+/// This platform's offer in a validated manifest, its URLs checked once more. The driver
+/// revisions only matter on macOS (Linux has no driver): they read as 0 on Linux.
 fn update_info(m: &UpdateManifest) -> Result<UpdateInfo, String> {
     let asset = m
         .platforms
-        .get(PLATFORM_MACOS)
-        .ok_or("This release has no macOS download.")?;
+        .get(PLATFORM)
+        .ok_or(if cfg!(target_os = "linux") {
+            "This release has no download for this system."
+        } else {
+            "This release has no macOS download."
+        })?;
+    let (driver_version, min_driver_version) = if cfg!(target_os = "linux") {
+        (0, 0)
+    } else {
+        (m.driver_version, m.min_driver_version)
+    };
     oto_sign::manifest::validate_notes_url(&m.notes_url, &m.version)?;
     oto_sign::manifest::validate_asset_url(&asset.url, &m.version)?;
     Ok(UpdateInfo {
@@ -290,8 +331,8 @@ fn update_info(m: &UpdateManifest) -> Result<UpdateInfo, String> {
         sha256: asset.sha256.clone(),
         size: asset.size,
         min_os: asset.min_os.clone(),
-        driver_version: m.driver_version,
-        min_driver_version: m.min_driver_version,
+        driver_version,
+        min_driver_version,
         published_at: m.published_at.clone(),
     })
 }
@@ -422,9 +463,15 @@ fn need_space(path: &Path, bytes: u64, what: &str) -> Result<(), String> {
     }
 }
 
-/// `~/Library/Caches/dev.oto.app/updates` (purgeable: only downloads and unpacked copies).
+/// `~/Library/Caches/dev.oto.app/updates` on macOS, `$XDG_CACHE_HOME/oto/updates` on Linux
+/// (purgeable: only downloads and unpacked copies, each in a private `0700` work directory).
 pub fn updates_cache_dir() -> Option<PathBuf> {
-    dirs::cache_dir().map(|c| c.join(APP_BUNDLE_ID).join("updates"))
+    let app = if cfg!(target_os = "linux") {
+        "oto"
+    } else {
+        APP_BUNDLE_ID
+    };
+    dirs::cache_dir().map(|c| c.join(app).join("updates"))
 }
 
 /// A private (0700) directory, created if missing.
@@ -449,10 +496,15 @@ pub fn download_and_verify(
     on_progress: &mut dyn FnMut(u64, u64),
 ) -> Result<StagedUpdate, String> {
     let cache = updates_cache_dir().ok_or("Couldn't find your Caches folder.")?;
-    let exe = std::env::current_exe().and_then(|p| p.canonicalize()).ok();
-    let target_dir = exe
+    #[cfg(target_os = "linux")]
+    let installed = super::appimage::current_backing().map(|b| b.path);
+    #[cfg(not(target_os = "linux"))]
+    let installed = std::env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .ok()
         .as_deref()
-        .and_then(driver::app_bundle)
+        .and_then(driver::app_bundle);
+    let target_dir = installed
         .and_then(|b| b.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| cache.clone());
     download_and_verify_in(
@@ -494,6 +546,10 @@ pub fn download_and_verify_in(
     reclaim_abandoned_work_dirs(cache);
     let guard = WorkDirGuard::create(cache)?;
     let work = guard.work_dir.clone();
+    if cfg!(target_os = "linux") {
+        let _ = checks;
+        return download_appimage(transport, info, guard, target_dir, cancel, on_progress);
+    }
     need_space(&work, info.size.saturating_mul(3), "for the download")?;
     let part = work.join(format!("{}.zip.part", info.version));
     transport.download_file(
@@ -550,6 +606,49 @@ pub fn download_and_verify_in(
     })
 }
 
+/// Linux: the AppImage itself is the update. Downloaded into the private work directory, then
+/// verified through one `O_NOFOLLOW` descriptor (exact size, ELF + type-2 AppImage magic,
+/// SHA-256 from the signed manifest) and made `0755`.
+fn download_appimage(
+    transport: &dyn Transport,
+    info: &UpdateInfo,
+    guard: WorkDirGuard,
+    target_dir: &Path,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<StagedUpdate, String> {
+    let work = guard.work_dir.clone();
+    need_space(&work, info.size, "for the download")?;
+    need_space(target_dir, info.size, "next to Oto")?;
+    let file = work.join(format!("Oto-{}.AppImage", info.version));
+    transport.download_file(
+        &info.asset_url,
+        &file,
+        info.size,
+        info.size.min(MAX_ARCHIVE_BYTES),
+        cancel,
+        on_progress,
+    )?;
+    let verified = oto_sign::verify_appimage_cancellable(&file, &info.sha256, info.size, cancel)
+        .map_err(|e| {
+            if e == oto_sign::extract::CANCELLED {
+                super::http::CANCELLED.to_owned()
+            } else {
+                format!("The update is invalid: {e}")
+            }
+        })?;
+    verified.set_executable()?;
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(super::http::CANCELLED.to_owned());
+    }
+    Ok(StagedUpdate {
+        info: info.clone(),
+        cached_app_path: file,
+        cache_dir: work,
+        _work_guard: Some(Arc::new(guard)),
+    })
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -598,14 +697,23 @@ pub(crate) mod tests {
             driver_version: 1,
             min_driver_version: 0,
             platforms: BTreeMap::from([(
-                PLATFORM_MACOS.to_string(),
+                PLATFORM.to_string(),
                 oto_sign::PlatformAsset {
-                    url: format!("{}Oto-{version}-macos.zip", asset_url_prefix(REPO, version)),
+                    url: format!("{}{}", asset_url_prefix(REPO, version), asset_name(version)),
                     sha256: sha.into(),
                     size,
                     min_os: min_os.into(),
                 },
             )]),
+        }
+    }
+
+    /// This platform's asset file name.
+    pub(crate) fn asset_name(version: &str) -> String {
+        if cfg!(target_os = "linux") {
+            format!("Oto-{version}-linux-x86_64.AppImage")
+        } else {
+            format!("Oto-{version}-macos.zip")
         }
     }
 
@@ -648,7 +756,11 @@ pub(crate) mod tests {
             "https://github.com/deepso7/oto/releases/tag/v0.9.0"
         );
         assert_eq!(info.size, 1000);
-        assert_eq!(info.driver_version, 1);
+        // Linux has no driver: the manifest's (macOS) driver revisions are ignored there.
+        assert_eq!(
+            info.driver_version,
+            if cfg!(target_os = "linux") { 0 } else { 1 }
+        );
         assert_eq!(*t.requests.lock().unwrap(), [keys::manifest_url()]);
     }
 
@@ -754,19 +866,35 @@ pub(crate) mod tests {
         assert!(check(&t, "0.8.0", "14.0", &k).is_err());
 
         let mut m = manifest("0.9.0", &"ab".repeat(32), 1, "12.0");
-        m.platforms.get_mut(PLATFORM_MACOS).unwrap().url =
-            "https://github.com/deepso7/oto/releases/download/v0.8.0/Oto.zip".into();
+        m.platforms.get_mut(PLATFORM).unwrap().url = format!(
+            "https://github.com/deepso7/oto/releases/download/v0.8.0/{}",
+            asset_name("0.8.0")
+        );
         serve(&t, signed(&m, &[("a", &KEY_A)]));
         assert!(check(&t, "0.8.0", "14.0", &k).is_err());
 
         let mut m = manifest("0.9.0", &"ab".repeat(32), 1, "12.0");
-        let asset = m.platforms.remove(PLATFORM_MACOS).unwrap();
-        m.platforms.insert("linux-aarch64-appimage".into(), asset);
-        m.platforms.get_mut("linux-aarch64-appimage").unwrap().url =
+        // A platform key that differs from this target's on every target.
+        let elsewhere = if PLATFORM == oto_sign::manifest::PLATFORM_MACOS {
+            oto_sign::manifest::PLATFORM_LINUX_X86_64_APPIMAGE
+        } else {
+            oto_sign::manifest::PLATFORM_MACOS
+        };
+        assert_ne!(elsewhere, PLATFORM);
+        let asset = m.platforms.remove(PLATFORM).unwrap();
+        m.platforms.insert(elsewhere.into(), asset);
+        m.platforms.get_mut(elsewhere).unwrap().url =
             "https://github.com/deepso7/oto/releases/download/v0.9.0/Oto.AppImage".into();
         serve(&t, signed(&m, &[("a", &KEY_A)]));
         let e = check(&t, "0.8.0", "14.0", &k).unwrap_err();
-        assert!(e.contains("no macOS"), "{e}");
+        assert!(
+            e.contains(if cfg!(target_os = "linux") {
+                "no download for this system"
+            } else {
+                "no macOS"
+            }),
+            "{e}"
+        );
 
         serve(&t, b"not json".to_vec());
         assert!(check(&t, "0.8.0", "14.0", &k).is_err());
@@ -776,6 +904,7 @@ pub(crate) mod tests {
 
     // -----------------------------------------------------------------------------------------
 
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub(crate) fn info_plist(id: &str, exe: &str, version: &str) -> String {
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -789,6 +918,7 @@ pub(crate) mod tests {
     }
 
     /// A zip of `Oto.app` with the given Info.plist.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub(crate) fn app_zip(plist: &str) -> Vec<u8> {
         let mut buf = std::io::Cursor::new(Vec::new());
         {
@@ -804,11 +934,13 @@ pub(crate) mod tests {
     }
 
     /// Minimal stored-only ZIP writer (tests only; oto-app does not link a zip writer).
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     struct ZipW<'a> {
         out: &'a mut std::io::Cursor<Vec<u8>>,
         central: Vec<u8>,
         n: u16,
     }
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     fn zip_writer(out: &mut std::io::Cursor<Vec<u8>>) -> ZipW<'_> {
         ZipW {
             out,
@@ -816,6 +948,7 @@ pub(crate) mod tests {
             n: 0,
         }
     }
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     fn crc32(data: &[u8]) -> u32 {
         let mut c = !0u32;
         for &b in data {
@@ -830,6 +963,7 @@ pub(crate) mod tests {
         }
         !c
     }
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     impl ZipW<'_> {
         fn entry(&mut self, name: &str, data: &[u8], mode: u32) {
             let off = self.out.get_ref().len() as u32;
@@ -910,12 +1044,17 @@ pub(crate) mod tests {
         }
     }
 
-    fn info_for(zip: &[u8], version: &str) -> UpdateInfo {
+    fn info_for(asset: &[u8], version: &str) -> UpdateInfo {
         let sha = {
             use sha2_like::digest;
-            digest(zip)
+            digest(asset)
         };
-        update_info(&manifest(version, &sha, zip.len() as u64, "12.0")).unwrap()
+        let min_os = if cfg!(target_os = "linux") {
+            "2.39"
+        } else {
+            "12.0"
+        };
+        update_info(&manifest(version, &sha, asset.len() as u64, min_os)).unwrap()
     }
 
     /// SHA-256 through oto-sign's file hasher.
@@ -959,6 +1098,7 @@ pub(crate) mod tests {
         r
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn downloads_extracts_and_verifies() {
         let tmp = Tmp::new("dl");
@@ -999,6 +1139,7 @@ pub(crate) mod tests {
             .collect()
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_tampered_archive_or_bundle_is_refused_and_cleaned_up() {
         let tmp = Tmp::new("bad");
@@ -1068,6 +1209,7 @@ pub(crate) mod tests {
         assert!(download(&t, &old, &FakeChecks::default(), &cache).is_err());
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn cancelling_stops_the_download() {
         let tmp = Tmp::new("cancel");
@@ -1089,6 +1231,7 @@ pub(crate) mod tests {
         assert_eq!(e, crate::updater::http::CANCELLED);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn cancelling_during_verification_stops_before_extract_and_checks() {
         struct PanicChecks;
@@ -1131,6 +1274,7 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_tampered_archive_fails_digest_before_zip_parsing() {
         let tmp = Tmp::new("digest-first");
@@ -1146,6 +1290,7 @@ pub(crate) mod tests {
         assert!(!e.contains("readable ZIP"), "{e}");
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_failing_download_does_not_delete_a_sibling_download() {
         let tmp = Tmp::new("sibling");
@@ -1188,10 +1333,14 @@ pub(crate) mod tests {
     fn reclaim_removes_abandoned_crash_dirs_without_touching_live_downloads() {
         let tmp = Tmp::new("reclaim");
         let cache = tmp.0.join("updates");
-        let zip = app_zip(&info_plist("dev.oto.app", "oto-app", "0.9.0"));
-        let info = info_for(&zip, "0.9.0");
+        // This platform's asset: an `Oto.app` zip, or an AppImage.
+        #[cfg(not(target_os = "linux"))]
+        let body = app_zip(&info_plist("dev.oto.app", "oto-app", "0.9.0"));
+        #[cfg(target_os = "linux")]
+        let body = fake_appimage(b"0.9.0");
+        let info = info_for(&body, "0.9.0");
         let t = FakeTransport::default();
-        t.serve(&info.asset_url, zip);
+        t.serve(&info.asset_url, body);
 
         // Simulate a crashed process that left an unlocked work dir behind.
         let crashed = cache.join("work-crashed1");
@@ -1201,11 +1350,11 @@ pub(crate) mod tests {
         // A live download reclaims the crash leftover while keeping its own locked dir.
         let live = download(&t, &info, &FakeChecks::default(), &cache).unwrap();
         assert!(!crashed.exists(), "unlocked crash leftover was reclaimed");
-        assert!(live.cached_app_path.is_dir());
+        assert!(live.cached_app_path.exists());
 
         // Reclaiming again while `live` holds its lock leaves `live` intact.
         reclaim_abandoned_work_dirs(&cache);
-        assert!(live.cached_app_path.is_dir());
+        assert!(live.cached_app_path.exists());
 
         // Dropping `live` cleans up its work dir and lock file completely.
         drop(live);
@@ -1261,6 +1410,7 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn bundle_info_rules() {
         let tmp = Tmp::new("plist");
@@ -1288,5 +1438,132 @@ pub(crate) mod tests {
     fn reads_the_os_version() {
         let v = current_os_version().unwrap();
         assert!(v.major >= 11, "{v}");
+    }
+
+    #[test]
+    fn glibc_versions_parse() {
+        let v = |s: &str| parse_glibc_version(s).map(|v| v.to_string());
+        assert_eq!(v("2.39").as_deref(), Some("2.39.0"));
+        assert_eq!(v("2.40.9000").as_deref(), Some("2.40.9000"));
+        assert_eq!(v(" 2.41 ").as_deref(), Some("2.41.0"));
+        assert_eq!(v("2"), None);
+        assert_eq!(v("x.y"), None);
+        assert!(parse_glibc_version("2.39").unwrap() >= "2.39".parse().unwrap());
+        assert!(parse_glibc_version("2.38").unwrap() < "2.39".parse().unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reads_the_glibc_version_on_linux() {
+        let v = current_os_version().unwrap();
+        assert_eq!(v.major, 2);
+        assert!(v.minor >= 17, "{v}");
+    }
+
+    /// A tiny file with the ELF and AppImage type-2 magic (enough for the verifier).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn fake_appimage(tag: &[u8]) -> Vec<u8> {
+        let mut b = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0, b'A', b'I', 2];
+        b.resize(64, 0);
+        b.extend_from_slice(tag);
+        b
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_offers_the_appimage_and_checks_glibc() {
+        let t = FakeTransport::default();
+        let m = manifest("0.9.0", &"ab".repeat(32), 1000, "2.39");
+        assert!(m.platforms.contains_key("linux-x86_64-appimage"));
+        serve(&t, signed(&m, &[("a", &KEY_A)]));
+        let k = [trusted("a", &KEY_A)];
+        assert_eq!(
+            check(&t, "0.8.0", "2.38", &k).unwrap(),
+            CheckOutcome::IncompatibleOs {
+                version: "0.9.0".into(),
+                min_os: "2.39".into()
+            }
+        );
+        let CheckOutcome::Available(info) = check(&t, "0.8.0", "2.39", &k).unwrap() else {
+            panic!()
+        };
+        assert!(info.asset_url.ends_with("-linux-x86_64.AppImage"));
+        assert_eq!((info.driver_version, info.min_driver_version), (0, 0));
+        // A mixed macOS + Linux manifest (one schema-1 file for every client) still offers ours.
+        let mut mixed = m.clone();
+        mixed.platforms.insert(
+            oto_sign::manifest::PLATFORM_MACOS.into(),
+            oto_sign::PlatformAsset {
+                url: format!("{}Oto-0.9.0-macos.zip", asset_url_prefix(REPO, "0.9.0")),
+                sha256: "cd".repeat(32),
+                size: 5,
+                min_os: "12.0".into(),
+            },
+        );
+        serve(&t, signed(&mixed, &[("a", &KEY_A)]));
+        let CheckOutcome::Available(info) = check(&t, "0.8.0", "2.40", &k).unwrap() else {
+            panic!()
+        };
+        assert_eq!(info.sha256, "ab".repeat(32));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_downloads_and_verifies_the_appimage() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = Tmp::new("dl-appimage");
+        let cache = tmp.0.join("updates");
+        let img = fake_appimage(b"v0.9.0");
+        let info = info_for(&img, "0.9.0");
+        let t = FakeTransport::default();
+        t.serve(&info.asset_url, img.clone());
+        let staged = download(&t, &info, &FakeChecks::default(), &cache).unwrap();
+        assert_eq!(std::fs::read(&staged.cached_app_path).unwrap(), img);
+        let mode = std::fs::metadata(&staged.cached_app_path)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755);
+        let mode = std::fs::metadata(&staged.cache_dir)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let dir = staged.cache_dir.clone();
+        drop(staged);
+        assert!(!dir.exists());
+
+        // Same size, other bytes: refused on SHA-256, nothing left behind.
+        let mut bad = img.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        t.serve(&info.asset_url, bad);
+        let e = download(&t, &info, &FakeChecks::default(), &cache).unwrap_err();
+        assert!(e.contains("SHA-256"), "{e}");
+        assert!(
+            work_entries(&cache).is_empty(),
+            "{:?}",
+            work_entries(&cache)
+        );
+        // Right digest, but not an AppImage at all: refused on the magic.
+        let not_elf = vec![0u8; 80];
+        let info2 = info_for(&not_elf, "0.9.0");
+        t.serve(&info2.asset_url, not_elf);
+        let e = download(&t, &info2, &FakeChecks::default(), &cache).unwrap_err();
+        assert!(e.contains("ELF"), "{e}");
+        // Cancelled: nothing downloaded or left.
+        t.serve(&info.asset_url, img);
+        let e = download_and_verify_in(
+            &t,
+            &info,
+            "0.8.0",
+            &cache,
+            &cache,
+            &FakeChecks::default(),
+            &AtomicBool::new(true),
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(e, crate::updater::http::CANCELLED);
+        assert!(work_entries(&cache).is_empty());
     }
 }

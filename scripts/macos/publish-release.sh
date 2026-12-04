@@ -1,13 +1,18 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
-# The `publish` job of .github/workflows/macos-release.yml. Runs under the global
+# The `publish` job of .github/workflows/release.yml. Runs under the global
 # `oto-release-publish` concurrency lock, on Linux, with the `release` environment's secrets.
-# See packaging/macos/README.md, "Releasing from CI".
+# See packaging/macos/README.md, "Releasing from CI", and packaging/linux/README.md.
 #
 #   TAG                     vX.Y.Z
 #   SHA                     the commit validate-tag verified the tag points to
 #   DMG_RESULT              result of the `dmg` job (success / skipped / ...)
 #   ARTIFACTS               directory holding the `dmg` job's artifact (draft releases only)
+#   HAS_LINUX               true if the tag ships Linux packages (its tree has scripts/linux/),
+#                           false (the default) for macOS-only releases, e.g. historical tags
+#   LINUX_RESULT            result of the `linux` job (success / skipped / ...)
+#   LINUX_ARTIFACTS         directory holding the `linux` job's artifact (draft releases with
+#                           HAS_LINUX=true only)
 #   OTO_SIGN                  path to a built oto-sign
 #   OTO_UPDATE_SIGNING_KEY    <key_id>:<base64 seed>[,...] (required for drafts; optional on re-runs)
 #   OTO_UPDATE_VERIFY_PUBKEYS <key_id>:<base64 pub>[,...] (optional; used to verify published releases,
@@ -15,6 +20,11 @@
 #   HOMEBREW_TAP_TOKEN        token that can push to $HOMEBREW_TAP (optional; no tap update without)
 #   HOMEBREW_TAP            owner/name of the tap (default deepso7/homebrew-oto)
 #   GITHUB_REPOSITORY, GH_TOKEN  as set by Actions
+#
+# With HAS_LINUX=true the release also carries the .deb, the AppImage and the .tar.gz (each
+# with a .sha256), and update.json lists the AppImage as linux-x86_64-appimage next to
+# macos-universal: the macOS manifest and the Linux fragment are merged with
+# `oto-sign merge-payload` before signing.
 #
 # If the release is still a draft: signs update-payload.json into update.json, uploads all
 # assets, verifies them through the API, publishes (marked latest only if it is the newest
@@ -31,6 +41,12 @@ VERSION="${TAG#v}"
 DMG="Oto-$VERSION.dmg"
 ZIP="Oto-$VERSION-macos.zip"
 ASSETS=("$DMG" "$DMG.sha256" "$ZIP" "$ZIP.sha256" update.json)
+HAS_LINUX="${HAS_LINUX:-false}"
+DEB="oto_${VERSION}_amd64.deb"
+APPIMAGE="Oto-$VERSION-linux-x86_64.AppImage"
+TARBALL="oto-$VERSION-linux-x86_64.tar.gz"
+LINUX_FILES=("$DEB" "$DEB.sha256" "$APPIMAGE" "$APPIMAGE.sha256" "$TARBALL" "$TARBALL.sha256")
+LINUX_PLATFORM=linux-x86_64-appimage
 
 die() {
     echo "::error::$*" >&2
@@ -38,6 +54,11 @@ die() {
 }
 
 [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "tag '$TAG' is not vX.Y.Z"
+case "$HAS_LINUX" in
+    true) ASSETS+=("${LINUX_FILES[@]}") ;;
+    false) ;;
+    *) die "HAS_LINUX is '$HAS_LINUX', want true or false" ;;
+esac
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -70,20 +91,40 @@ if [ "$IS_DRAFT" = true ]; then
     [ -n "${OTO_UPDATE_SIGNING_KEY:-}" ] ||
         die "OTO_UPDATE_SIGNING_KEY is not set in the release environment"
     [ "${DMG_RESULT:-}" = success ] ||
-        die "$TAG is still a draft but the build job did not succeed (${DMG_RESULT:-unknown}); re-run: gh workflow run macos-release.yml --ref main -f tag=$TAG"
+        die "$TAG is still a draft but the build job did not succeed (${DMG_RESULT:-unknown}); re-run: gh workflow run release.yml --ref main -f tag=$TAG"
     : "${ARTIFACTS:?}"
     for f in "$DMG" "$DMG.sha256" "$ZIP" "$ZIP.sha256" update-payload.json; do
         [ -f "$ARTIFACTS/$f" ] || die "the build artifact has no $f"
         cp "$ARTIFACTS/$f" "$LOCAL/$f"
     done
-    "$OTO_SIGN" sign --payload "$LOCAL/update-payload.json" --out "$LOCAL/update.json"
+    PAYLOAD="$LOCAL/update-payload.json"
+    if [ "$HAS_LINUX" = true ]; then
+        [ "${LINUX_RESULT:-}" = success ] ||
+            die "$TAG is still a draft but the Linux build did not succeed (${LINUX_RESULT:-unknown}); re-run: gh workflow run release.yml --ref main -f tag=$TAG"
+        : "${LINUX_ARTIFACTS:?}"
+        for f in "${LINUX_FILES[@]}" update-payload-linux.json; do
+            [ -f "$LINUX_ARTIFACTS/$f" ] || die "the Linux build artifact has no $f"
+            cp "$LINUX_ARTIFACTS/$f" "$LOCAL/$f"
+        done
+        # Artifacts don't keep file modes; the AppImage ships (and is verified) as 0755.
+        chmod 0755 "$LOCAL/$APPIMAGE"
+        # Refuses differing version/tag/URLs and duplicate platforms; macOS's driver revisions win.
+        "$OTO_SIGN" merge-payload --fragment "$LOCAL/update-payload.json" \
+            --fragment "$LOCAL/update-payload-linux.json" --repo "$REPO" \
+            --out "$WORK/update-payload-merged.json" > /dev/null
+        rm "$LOCAL/update-payload-linux.json"
+        PAYLOAD="$WORK/update-payload-merged.json"
+    fi
+    "$OTO_SIGN" sign --payload "$PAYLOAD" --out "$LOCAL/update.json"
     rm "$LOCAL/update-payload.json"
 else
     [ "$IS_DRAFT" = false ] || die "unexpected isDraft '$IS_DRAFT'"
     echo "$TAG is already published: verifying its assets, uploading nothing."
-    gh release download "$TAG" --repo "$REPO" --dir "$LOCAL" \
-        --pattern "$DMG" --pattern "$DMG.sha256" --pattern "$ZIP" --pattern "$ZIP.sha256" --pattern update.json ||
+    PATTERNS=()
+    for f in "${ASSETS[@]}"; do PATTERNS+=(--pattern "$f"); done
+    gh release download "$TAG" --repo "$REPO" --dir "$LOCAL" "${PATTERNS[@]}" ||
         die "couldn't download the published assets of $TAG"
+    [ "$HAS_LINUX" != true ] || chmod 0755 "$LOCAL/$APPIMAGE"
 fi
 
 # --- Content checks: checksums, envelope signature, and manifest agree with the files. ---
@@ -117,6 +158,23 @@ jq -e --arg v "$VERSION" --arg sha "$ZIP_SHA" --argjson size "$(size "$LOCAL/$ZI
     '.version == $v and .platforms["macos-universal"].sha256 == $sha
      and .platforms["macos-universal"].size == $size and .platforms["macos-universal"].url == $url' \
     "$WORK/manifest.json" > /dev/null || die "update.json's manifest does not describe $ZIP for $TAG"
+if [ "$HAS_LINUX" = true ]; then
+    for f in "$DEB" "$APPIMAGE" "$TARBALL"; do
+        [ "$(cut -d ' ' -f 1 < "$LOCAL/$f.sha256")" = "$(sha256 "$LOCAL/$f")" ] || die "$f.sha256 does not match $f"
+    done
+    APPIMAGE_SHA="$(sha256 "$LOCAL/$APPIMAGE")"
+    # The updater's own AppImage check (regular file, size, ELF + AI\x02 magic, SHA-256).
+    "$OTO_SIGN" verify-appimage --appimage "$LOCAL/$APPIMAGE" --expected-sha256 "$APPIMAGE_SHA" \
+        --expected-size "$(size "$LOCAL/$APPIMAGE")" > /dev/null || die "$APPIMAGE fails the updater's checks"
+    jq -e --arg p "$LINUX_PLATFORM" --arg sha "$APPIMAGE_SHA" --argjson size "$(size "$LOCAL/$APPIMAGE")" \
+        --arg url "https://github.com/$REPO/releases/download/$TAG/$APPIMAGE" \
+        '.platforms[$p].sha256 == $sha and .platforms[$p].size == $size and .platforms[$p].url == $url' \
+        "$WORK/manifest.json" > /dev/null || die "update.json's manifest does not describe $APPIMAGE for $TAG"
+else
+    # A macOS-only release must not advertise a Linux update it doesn't carry.
+    jq -e --arg p "$LINUX_PLATFORM" '.platforms | has($p) | not' "$WORK/manifest.json" > /dev/null ||
+        die "update.json lists $LINUX_PLATFORM but HAS_LINUX is false"
+fi
 
 # --- Upload (drafts only; --clobber so a re-run replaces a half-finished upload). ---
 if [ "$IS_DRAFT" = true ]; then
@@ -196,5 +254,5 @@ grep -q '@' <<< "$(grep -E '^[[:space:]]*(version|sha256) ' "$CASK")" && die "un
 git -C "$TAP" add Casks/oto.rb
 git -C "$TAP" -c user.name="oto-release" -c user.email="oto-release@users.noreply.github.com" \
     commit --quiet -m "oto $VERSION"
-git -C "$TAP" push --quiet origin HEAD || die "couldn't push to $HOMEBREW_TAP; re-run: gh workflow run macos-release.yml --ref main -f tag=$TAG"
+git -C "$TAP" push --quiet origin HEAD || die "couldn't push to $HOMEBREW_TAP; re-run: gh workflow run release.yml --ref main -f tag=$TAG"
 echo "Updated $HOMEBREW_TAP to $VERSION (${TAP_VERSION:-new cask} → $VERSION)"

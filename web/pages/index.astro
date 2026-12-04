@@ -2,11 +2,18 @@
 import PageLayout from "blume/components/layout/PageLayout.astro";
 import data from "blume:data";
 import { withCustomPageActions } from "../lib/navigation.ts";
+import {
+  BREW_INSTALL,
+  LINUX_APPIMAGE,
+  LINUX_DEB,
+  LINUX_TARBALL,
+  MAC_DMG,
+  RELEASES,
+  REPO,
+  VERSION,
+} from "../lib/release.ts";
 
 const { config } = data;
-
-const RELEASES = "https://github.com/deepso7/oto/releases/latest";
-const REPO = "https://github.com/deepso7/oto";
 
 // Hero signal-flow bars. Raw: ragged, uneven and faint (the room). Clean: an
 // even, steady speech envelope. Deterministic so every build renders the same.
@@ -105,6 +112,31 @@ const cliHtml = cli
   .map((line) => `<span class="select-none text-muted-foreground" aria-hidden="true">$ </span>${line.replace(/&/g, "&amp;").replace(/</g, "&lt;")}`)
   .join("\n");
 
+// Every download, per OS. The hero and closing buttons show the visitor's OS (see the script at
+// the bottom); this list always shows everything.
+const downloads = [
+  {
+    os: "mac",
+    name: "macOS",
+    floor: "macOS 12+ · Apple silicon & Intel",
+    items: [
+      { label: "Disk image", file: MAC_DMG.file, href: MAC_DMG.href, note: "Signed and notarized. Updates itself." },
+    ],
+    command: BREW_INSTALL,
+  },
+  {
+    os: "linux",
+    name: "Linux",
+    floor: "x86_64 · PipeWire 1.0+ · Ubuntu 24.04+, Fedora 40+, Debian 13+",
+    items: [
+      { label: "Debian / Ubuntu", file: LINUX_DEB.file, href: LINUX_DEB.href, note: "Install with apt. Updates through your package manager." },
+      { label: "AppImage", file: LINUX_APPIMAGE.file, href: LINUX_APPIMAGE.href, note: "Any distro. Needs FUSE 3. Updates itself." },
+      { label: "Tarball", file: LINUX_TARBALL.file, href: LINUX_TARBALL.href, note: "Manual installs, AUR and Nix packagers." },
+    ],
+    command: `sudo apt install ./${LINUX_DEB.file}`,
+  },
+];
+
 const eyebrow = "font-mono text-xs font-medium uppercase tracking-[0.14em] text-accent";
 const h2 = "mt-3 font-display text-3xl font-semibold tracking-[-0.03em] text-balance sm:text-4xl";
 const intro = "mt-4 max-w-2xl text-base leading-relaxed text-muted-foreground sm:text-lg text-pretty";
@@ -133,7 +165,7 @@ const textLink =
   page={{
     title: "Oto — Your microphone, minus the room.",
     description:
-      'A realtime, local, open-source noise-cancelling virtual microphone for macOS. Pick "Oto Microphone" in any app and get clean, studio-shaped speech.',
+      'A realtime, local, open-source noise-cancelling virtual microphone for macOS and Linux. Pick "Oto Microphone" in any app and get clean, studio-shaped speech.',
     route: "/",
   }}
 >
@@ -149,7 +181,7 @@ const textLink =
             class="inline-block rounded-xl border border-border bg-background/70 px-3 py-1 font-mono text-[11px] leading-relaxed tabular-nums text-muted-foreground backdrop-blur sm:rounded-full sm:text-xs"
           >
             <span class="me-2 inline-block size-1.5 -translate-y-px rounded-full bg-accent align-middle" aria-hidden="true"></span>
-            v0.0.7 · macOS 12+ · Open source (MIT / Apache-2.0)
+            v{VERSION} · macOS 12+ · Linux (PipeWire) · Open source (MIT / Apache-2.0)
           </p>
           <h1
             class="mt-6 font-display text-[2.6rem] leading-[1.02] font-semibold tracking-[-0.045em] text-balance sm:text-6xl lg:text-[4.1rem]"
@@ -161,11 +193,17 @@ const textLink =
             "Oto Microphone" in Zoom, Meet, Discord, OBS, Audacity, or Firefox—and leave background noise behind.
           </p>
           <div class="mt-8 flex flex-wrap items-center gap-3">
-            <a class={btnPrimary} href={RELEASES}>
+            <a class={btnPrimary} href={MAC_DMG.href} data-os="mac">
               <svg viewBox="0 0 16 16" class="size-4" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
                 <path d="M8 2.5v7.5M4.75 7 8 10.25 11.25 7M3 13h10" stroke-linecap="round" stroke-linejoin="round"></path>
               </svg>
               Download for macOS
+            </a>
+            <a class={btnPrimary} href="#download" data-os="linux" hidden>
+              <svg viewBox="0 0 16 16" class="size-4" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                <path d="M8 2.5v7.5M4.75 7 8 10.25 11.25 7M3 13h10" stroke-linecap="round" stroke-linejoin="round"></path>
+              </svg>
+              Download for Linux
             </a>
             <a class={btnSecondary} href="/demo">Try in browser</a>
             <a class:list={[textLink, "px-1"]} href="/docs">Read the docs →</a>
@@ -559,18 +597,64 @@ const textLink =
       </div>
     </section>
 
-    {/* ───────────────────────────── 7. Closing CTA ───────────────────────────── */}
+    {/* ───────────────────────────── 7. Download ───────────────────────────── */}
+    <section id="download" class="mx-auto max-w-6xl scroll-mt-20 px-5 py-20 sm:px-8 sm:py-28" aria-labelledby="download-heading">
+      <p class={eyebrow}>Download · v{VERSION}</p>
+      <h2 id="download-heading" class={h2}>Get Oto for your machine.</h2>
+      <p class={intro}>
+        On macOS, Oto installs a signed Core Audio driver on first launch. On Linux it adds "Oto Microphone" to
+        PipeWire from its own process: nothing to install as root, no driver, no config files.
+      </p>
+      <div class="mt-12 grid gap-4 lg:grid-cols-2">
+        {
+          downloads.map((platform) => (
+            <article class="flex min-w-0 flex-col rounded-blume border border-border bg-background p-6 sm:p-8" data-platform={platform.os}>
+              <div class="flex flex-wrap items-center justify-between gap-3">
+                <h3 class="font-display text-xl font-semibold tracking-[-0.02em]">{platform.name}</h3>
+                <span class="badge is-yours" hidden>Your system</span>
+              </div>
+              <p class="mt-2 font-mono text-xs text-muted-foreground">{platform.floor}</p>
+              <ul class="mt-6 divide-y divide-border border-y border-border">
+                {
+                  platform.items.map((item) => (
+                    <li class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-3.5">
+                      <div class="min-w-0">
+                        <p class="text-sm font-medium">{item.label}</p>
+                        <p class="mt-0.5 text-xs leading-relaxed text-muted-foreground">{item.note}</p>
+                      </div>
+                      <a class={textLink} href={item.href}>
+                        <span class="font-mono text-xs break-all">{item.file}</span>
+                      </a>
+                    </li>
+                  ))
+                }
+              </ul>
+              <div class="terminal mt-6 min-w-0 overflow-hidden rounded-blume border border-border">
+                <pre class="overflow-x-auto px-4 py-3 font-mono text-[12.5px] leading-[1.75]"><code><span class="select-none text-muted-foreground" aria-hidden="true">$ </span>{platform.command}</code></pre>
+              </div>
+            </article>
+          ))
+        }
+      </div>
+      <p class="mt-5 flex flex-wrap gap-x-6 gap-y-2">
+        <a class={textLink} href="/docs/installation">Installation guide →</a>
+        <a class={textLink} href={RELEASES}>All release files and checksums →</a>
+      </p>
+    </section>
+
+    {/* ───────────────────────────── 8. Closing CTA ───────────────────────────── */}
     <section class="closing relative overflow-hidden" aria-labelledby="closing-heading">
       <div class="relative mx-auto flex max-w-3xl flex-col items-center px-5 py-24 text-center sm:px-8 sm:py-32">
         <img src="/oto-icon.svg" alt="" width="76" height="76" class="size-[76px]" decoding="async" />
         <p class:list={[eyebrow, "mt-8"]}>Free and open source</p>
         <h2 id="closing-heading" class={h2}>Your voice never leaves your machine.</h2>
         <p class:list={[intro, "mx-auto"]}>
-          No accounts, no subscriptions, no cloud inference, and no telemetry. Signed and notarized for macOS 12+
-          today—with native Linux PipeWire support coming next.
+          No accounts, no subscriptions, no cloud inference, and no telemetry. Signed and notarized for macOS 12+,
+          and native on Linux through PipeWire—no driver, no root.
         </p>
         <div class="mt-9 flex flex-wrap items-center justify-center gap-3">
-          <a class={btnPrimary} href={RELEASES}>Download for macOS (v0.0.7)</a>
+          <a class={btnPrimary} href={MAC_DMG.href} data-os="mac">Download for macOS (v{VERSION})</a>
+          <a class={btnPrimary} href="#download" data-os="linux" hidden>Download for Linux (v{VERSION})</a>
           <a class={btnSecondary} href="/docs">Read the documentation</a>
           <a class={btnSecondary} href={REPO}>
             <svg viewBox="0 0 16 16" class="size-4" fill="currentColor" aria-hidden="true">
@@ -584,11 +668,34 @@ const textLink =
   </div>
 </PageLayout>
 
+<script>
+  // Show the download button for the visitor's OS. Without JavaScript (or on any other OS) the
+  // macOS button stays and the Download section lists everything.
+  type UAData = { platform?: string };
+  const ua = navigator as Navigator & { userAgentData?: UAData };
+  const platform = `${ua.userAgentData?.platform ?? ""} ${navigator.platform} ${navigator.userAgent}`;
+  const isLinux = /linux/i.test(platform) && !/android|cros/i.test(platform);
+  const isMac = /mac/i.test(platform) && !/iphone|ipad/i.test(platform);
+  if (isLinux) {
+    document.querySelectorAll<HTMLElement>('a[data-os="mac"]').forEach((el) => (el.hidden = true));
+    document.querySelectorAll<HTMLElement>('a[data-os="linux"]').forEach((el) => (el.hidden = false));
+  }
+  const yours = isLinux ? "linux" : isMac ? "mac" : null;
+  if (yours) {
+    document.querySelector<HTMLElement>(`[data-platform="${yours}"] .is-yours`)?.removeAttribute("hidden");
+  }
+</script>
+
 <style>
   /* ── Brand constants (from crates/oto-app/src/view.rs) ── */
   .oto-landing {
     --oto-blue-1: #4392f7;
     --oto-blue-2: #285cc2;
+  }
+
+  /* Utilities like `inline-flex` would otherwise beat the `hidden` attribute (OS-aware buttons). */
+  :global(.oto-landing [hidden]) {
+    display: none !important;
   }
 
   .btn-primary {

@@ -31,7 +31,7 @@ changelog_path = "./CHANGELOG.md"
 name = "oto-app"
 git_tag_enable = true
 git_release_enable = true
-# The release starts as a draft; macos-release.yml attaches the DMG, the update zip and the
+# The release starts as a draft; release.yml attaches the DMG, the update zip and the
 # signed update.json, verifies them, and only then publishes it (so /releases/latest never
 # points at a release without its assets).
 git_release_draft = true

@@ -1,4 +1,4 @@
-//! Placeholder for platforms without a backend yet (Linux: PipeWire backend is TODO).
+//! Placeholder for platforms without a backend (neither macOS nor Linux).
 //! Keeps the crate building and its portable tests running everywhere.
 
 use std::sync::Arc;
@@ -64,6 +64,23 @@ pub fn any_audio_active_checked() -> Result<bool, String> {
 }
 pub fn set_default_input(_uid: &str) -> Result<(), String> {
     Err(UNSUPPORTED.into())
+}
+pub(crate) fn configured_default() -> Result<crate::state::RestoreValue, String> {
+    Ok(crate::state::RestoreValue::Unset)
+}
+pub(crate) fn set_configured_default(_v: &crate::state::RestoreValue) -> Result<(), String> {
+    Err(UNSUPPORTED.into())
+}
+pub(crate) fn configured_default_within(
+    _t: std::time::Duration,
+) -> Result<crate::state::RestoreValue, String> {
+    configured_default()
+}
+pub(crate) fn set_configured_default_within(
+    v: &crate::state::RestoreValue,
+    _t: std::time::Duration,
+) -> Result<(), String> {
+    set_configured_default(v)
 }
 pub fn device_status(_uid: &str, _input: bool) -> Option<crate::DeviceStatus> {
     None

@@ -37,6 +37,9 @@ pub struct LatencyReport {
     /// burst only if its detection window was still open when recording stopped.
     pub expected_bursts: u64,
     pub stats: Stats,
+    /// The model the run's tier asks for. [`Stats::model`] is what actually ran: they differ
+    /// after a model fallback (or `None` when no model was reported).
+    pub requested_model: crate::dsp::Model,
     /// Errors the engine reported during the run.
     pub errors: Vec<String>,
     /// Model fallbacks the engine reported during the run, as `requested → effective: reason`.
@@ -45,6 +48,9 @@ pub struct LatencyReport {
 
 /// The share of injected bursts a run must detect to count, see [`LatencyReport::check`].
 pub const MIN_DETECTED: f64 = 0.8;
+/// Linux gates for an Oto-1 Clean run (plan 0005): both enforced by [`LatencyReport::check`].
+pub const LINUX_CLEAN_MAX_MEDIAN_MS: f64 = 42.0;
+pub const LINUX_CLEAN_MAX_P95_MS: f64 = 45.0;
 
 impl LatencyReport {
     /// (min, median, max) in ms, if anything was measured.
@@ -91,8 +97,16 @@ impl LatencyReport {
 
     /// Fails unless at least [`MIN_DETECTED`] of the [`expected`](Self::expected) bursts were
     /// detected. Fewer usually means the denoiser suppressed the tone (measure with denoising
-    /// bypassed) or the path is dropping audio, and the figures would not be trustworthy.
+    /// bypassed) or the path is dropping audio, and the figures would not be trustworthy. On
+    /// Linux an Oto-1 Clean run (requested or reported) must also run Oto-1 Clean (no fallback),
+    /// detect at least 95% of the expected bursts (the missed ones could all be slow, so fewer
+    /// cannot prove the p95), and meet [`LINUX_CLEAN_MAX_MEDIAN_MS`] and
+    /// [`LINUX_CLEAN_MAX_P95_MS`].
     pub fn check(&self) -> Result<(), String> {
+        self.check_on(cfg!(target_os = "linux"))
+    }
+
+    fn check_on(&self, linux: bool) -> Result<(), String> {
         let expected = self.expected();
         let detected = self.measurements_ms.len() as u64;
         let what = self.stimulus.name();
@@ -110,6 +124,33 @@ impl LatencyReport {
                 "detected only {detected} of {expected} {what} bursts (need {:.0}%); the \
                  denoiser may be suppressing them ({hint}) or audio is being lost",
                 MIN_DETECTED * 100.0
+            ));
+        }
+        let clean = crate::dsp::Model::Oto1Clean;
+        if !linux || (self.requested_model != clean && self.stats.model != Some(clean)) {
+            return Ok(());
+        }
+        if self.stats.model != Some(clean) {
+            return Err(format!(
+                "Oto-1 Clean was requested but {} ran, so the Oto-1 Clean latency gates \
+                 cannot be checked",
+                self.stats.model.map_or("no model", |m| m.name())
+            ));
+        }
+        let needed = (0.95 * expected as f64).ceil() as u64;
+        if detected < needed {
+            return Err(format!(
+                "detected only {detected} of {expected} {what} bursts; the Oto-1 Clean p95 \
+                 gate ({LINUX_CLEAN_MAX_P95_MS} ms) needs at least {needed}, since the missed \
+                 bursts could all be slower"
+            ));
+        }
+        if let (Some((_, median, _)), Some(p95)) = (self.summary(), self.p95_ms())
+            && (median > LINUX_CLEAN_MAX_MEDIAN_MS || p95 > LINUX_CLEAN_MAX_P95_MS)
+        {
+            return Err(format!(
+                "latency {median:.1} ms median / {p95:.1} ms p95 is over the Oto-1 Clean gates \
+                 ({LINUX_CLEAN_MAX_MEDIAN_MS} ms median, {LINUX_CLEAN_MAX_P95_MS} ms p95)"
             ));
         }
         Ok(())
@@ -159,7 +200,7 @@ pub fn measure(
 }
 
 /// Run the engine for `seconds` with `stimulus` bursts in place of the mic signal and measure
-/// each burst's trip to Oto Microphone. Needs the driver.
+/// each burst's trip to Oto Microphone. Needs the driver (macOS) or PipeWire (Linux).
 pub fn measure_with_stimulus(
     settings: Settings,
     mut opts: EngineOptions,
@@ -167,8 +208,18 @@ pub fn measure_with_stimulus(
     stimulus: Stimulus,
 ) -> Result<LatencyReport, String> {
     let uids = opts.uids();
+    let requested_model = crate::control::model_for(settings.tier);
     if !matches!(sys::driver_status(&uids), crate::DriverStatus::Loaded(_)) {
-        return Err("Oto driver is not installed (Oto Microphone / Oto Sink not found)".into());
+        return Err(if cfg!(target_os = "linux") {
+            "PipeWire is not running (or older than 1.0)".into()
+        } else {
+            "Oto driver is not installed (Oto Microphone / Oto Sink not found)".into()
+        });
+    }
+    if cfg!(target_os = "linux") {
+        // The recorder below is an ordinary client, but run regardless of client detection
+        // (as `oto bench --live` does), so the measurement never depends on it.
+        opts.force_clients_active = true;
     }
     let period_s = stimulus.period_s();
     let window_ns = (period_s * 0.8 * 1e9) as u64;
@@ -176,10 +227,20 @@ pub fn measure_with_stimulus(
     opts.probe = Some(probe.clone());
     let engine = Engine::start_with(settings, opts)?;
 
-    let rate = sys::device_status(&uids.mic, true)
-        .map(|d| d.sample_rate)
-        .filter(|r| *r > 0.0)
-        .ok_or("cannot read Oto Microphone's sample rate")?;
+    // On Linux Oto Microphone appears once the engine's connection has its first snapshot.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let rate = loop {
+        let r = sys::device_status(&uids.mic, true)
+            .map(|d| d.sample_rate)
+            .filter(|r| *r > 0.0);
+        match r {
+            Some(r) => break r,
+            None if Instant::now() < deadline && cfg!(target_os = "linux") => {
+                std::thread::sleep(Duration::from_millis(50))
+            }
+            None => return Err("cannot read Oto Microphone's sample rate".into()),
+        }
+    };
     let (mut prod, mut cons) = rtrb::RingBuffer::<(u64, f64)>::new(1024);
     let p = probe.clone();
     let last_recorded_ns = Arc::new(AtomicU64::new(0));
@@ -264,6 +325,7 @@ pub fn measure_with_stimulus(
         injections,
         expected_bursts,
         stats,
+        requested_model,
         errors,
         notices,
     })
@@ -280,6 +342,7 @@ mod tests {
             injections,
             expected_bursts,
             stats: Stats::default(),
+            requested_model: crate::dsp::Model::Oto1LiteClean,
             errors: Vec::new(),
             notices: Vec::new(),
         }
@@ -298,6 +361,67 @@ mod tests {
         let e = report(21, 20, 15).check().unwrap_err();
         assert!(e.contains("15 of 20"), "{e}");
         assert!(report(21, 20, 0).check().is_err());
+    }
+
+    #[test]
+    fn linux_clean_runs_must_meet_the_latency_gates() {
+        let clean = |ms: &[f64]| {
+            let mut r = report(21, 20, 0);
+            r.measurements_ms = ms.to_vec();
+            r.stats.model = Some(crate::dsp::Model::Oto1Clean);
+            r.requested_model = crate::dsp::Model::Oto1Clean;
+            r
+        };
+        let at_gates = [&[42.0; 18][..], &[45.0; 2]].concat();
+        assert_eq!(clean(&at_gates).check_on(true), Ok(()));
+        // Median over 42 ms.
+        let e = clean(&[42.5; 20]).check_on(true).unwrap_err();
+        assert!(e.contains("42.5 ms median"), "{e}");
+        // Median fine, p95 over 45 ms.
+        let slow_tail = [&[40.0; 18][..], &[45.5; 2]].concat();
+        let e = clean(&slow_tail).check_on(true).unwrap_err();
+        assert!(e.contains("45.5 ms p95"), "{e}");
+        // Not Linux, or not Oto-1 Clean: only detection counts.
+        assert_eq!(clean(&slow_tail).check_on(false), Ok(()));
+        let mut lite = clean(&slow_tail);
+        lite.stats.model = Some(crate::dsp::Model::Oto1LiteClean);
+        lite.requested_model = crate::dsp::Model::Oto1LiteClean;
+        assert_eq!(lite.check_on(true), Ok(()));
+    }
+
+    #[test]
+    fn a_clean_run_that_fell_back_fails_the_clean_gates() {
+        let mut r = report(21, 20, 20);
+        r.measurements_ms = vec![60.0; 20];
+        r.requested_model = crate::dsp::Model::Oto1Clean;
+        // Fell back to Lite: the slow figures must not pass as a Lite run.
+        r.stats.model = Some(crate::dsp::Model::Oto1LiteClean);
+        let e = r.check_on(true).unwrap_err();
+        assert!(e.contains("Oto-1 Clean was requested"), "{e}");
+        // No model reported at all.
+        r.stats.model = None;
+        let e = r.check_on(true).unwrap_err();
+        assert!(e.contains("no model ran"), "{e}");
+        // Not Linux: only detection counts.
+        assert_eq!(r.check_on(false), Ok(()));
+    }
+
+    #[test]
+    fn a_clean_run_must_detect_95_percent_for_the_p95_gate() {
+        let mut r = report(21, 20, 0);
+        r.requested_model = crate::dsp::Model::Oto1Clean;
+        r.stats.model = Some(crate::dsp::Model::Oto1Clean);
+        // 18 of 20 detected (90%): passes the 80% detection floor and every detected burst is
+        // fast, but the 2 missed ones could be over 45 ms.
+        r.measurements_ms = vec![30.0; 18];
+        let e = r.check_on(true).unwrap_err();
+        assert!(e.contains("needs at least 19"), "{e}");
+        // 19 of 20 (95%) is enough.
+        r.measurements_ms = vec![30.0; 19];
+        assert_eq!(r.check_on(true), Ok(()));
+        // Off Linux the 80% floor still applies alone.
+        r.measurements_ms = vec![30.0; 18];
+        assert_eq!(r.check_on(false), Ok(()));
     }
 
     #[test]

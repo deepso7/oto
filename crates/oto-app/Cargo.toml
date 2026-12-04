@@ -1,9 +1,17 @@
 [package]
 name = "oto-app"
+description = "On-device noise cancellation for your microphone"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[features]
+default = ["updater"]
+# Update checks, downloads and (for the official AppImage) self-update. Distro packagers build
+# with `--no-default-features`: the app then never checks for updates and links no HTTP/TLS stack
+# (packaging/linux/README.md). `OTO_NO_UPDATE_CHECK=1` turns checks off at runtime instead.
+updater = ["dep:ureq", "dep:rustls"]
 
 [dependencies]
 oto-engine.workspace = true
@@ -30,6 +38,55 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 # The microphone-permission completion handler (permission.rs).
 block2 = "0.6"
 
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-# Start at login off macOS (login.rs); macOS writes its own LaunchAgent.
+[target.'cfg(not(any(target_os = "macos", target_os = "linux")))'.dependencies]
+# Start at login off macOS and Linux (login.rs); macOS writes its own LaunchAgent and Linux its
+# own XDG autostart entry.
 auto-launch = "0.6"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Tray-host tracking, StatusNotifierItem verification and single-instance activation over the
+# session bus (tray.rs, single_instance.rs). The same zbus major as Rune's own tray.
+zbus = { version = "6", default-features = false, features = ["tokio", "proxy", "service"] }
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
+futures-util = "0.3"
+# The updater's HTTPS transport (updater/http.rs): ureq 3 on rustls with the ring provider,
+# trusting the system's roots through rustls-platform-verifier. No cookies, no credentials.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "platform-verifier"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+
+[dev-dependencies]
+# Fault injection for the update code's fsyncs and exchanges (update_state::durable::faults).
+oto-engine = { workspace = true, features = ["test-hooks"] }
+
+# `cargo deb -p oto-app` (scripts/linux/package-deb.sh, which checks the result). Paths are
+# relative to this crate; the binaries come from the workspace's target/release.
+[package.metadata.deb]
+name = "oto"
+maintainer = "Oto developers <https://github.com/deepso7/oto/issues>"
+copyright = "Oto developers"
+license-file = ["../../LICENSE-MIT", "0"]
+extended-description = """\
+Oto removes background noise from your microphone with on-device neural noise suppression and \
+offers the cleaned voice to every app as the "Oto Microphone" PipeWire source. Needs PipeWire \
+1.0 or newer."""
+section = "sound"
+priority = "optional"
+depends = "libc6 (>= 2.39), libgcc-s1, libxkbcommon0, libpipewire-0.3-0t64 (>= 1.0) | libpipewire-0.3-0 (>= 1.0)"
+recommends = "mesa-vulkan-drivers, libxkbcommon-x11-0"
+assets = [
+    ["target/release/oto-app", "usr/bin/oto-app", "755"],
+    ["target/release/oto", "usr/bin/oto", "755"],
+    ["../../packaging/linux/dev.oto.app.desktop", "usr/share/applications/dev.oto.app.desktop", "644"],
+    ["../../packaging/linux/dev.oto.app.metainfo.xml", "usr/share/metainfo/dev.oto.app.metainfo.xml", "644"],
+    ["../../packaging/linux/icons/dev.oto.app.svg", "usr/share/icons/hicolor/scalable/apps/dev.oto.app.svg", "644"],
+    ["../../packaging/linux/icons/dev.oto.app-16.png", "usr/share/icons/hicolor/16x16/apps/dev.oto.app.png", "644"],
+    ["../../packaging/linux/icons/dev.oto.app-32.png", "usr/share/icons/hicolor/32x32/apps/dev.oto.app.png", "644"],
+    ["../../packaging/linux/icons/dev.oto.app-48.png", "usr/share/icons/hicolor/48x48/apps/dev.oto.app.png", "644"],
+    ["../../packaging/linux/icons/dev.oto.app-64.png", "usr/share/icons/hicolor/64x64/apps/dev.oto.app.png", "644"],
+    ["../../packaging/linux/icons/dev.oto.app-128.png", "usr/share/icons/hicolor/128x128/apps/dev.oto.app.png", "644"],
+    ["../../packaging/linux/icons/dev.oto.app-256.png", "usr/share/icons/hicolor/256x256/apps/dev.oto.app.png", "644"],
+    ["../../packaging/linux/icons/dev.oto.app-512.png", "usr/share/icons/hicolor/512x512/apps/dev.oto.app.png", "644"],
+    ["../../LICENSE-MIT", "usr/share/doc/oto/LICENSE-MIT", "644"],
+    ["../../LICENSE-APACHE", "usr/share/doc/oto/LICENSE-APACHE", "644"],
+    ["../../THIRD_PARTY_NOTICES.md", "usr/share/doc/oto/THIRD_PARTY_NOTICES.md", "644"],
+]

@@ -12,12 +12,12 @@
             │ device watch · state machine · drift control      │
             │                                                   │
  real mic ──► capture ─► resample ─► oto-dsp chain ─► virtual mic backend ──► Zoom, Meet,
-            │            to 48k      HPF → denoise →   (per OS, below)    │    Discord, OBS…
-            │                        shaping → limiter                    │
+            │            to 48k      HPF → Oto-1 →     (per OS, below)    │    Discord, OBS…
+            │                        enhancer → limiter                   │
             └───────────────────────────────────────────────────┘
 ```
 
-**One process, three kinds of thread.** The realtime audio thread runs the DSP chain and never allocates, locks or blocks once a stream is running. The one exception is the first callback of a stream, which primes RNNoise's per-thread state. DeepFilterNet3 allocates inside `tract` on every frame, so with it the capture callback only moves audio through two `rtrb` rings to a realtime worker thread (`oto-dsp`, joined to the mic's audio workgroup), which owns the chain and may allocate. A fixed reserve of one capture block plus 2 ms covers the worker's turnaround. When the worker is late, the callback cross-fades to the dry signal at the same delay ([plan 0001](plans/0001-deepfilternet3-default.md)). A control thread owns devices and reacts to hot-plug, sleep and default-device changes. The UI thread is Rune's. They talk through lock-free ring buffers (`rtrb`) for audio and channels for control.
+**One process, three kinds of thread.** The realtime audio thread runs the whole DSP chain inline, Oto-1 included, and never allocates, locks or blocks once a stream is running (`no_alloc` tests in `oto-dsp` and `oto-engine`). Oto-1 is our own pure-Rust model: `oto-dsp` has no external dependencies, no ML runtime and no worker thread; it processes 48 kHz audio in hops of 512 samples (`HOP`), so the chain delay is 21.3 ms for every model. A control thread owns devices and reacts to hot-plug, sleep and default-device changes. The UI thread is Rune's. They talk through lock-free ring buffers (`rtrb`) for audio and channels for control. On Linux a fourth thread, `oto-pw`, runs the PipeWire main loop (below); the audio callbacks themselves run on PipeWire's realtime data thread.
 
 **The engine is a library with a message boundary.** The UI and the `oto` CLI only send `Command`s and receive `Event`s. That keeps a headless mode cheap now (useful on GNOME, where tray icons need an extension) and lets the engine move into its own daemon later without touching callers. We do not build the daemon in v1.
 
@@ -25,28 +25,33 @@
 
 | Path | Role |
 |---|---|
-| `crates/oto-dsp` | Signal chain. `Denoiser` trait, frame adapter, filters, model backends behind features. No device code. |
-| `crates/oto-engine` | Capture, virtual mic backends, drift control, device watching, `Command`/`Event`. |
-| `crates/oto-app` | Rune UI. |
-| `crates/oto-cli` | `oto` binary: headless run, device list, `bench`, `latency`. |
+| `crates/oto-dsp` | Signal chain: frame adapter, filters, Oto-1 models and SIMD kernels (AVX2+FMA, NEON, SIMD128), Voice Enhancer. No dependencies, no device code. |
+| `crates/oto-engine` | Capture, virtual mic backends (`platform/macos`, `platform/linux`), drift control, device watching, `Command`/`Event`. |
+| `crates/oto-app` | Rune UI: tray/menu bar, popover, onboarding, settings, updater. |
+| `crates/oto-cli` | `oto` binary: `run`, `devices`, `status`, `latency`, `bench`, `process`, `fault-check`, `recover-update`. |
+| `crates/oto-sign` | Ed25519-signed update manifests and payload verification (macOS ZIP, Linux AppImage). |
+| `crates/oto-wasm` | Oto-1 for the browser demo. |
 | `driver/macos` | The CoreAudio HAL plug-in. |
-| `tools/eval` | Python quality harness (not shipped). |
+| `packaging/`, `scripts/` | macOS DMG/Homebrew and Linux `.deb`/AppImage/`.tar.gz` builds. |
+| `tools/eval`, `tools/train` | Python quality harness and training (not shipped). |
 
 ## Virtual microphone, per OS
 
 ### Linux: PipeWire, in-process
 
-One PipeWire client with two streams, using the `pipewire` crate (0.10.x) directly:
+`x86_64`, **PipeWire ≥ 1.0** with WirePlumber 0.4.17 or 0.5.x (Ubuntu 24.04, Fedora 40, Debian 13 or newer). The design is [plan 0005](plans/0005-linux-support.md); this is its shape.
 
-- A capture stream pinned to the physical mic with `target.object`, so making Oto the default input cannot create a feedback loop.
-- An output-direction stream with `media.class=Audio/Source`, `node.description="Oto Microphone"`, `node.virtual=true`. This is the documented way to present a virtual mic.
-- `node.passive` on capture, so the real mic is released when nobody is recording.
-- Both streams share the graph clock, so no drift correction is needed.
-- The graph quantum can change at runtime; `FrameAdapter` in `oto-dsp` already absorbs that.
+One PipeWire client, using the `pipewire` crate (0.10.x) against the system `libpipewire-0.3` (never bundled):
 
-No root, no `setcap`, no config files to edit. PulseAudio-only and ALSA-only systems are out of scope: Ubuntu, Fedora and Debian all default to PipeWire.
+- A process-wide `PwService` owns the PipeWire main loop on its own thread, `oto-pw`, because `pipewire` types are not `Send`. Other threads reach it through an `eventfd`-woken request queue; CLI commands with no engine running use a short one-shot connection.
+- An output stream `oto_microphone` with `media.class=Audio/Source`, `node.description="Oto Microphone"`, `node.virtual=true`. It stays published for the engine's lifetime and plays silence while idle, so call apps never lose the device. Not `node.passive`.
+- A capture stream pinned to the physical mic by `object.serial` with `node.dont-fallback`/`dont-reconnect`/`dont-move`. It only feeds audio once every input port is linked to exactly that mic, so making Oto the default input cannot loop back and Voice Isolation stays fail-closed. It connects only while an app records from Oto Microphone.
+- Both streams share one `node.group`/`node.link-group`, so they run on the same graph clock; `rubato` drift control stays as a safety net. `FrameAdapter` absorbs quantum changes.
+- "Use Oto as the system microphone" sets `default.configured.audio.source` in WirePlumber's `default` metadata and remembers the previous value (including "unset") on disk, so it is restored on quit or after a crash.
 
-`pipewire` types are not `Send`, so the PipeWire loop gets its own thread.
+No root, no `setcap`, no config files to edit, no PipeWire restart: "Oto Microphone" exists while Oto runs and disappears when it quits. PulseAudio clients (Chrome, Discord, Electron) see it through `pipewire-pulse`, Flatpak apps like any other source. PulseAudio-only, JACK-only and ALSA-only systems are out of scope.
+
+Packages: `.deb`, AppImage (self-updating) and `.tar.gz`, described in [`packaging/linux/README.md`](../packaging/linux/README.md).
 
 ### macOS: HAL plug-in as a loopback
 
@@ -67,12 +72,12 @@ A virtual mic needs a kernel-mode audio driver (SysVAD-derived, C++) signed thro
 ## Signal chain
 
 ```
-high-pass (80 Hz) → denoise → [gate] → [EQ] → [de-esser] → [compressor] → [auto-gain] → limiter (−1 dBFS)
+high-pass (80 Hz) → Oto-1 denoise → Voice Enhancer (EQ → auto-gain → compressor) → limiter (−1 dBFS)
 ```
 
-Bracketed stages are the voice-shaping roadmap and are off in v1. "Warm / Bright" presets are a low shelf near 150 Hz (±3–4 dB), a presence peak at 3–5 kHz and a high shelf at 8–10 kHz. Filters come from `fundsp` or hand-written biquads; there is no Rust de-esser crate, so build one from a band-pass sidechain and a compressor. Pitch and formant shifting add about 43 ms and stay optional.
+Everything runs at 48 kHz; other mic rates are resampled on capture. Oto-1 adds one hop (512 samples) of model delay and the frame adapter another, so the chain delay is 21.3 ms. The Voice Enhancer (`oto-dsp/src/enhance.rs`, presets Off, Natural, Warm, Broadcast) adds none: hand-written biquads, auto-gain that only tracks loudness while Oto-1's presence estimate says someone is speaking, and a gentle compressor, crossfaded so preset changes never click. A de-esser and pitch/formant shifting (about 43 ms) are not built.
 
-Skip inference on digital silence, and stop the whole chain when the virtual mic has no listeners.
+Stop the whole chain when the virtual mic has no listeners.
 
 ## UI with Rune
 
@@ -91,18 +96,18 @@ Rune is a native GPU-rendered Rust UI framework: winit + wgpu, plain-Rust builde
 
 | Gap | Fill |
 |---|---|
-| No macOS menu-bar icon | `tray-icon` crate or `NSStatusItem` via `objc2`. Coexistence with Rune's event loop is untested: spike it. |
+| No macOS menu-bar icon | `tray-icon` crate (`NSStatusItem`) on Rune's main thread. |
 | No Slider in `rune-kit` | Hand-roll with `.on_drag`; Rune's examples have three to copy from. |
 | Wayland cannot position windows or keep them on top | No tray-anchored popover on Wayland; open a normal small window there. |
-| Linux tray menu is flat, GNOME needs an extension | Keep the tray menu to toggle / open / quit. Window and CLI work without a tray. |
-| No autostart | `auto-launch` crate. |
-| No packaging, notarization, updater | `cargo-packager` or scripts; `sparkle-updater` on macOS; distro packages on Linux. |
+| Linux tray menu is flat, GNOME needs an extension | `rune::Tray` (StatusNotifierItem) with a toggle / open / quit menu; Oto tracks tray hosts as they come and go and falls back to an ordinary window. CLI works without either. |
+| No autostart | `auto-launch` on macOS; an XDG `~/.config/autostart` entry on Linux. |
+| No packaging, notarization, updater | Our own scripts (`scripts/macos`, `scripts/linux`) and updater (`oto-sign` + `oto-app/src/updater`). |
 | No Linux notifications | `notify-rust`. |
 
 **Screens**
 
-1. **Popover / main window:** big switch, input device picker, strength, live meter (raw vs cleaned), which apps are using Oto Microphone, current CPU cost.
-2. **Onboarding:** mic permission → install driver (macOS) → offer to make Oto Microphone the system default → test recording.
-3. **Settings:** Low CPU mode (RNNoise instead of DeepFilterNet3), start at login, shortcut, updates.
+1. **Popover / main window:** on/off toggle, mode (Noise Cancellation / Voice Isolation), strength, Voice Enhancer preset, input device picker, live meters and mic monitoring.
+2. **Onboarding:** install driver and allow the microphone (macOS only) → offer to make Oto Microphone the system default → test recording. Linux skips straight to the default-mic step, or explains that PipeWire is not running.
+3. **Settings:** model (Oto-1 or Oto-1 Lite), start at login, updates, driver removal (macOS).
 
 On quit, restore the previous default input.

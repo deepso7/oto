@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<component type="desktop-application">
+  <id>dev.oto.app</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <name>Oto</name>
+  <summary>Remove background noise from your microphone</summary>
+  <developer id="dev.oto">
+    <name>Oto</name>
+  </developer>
+  <description>
+    <p>
+      Oto cleans up your voice in real time and exposes it as a virtual microphone,
+      “Oto Microphone”, that any call, recording or browser app can pick.
+    </p>
+    <ul>
+      <li>Runs the Oto-1 noise suppression models on the CPU, locally, with low latency</li>
+      <li>Works with native PipeWire, PulseAudio (pipewire-pulse) and Flatpak apps</li>
+      <li>No root, no system configuration changes, nothing left behind when it quits</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">dev.oto.app.desktop</launchable>
+  <url type="homepage">https://github.com/deepso7/oto</url>
+  <url type="bugtracker">https://github.com/deepso7/oto/issues</url>
+  <url type="vcs-browser">https://github.com/deepso7/oto</url>
+  <categories>
+    <category>AudioVideo</category>
+    <category>Audio</category>
+  </categories>
+  <keywords>
+    <keyword>microphone</keyword>
+    <keyword>noise suppression</keyword>
+    <keyword>voice</keyword>
+    <keyword>pipewire</keyword>
+  </keywords>
+  <provides>
+    <binary>oto-app</binary>
+    <binary>oto</binary>
+  </provides>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.0.10" date="2026-12-02"/>
+  </releases>
+</component>

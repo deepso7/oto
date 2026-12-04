@@ -52,16 +52,17 @@ oto process raw-interview.wav clean-interview.wav --model oto1-clean --enhance b
 
 ### `oto devices` & `oto status`
 
-Inspect available physical microphones and verify the Core Audio HAL driver state.
+Inspect available physical microphones and check that the virtual microphone can work: the Core Audio HAL driver on macOS, a reachable PipeWire 1.0+ server on Linux.
 
 ```bash
 oto devices   # Lists physical input devices and their IDs for --device
-oto status    # Prints driver and device status; exits 1 if the driver isn't installed
+oto status    # Prints driver (macOS) or PipeWire (Linux) and device status; exits 1 if the
+              # driver isn't installed or PipeWire isn't reachable
 ```
 
 ### `oto latency`
 
-Measures real end-to-end latency through the **Oto Microphone** driver path.
+Measures real end-to-end latency through **Oto Microphone** (the HAL driver loopback on macOS, the PipeWire source on Linux).
 
 ```bash
 oto latency [--seconds N] [--device ID] [--strength S] [--tier TIER] \

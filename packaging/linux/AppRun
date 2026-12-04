@@ -1,0 +1,6 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# AppImage entry point. It must exec, never fork: oto-app has to keep this process's PID and
+# inherit OTO_APPIMAGE_FD from the patched type2-runtime (packaging/linux/README.md).
+HERE="$(dirname "$(readlink -f "$0")")"
+exec "$HERE/usr/bin/oto-app" "$@"
