@@ -940,6 +940,16 @@ mod tests {
             pid: child2.id(),
             start_ticks: us::proc_start_ticks(child2.id()),
         };
+        // `spawn` returns once the child's new image is mapped, but its environment only shows
+        // in /proc a moment later (the ELF loader sets it up): wait for it.
+        let end = Instant::now() + Duration::from_secs(5);
+        while proc_env_var(who2.pid, "APPIMAGE").is_none() {
+            assert!(
+                Instant::now() < end,
+                "the child's environment never appeared"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(runs_appimage(who2, target));
         // A wrong start time (PID reuse) is not it.
         let reused = ProcId {
