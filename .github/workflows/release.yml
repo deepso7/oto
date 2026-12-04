@@ -255,12 +255,11 @@ jobs:
           shared-key: linux-release
 
       - name: Install cargo-deb
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-deb@3.8.0
-
-      - name: Check cargo-deb
-        run: cargo deb --version
+        run: |
+          if ! cargo deb --version 2> /dev/null | grep -q '^cargo-deb 3\.8\.0$'; then
+            cargo install cargo-deb --locked --version 3.8.0
+          fi
+          cargo deb --version
 
       # The cache is only a speed-up: the runtime's SHA-256 is pinned in build-type2-runtime.sh
       # and checked here and again by appimage.sh, so a bad cache entry can't reach the AppImage.

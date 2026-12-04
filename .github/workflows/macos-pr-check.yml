@@ -141,7 +141,8 @@ jobs:
           # Everything in --release, so realtime audio-callback timing and neural inference tests
           # don't starve on the 3-vCPU VM and the bundle step reuses the optimized dependencies.
           # Tests needing the real mic or the Oto driver are #[ignore]d; pipewire.rs is Linux-only.
-          cargo test --release --locked --workspace --exclude oto-engine
+          # oto-wasm is excluded to match this workflow's path filters (Linux CI tests it).
+          cargo test --release --locked --workspace --exclude oto-engine --exclude oto-wasm
           # oto-engine's tests serialized, for the same timing reason. Selecting oto-app as well
           # (it builds no targets here) resolves features as the run above did, so oto-engine's
           # dependencies are not rebuilt.

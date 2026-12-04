@@ -142,16 +142,14 @@ jobs:
       # Release mode, as macos-pr-check.yml does: realtime audio-callback timing and neural
       # inference tests starve unoptimized on a 4-vCPU runner, and the packaging steps reuse the
       # optimized dependencies. Engine lib tests are serialized for the same reason.
-      # Every `cargo test` here keeps the whole workspace selected (--workspace, narrowed by
-      # target): `-p oto-engine` alone drops oto-app's dev-dependency on oto-engine/test-hooks and
-      # oto-app's dependency features, so Cargo rebuilt ~36 third-party crates and oto-engine
-      # for it. The second command re-runs the other libs' quick tests serialized (~10 s), which
-      # is far cheaper than that rebuild.
+      # Selecting `-p oto-app` alongside `-p oto-engine` (oto-app has no lib/no_alloc/doc targets)
+      # keeps feature unification identical to the first command (including oto-engine/test-hooks),
+      # so Cargo reuses all compiled dependencies without repeating the other crates' tests.
       - name: Workspace tests
         run: |
           cargo test --release --locked --workspace --exclude oto-engine
-          cargo test --release --locked --workspace --lib --test no_alloc -- --test-threads=1
-          cargo test --release --locked --workspace --doc
+          cargo test --release --locked -p oto-engine -p oto-app --lib --test no_alloc -- --test-threads=1
+          cargo test --release --locked -p oto-engine -p oto-app --doc
 
       # The test boots its own pipewire and `dbus-run-session -- wireplumber` with private
       # runtime/config/state dirs (hardware monitors off), so nothing here touches a host session.
