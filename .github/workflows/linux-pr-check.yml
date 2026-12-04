@@ -52,7 +52,7 @@ env:
   APT_PACKAGES: >-
     libpipewire-0.3-dev libclang-dev libxkbcommon-dev pkg-config
     pipewire pipewire-bin wireplumber pipewire-pulse dbus-x11 dbus-bin
-    squashfs-tools fuse3 desktop-file-utils appstream
+    squashfs-tools fuse3 desktop-file-utils appstream mold
 
 jobs:
   lint:
@@ -64,23 +64,25 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends libpipewire-0.3-dev libclang-dev libxkbcommon-dev pkg-config
-
+      # Toolchain and fmt first: a formatting error fails in seconds, before apt and the cache.
       - name: Install the Rust toolchain
         run: |
           rustup toolchain install   # the one pinned in rust-toolchain.toml
           rustc --version
 
+      - name: cargo fmt
+        run: cargo fmt --all --check
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends libpipewire-0.3-dev libclang-dev libxkbcommon-dev pkg-config
+
+      # Saved on main and on same-repo PRs (so a PR's later pushes start warm); fork PRs only read.
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: linux-pr-check-lint
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: cargo fmt
-        run: cargo fmt --all --check
+          save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
 
       - name: cargo clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -93,6 +95,15 @@ jobs:
       # The pinned runtime, cached outside target/ and passed to appimage.sh and to the
       # packaged-AppImage tests.
       OTO_TYPE2_RUNTIME: ${{ github.workspace }}/.cache/type2-runtime/runtime-x86_64
+      # PR-only overrides of Cargo.toml's [profile.release] (release.yml ships with the real
+      # one): no LTO and parallel codegen build faster, and panic=unwind lets `cargo test` and
+      # `cargo build` share every compiled dependency instead of building each twice.
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_PANIC: "unwind"
+      # mold (from APT_PACKAGES) links far faster than GNU ld; the binaries still pass
+      # check_binary_links (no RPATH/RUNPATH, /lib64/ld-linux-x86-64.so.2).
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -117,31 +128,37 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: linux-pr-check
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Saved on main and on same-repo PRs (so a PR's later pushes start warm); fork PRs only read.
+          save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
 
       - name: Install cargo-deb
-        run: |
-          # Cached in ~/.cargo/bin by rust-cache after the first run on main.
-          if ! cargo deb --version 2> /dev/null | grep -q '^cargo-deb 3\.8\.0$'; then
-            cargo install cargo-deb --locked --version 3.8.0
-          fi
-          cargo deb --version
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb@3.8.0
+
+      - name: Check cargo-deb
+        run: cargo deb --version
 
       # Release mode, as macos-pr-check.yml does: realtime audio-callback timing and neural
       # inference tests starve unoptimized on a 4-vCPU runner, and the packaging steps reuse the
       # optimized dependencies. Engine lib tests are serialized for the same reason.
+      # Every `cargo test` here keeps the whole workspace selected (--workspace, narrowed by
+      # target): `-p oto-engine` alone drops oto-app's dev-dependency on oto-engine/test-hooks and
+      # oto-app's dependency features, so Cargo rebuilt ~36 third-party crates and oto-engine
+      # for it. The second command re-runs the other libs' quick tests serialized (~10 s), which
+      # is far cheaper than that rebuild.
       - name: Workspace tests
         run: |
           cargo test --release --locked --workspace --exclude oto-engine
-          cargo test --release --locked -p oto-engine --lib --test no_alloc -- --test-threads=1
-          cargo test --release --locked -p oto-engine --doc
+          cargo test --release --locked --workspace --lib --test no_alloc -- --test-threads=1
+          cargo test --release --locked --workspace --doc
 
       # The test boots its own pipewire and `dbus-run-session -- wireplumber` with private
       # runtime/config/state dirs (hardware monitors off), so nothing here touches a host session.
       - name: PipeWire + WirePlumber integration tests
         env:
           OTO_REQUIRE_PIPEWIRE_TESTS: 1
-        run: cargo test --release --locked -p oto-engine --test pipewire -- --nocapture
+        run: cargo test --release --locked --workspace --test pipewire -- --nocapture
 
       - name: Cache the type2-runtime
         uses: actions/cache@v6
@@ -178,7 +195,9 @@ jobs:
             [ -f "$f" ] || { echo "::error::missing $f"; exit 1; }
             (cd "$(dirname "$f")" && sha256sum -c "$(basename "$f").sha256")
           done
-          cargo build --release --locked -p oto-sign
+          # With build.sh's packages, so oto-sign's dependencies keep the features (and the
+          # compiled artifacts) of that build; alone, `-p oto-sign` rebuilt serde, zip, ed25519...
+          cargo build --release --locked -p oto-app -p oto-cli -p oto-sign
           target/release/oto-sign verify-appimage --appimage "$OTO_TEST_APPIMAGE" \
             --expected-sha256 "$(sha256sum "$OTO_TEST_APPIMAGE" | cut -d ' ' -f 1)" \
             --expected-size "$(stat -c %s "$OTO_TEST_APPIMAGE")"
@@ -243,12 +262,13 @@ jobs:
       #   OTO_REQUIRE_APPIMAGE_TESTS  set: a test must fail rather than skip when the above, FUSE,
       #                               or anything else it needs is missing
       # Tests opt in by having `packaged_appimage` in their name (oto-app unit or integration).
+      # --workspace --tests: the test binaries already built above, filtered by name (no doctests).
       - name: Packaged AppImage tests
         env:
           OTO_REQUIRE_APPIMAGE_TESTS: 1
         run: |
           log="$RUNNER_TEMP/packaged-appimage-tests.log"
-          cargo test --release --locked -p oto-app -- packaged_appimage --test-threads=1 --nocapture 2>&1 | tee "$log"
+          cargo test --release --locked --workspace --tests -- packaged_appimage --test-threads=1 --nocapture 2>&1 | tee "$log"
           ran="$(grep -cE '^test .*packaged_appimage.* \.\.\. ok$' "$log" || true)"
           if [ "$ran" -eq 0 ]; then
             echo "::error::no packaged_appimage tests ran (filter matched nothing, or none passed)"
