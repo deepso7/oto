@@ -1,9 +1,11 @@
 # Checks pull requests that touch the macOS release pipeline, with no secrets and read-only
 # access (fork PRs included):
-# - the driver revision guard: changes to the HAL driver need a DRIVER_VERSION bump;
-# - oto-sign's tests (update envelope signing and the update extractor);
+# - the driver revision guard: changes to the HAL driver need a DRIVER_VERSION bump (PRs only);
+# - oto-hal-helper's tests and the Rust tests on macOS (oto-sign, oto-dsp, oto-engine's lib and
+#   no-alloc tests, oto-app, oto-cli, oto-wasm), in --release;
 # - an ad-hoc signed Oto.app from scripts/macos/bundle.sh, zipped the way release.sh zips it
 #   and unpacked again with the updater's own extractor (oto-sign extract-verify).
+# Pushes to main run the bundle job too, so PRs (which branch off main) find a warm Rust cache.
 # Releases themselves: release.yml. Linux: linux-pr-check.yml.
 name: macOS PR check
 
@@ -12,6 +14,23 @@ on:
     paths:
       - Cargo.toml
       - Cargo.lock
+      - rust-toolchain.toml
+      - crates/oto-app/**
+      - crates/oto-dsp/**
+      - crates/oto-engine/**
+      - crates/oto-cli/**
+      - crates/oto-sign/**
+      - scripts/macos/**
+      - packaging/macos/**
+      - driver/macos/**
+      - .github/workflows/macos-*.yml
+      - .github/workflows/release.yml
+  push:
+    branches: [main]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
       - crates/oto-app/**
       - crates/oto-dsp/**
       - crates/oto-engine/**
@@ -27,8 +46,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: macos-pr-check-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: macos-pr-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:
@@ -37,6 +56,8 @@ defaults:
 jobs:
   driver-version:
     name: Driver revision bumped
+    # Compares against the PR's base commit, which a push has none of.
+    if: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -86,6 +107,17 @@ jobs:
     name: Bundle and update round trip
     runs-on: macos-26
     timeout-minutes: 90
+    # CI-only release profile (release.yml keeps Cargo.toml's): with panic = "unwind" the tests
+    # and bundle.sh's `cargo build --release` share compiled dependencies (test harnesses always
+    # build with unwind), and without LTO and with 16 codegen units they compile in parallel.
+    # bundle.sh defaults MACOSX_DEPLOYMENT_TARGET to the same value; setting it here keeps the
+    # tests' build on it too, so it is not rebuilt for a different target.
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_PANIC: "unwind"
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -97,23 +129,24 @@ jobs:
           rustc --version
           xcodebuild -version
 
+      # Saved from main and from same-repo PRs (fork PRs only restore). PRs read main's caches.
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: macos-pr-check
-          save-if: false
+          save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
 
       - name: Run macOS driver helper and Rust tests
         run: |
           make -C driver/macos test
-          cargo test --locked -p oto-sign
-          # Run pure-Rust Oto-1 DSP/engine tests in --release so realtime audio-callback timing and
-          # neural inference tests don't starve on the 3-vCPU VM (and the release build step below
-          # reuses those optimized artifacts). Serialize engine lib tests for the same reason.
-          cargo test --release --locked -p oto-dsp
-          cargo test --release --locked -p oto-engine --test no_alloc
-          cargo test --release --locked -p oto-engine --lib -- --test-threads=1
-          cargo test --locked -p oto-app --bin oto-app
-          cargo test --locked -p oto-cli
+          # Everything in --release, so realtime audio-callback timing and neural inference tests
+          # don't starve on the 3-vCPU VM and the bundle step reuses the optimized dependencies.
+          # Tests needing the real mic or the Oto driver are #[ignore]d; pipewire.rs is Linux-only.
+          # oto-wasm is excluded to match this workflow's path filters (Linux CI tests it).
+          cargo test --release --locked --workspace --exclude oto-engine --exclude oto-wasm
+          # oto-engine's tests serialized, for the same timing reason. Selecting oto-app as well
+          # (it builds no targets here) resolves features as the run above did, so oto-engine's
+          # dependencies are not rebuilt.
+          cargo test --release --locked -p oto-engine -p oto-app --lib --test no_alloc -- --test-threads=1
 
       - name: Build an ad-hoc signed Oto.app
         # Host architecture only (no Developer ID, so UNIVERSAL=0).
@@ -128,7 +161,9 @@ jobs:
           ditto -c -k --keepParent --norsrc --noextattr "$app" "$zip"
           sha="$(shasum -a 256 "$zip" | cut -d ' ' -f 1)"
           size="$(stat -f %z "$zip")"
-          cargo build --release --locked -p oto-sign
+          # With oto-app selected (only the oto-sign binary is built), features resolve as in
+          # bundle.sh's oto-app build, so only oto-sign itself compiles here.
+          cargo build --release --locked -p oto-sign -p oto-app --bin oto-sign
           out="$(target/release/oto-sign extract-verify --zip "$zip" --dest "$work/out" \
             --expected-sha256 "$sha" --expected-size "$size")"
           [ "$out" = "$work/out/Oto.app" ] || { echo "::error::extract-verify returned '$out'"; exit 1; }
