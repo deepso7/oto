@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.11](https://github.com/deepso7/oto/compare/v0.0.10...v0.0.11) - 2026-12-04
+
+### Added
+
+- add Linux support with PipeWire virtual mic, desktop app, AppImage updater, and packaging ([#43](https://github.com/deepso7/oto/pull/43))
+
+### Other
+
+- *(engine)* wait for the spawned child's environ before checking APPIMAGE
+
 ## [0.0.10](https://github.com/deepso7/oto/compare/v0.0.9...v0.0.10) - 2026-12-02
 
 ### Added
