@@ -198,6 +198,11 @@ impl Session {
         }
     }
 
+    /// Restarts WirePlumber alone. WirePlumber 0.4 (Ubuntu 24.04's 0.4.17) never finishes
+    /// activating the session item of a node that already ran under the previous instance, and
+    /// its `policy-node.lua` links nothing while any item is pending: every new stream stays
+    /// unlinked. So the nodes a scenario has used (the test mic, the speakers) must be gone
+    /// before this and re-created after. (WirePlumber 0.5 re-activates them fine.)
     fn restart_wireplumber(&mut self) {
         if let Some(c) = self.wireplumber.take() {
             kill_group(c);
@@ -268,12 +273,49 @@ fn try_wait(limit: Duration, mut f: impl FnMut() -> bool) -> bool {
 // ---------------------------------------------------------------------------------------------
 // Graph inspection (pw-dump, pw-link, pw-metadata)
 
+/// The whole graph. When objects change while it runs (an unplugged mic), `pw-dump` (seen with
+/// PipeWire 1.0.5) prints a second JSON array with the updates after the first, an object that
+/// went away as `{"id": N, "info": null}`: the arrays are applied in order.
 fn dump() -> Vec<Value> {
-    let out = Command::new("pw-dump").stderr(Stdio::null()).output();
-    out.ok()
-        .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
+    let mut last = String::new();
+    for _ in 0..20 {
+        match Command::new("pw-dump").output() {
+            Ok(o) if o.status.success() => match merge_dump(&o.stdout) {
+                Ok(v) if !v.is_empty() => return v,
+                Ok(_) => last = "an empty graph".into(),
+                Err(e) => last = e.to_string(),
+            },
+            Ok(o) => {
+                last = format!(
+                    "{}: {}",
+                    o.status,
+                    String::from_utf8_lossy(&o.stderr).trim()
+                )
+            }
+            Err(e) => last = e.to_string(),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("pw-dump gave no graph: {last}");
+}
+
+fn merge_dump(out: &[u8]) -> serde_json::Result<Vec<Value>> {
+    let mut objs: Vec<Value> = Vec::new();
+    for chunk in serde_json::Deserializer::from_slice(out).into_iter::<Vec<Value>>() {
+        for o in chunk? {
+            let i = objs.iter().position(|x| x.get("id") == o.get("id"));
+            let gone = o.get("info").is_some_and(Value::is_null);
+            match (i, gone) {
+                (Some(i), true) => {
+                    objs.remove(i);
+                }
+                (Some(i), false) => objs[i] = o,
+                (None, false) => objs.push(o),
+                (None, true) => {}
+            }
+        }
+    }
+    Ok(objs)
 }
 
 /// A property of a dumped object as text (`pw-dump` turns `"true"` and numbers into JSON
@@ -485,7 +527,7 @@ fn pipewire_backend_end_to_end() {
     round_trip(&state);
     latency(&state);
     hear_yourself();
-    default_metadata(&state, &mut session);
+    let mic = default_metadata(&state, &mut session, mic);
     readers_and_reconnect(&state, &mut session);
     let mic = stall_keeps_the_call_on_oto(&state, mic);
     partial_stereo_is_rejected(&state);
@@ -636,11 +678,24 @@ fn hear_yourself() {
     assert!(!m.is_bluetooth_hfp());
     assert!(!h.rate_changed());
     drop(m);
+    // Gone before scenario 3 restarts WirePlumber (see `restart_wireplumber`).
+    if let Some(n) = node(&dump(), "oto_test_speakers") {
+        let st = Command::new("pw-cli")
+            .args(["destroy", &id(&n).to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        assert!(st.is_ok_and(|s| s.success()), "pw-cli destroy");
+        wait_for("the speakers to go", Duration::from_secs(5), || {
+            node(&dump(), "oto_test_speakers").is_none()
+        });
+    }
 }
 
 /// Scenario 3: `default.configured.audio.source` absent, a plain name, or JSON with extra fields: each
-/// restored exactly, through a WirePlumber restart (rebound metadata) too.
-fn default_metadata(state: &Path, session: &mut Session) {
+/// restored exactly, through a WirePlumber restart (rebound metadata) too. Takes the test mic
+/// and returns a new one, created after the restart (see `restart_wireplumber`).
+fn default_metadata(state: &Path, session: &mut Session, old_mic: ToneSource) -> ToneSource {
     eprintln!("3. default metadata");
     let file = state.join("restore-input");
     let raw = r#"{"name":"oto_test_mic","oto.test":"kept"}"#;
@@ -672,7 +727,15 @@ fn default_metadata(state: &Path, session: &mut Session) {
     assert_eq!(configured(), None);
     assert!(!file.exists());
     // WirePlumber restarts: the metadata object is rebound and works as before.
+    drop(old_mic);
+    wait_for("the test mic to go", Duration::from_secs(5), || {
+        node(&dump(), TEST_MIC).is_none()
+    });
     session.restart_wireplumber();
+    let mic = ToneSource::start(TEST_MIC, &[440.0, 880.0]).expect("test mic");
+    wait_for("the test mic", Duration::from_secs(5), || {
+        node(&dump(), TEST_MIC).is_some()
+    });
     wait_for("a coherent snapshot again", Duration::from_secs(5), || {
         Engine::is_oto_mic_active_checked() == Ok(Some(false))
     });
@@ -683,6 +746,7 @@ fn default_metadata(state: &Path, session: &mut Session) {
     );
     e.shutdown_and_restore().unwrap();
     assert_eq!(configured(), None);
+    mic
 }
 
 /// Scenario 4: Level meters never count as readers; real ones do, until the last leaves. After a
