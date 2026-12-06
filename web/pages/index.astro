@@ -1,5 +1,6 @@
 ---
 import PageLayout from "blume/components/layout/PageLayout.astro";
+import OtoHeader from "../components/OtoHeader.astro";
 import data from "blume:data";
 import { withCustomPageActions } from "../lib/navigation.ts";
 import {
@@ -103,7 +104,7 @@ const downloads = [
   appleIcon={config.appleIcon}
   fontCssVars={data.fontCssVars}
   themeMode={config.theme.mode}
-  searchEnabled={config.search.enabled}
+  searchEnabled={false}
   siteUrl={config.site}
   ogEnabled={config.og.enabled}
   structuredDataEnabled={config.structuredData}
@@ -114,6 +115,7 @@ const downloads = [
     route: "/",
   }}
 >
+  <OtoHeader inPage route="/" searchEnabled={config.search.enabled} />
   <div class="oto">
     {/* ───────────── Hero: headline + live spectrogram ───────────── */}
     <section class="hero" aria-labelledby="hero-heading">
@@ -214,7 +216,7 @@ const downloads = [
           ))
         }
       </div>
-      <div class="table card">
+      <div class="models card">
         <table>
           <thead>
             <tr><th scope="col">Model</th><th scope="col">Role</th><th scope="col">Chain delay</th><th scope="col">Placement</th></tr>
@@ -354,6 +356,7 @@ const downloads = [
 
 <script>
   import { LiveError, preload, startLive, type LiveSession } from "../lib/oto-live.ts";
+  import { setScopeSource } from "../lib/scope.ts";
   import { Spectrogram } from "../lib/spectrogram.ts";
 
   // Blume pages use Astro's client router: this module runs once, but the home page can be
@@ -430,6 +433,7 @@ const downloads = [
 
     function stop(message = "Stopped · start again any time") {
       cancelAnimationFrame(raf);
+      if (session) setScopeSource(null);
       session?.stop();
       session = null;
       go.classList.remove("live");
@@ -469,6 +473,8 @@ const downloads = [
       sw.disabled = false;
       dot.classList.add("on");
       status.textContent = "Live · your mic, Oto off · talk, then switch Oto on (or press Space)";
+      const live = session;
+      setScopeSource({ read: live.waveform, size: live.fftSize, on: () => on });
       frame();
     }
 
@@ -955,7 +961,8 @@ const downloads = [
     line-height: 1.55;
     font-size: 0.95rem;
   }
-  .table {
+  /* Not ".table": Tailwind's utility of that name would make it display: table. */
+  .models {
     margin: 1rem 0 1.25rem;
     overflow-x: auto;
   }

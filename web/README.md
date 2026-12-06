@@ -14,6 +14,7 @@ pnpm exec blume validate  # broken links, missing pages
 ## Look and the landing page hero
 
 - `theme.css` and `theme` in `blume.config.ts` set the look (OKLCH tokens, Bricolage Grotesque / DM Sans / DM Mono) for the landing page, `/demo` and the docs: dark by default, light from the header toggle. Blume's own components pick it up through its `--blume-*` tokens. The hero spectrogram stays dark in both.
+- The header (`components/OtoHeader.astro`) is the site's own: a ruled, mono bar with a scope that draws the hero's live waveform (`lib/scope.ts`) while the demo runs. Docs pages get it through the `Header` override (`components.ts`). Blume's `PageLayout` takes no overrides, so the custom pages render it at the top of the page and hide PageLayout's header (rendered without search, so there is one search dialog). It carries a copy of Blume's header click handlers (theme toggle, docs drawer); re-check that copy on Blume upgrades.
 - The landing page hero (`pages/index.astro`) is a live spectrogram of the visitor's own mic. `lib/oto-live.ts` runs Oto-1 Lite Clean through the same `public/demo/worklet.js`, wasm and weights as `/demo`; switching Oto off posts `bypass`, so both sides have the same 21.33 ms delay. `lib/spectrogram.ts` draws it, and paints a drawn example until the visitor starts. Without the wasm or weights (see Deployment) the hero says the live demo is unavailable rather than faking it.
 
 ## Deployment (Cloudflare Workers)

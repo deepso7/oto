@@ -1,5 +1,6 @@
 ---
 import PageLayout from "blume/components/layout/PageLayout.astro";
+import OtoHeader from "../components/OtoHeader.astro";
 import data from "blume:data";
 import { withCustomPageActions } from "../lib/navigation.ts";
 
@@ -24,7 +25,7 @@ const button =
   appleIcon={config.appleIcon}
   fontCssVars={data.fontCssVars}
   themeMode={config.theme.mode}
-  searchEnabled={config.search.enabled}
+  searchEnabled={false}
   siteUrl={config.site}
   ogEnabled={config.og.enabled}
   structuredDataEnabled={config.structuredData}
@@ -35,6 +36,7 @@ const button =
       "Run the Oto-1 noise-cancelling model in your browser: a pure-Rust kernel compiled to WebAssembly, one 512-sample hop per four render quanta inside an AudioWorklet.",
   }}
 >
+  <OtoHeader inPage route="/demo" searchEnabled={config.search.enabled} />
   <section class="mx-auto max-w-4xl px-6 py-12 text-foreground">
     <p class="font-mono text-xs uppercase tracking-[0.08em] text-accent">Browser bench</p>
     <h1 class="mt-3 font-display text-4xl font-extrabold tracking-[-0.05em] sm:text-5xl">Oto-1 in an AudioWorklet</h1>

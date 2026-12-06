@@ -105,18 +105,3 @@
   padding: 0.1em 0.35em;
   font-size: 0.88em;
 }
-
-/* A thin heat line under the sticky header, the one decorative flourish. */
-body > header,
-header.sticky {
-  border-bottom: 1px solid var(--blume-border);
-}
-header.sticky::after {
-  content: "";
-  position: absolute;
-  inset: auto 0 -1px 0;
-  height: 1px;
-  background: var(--oto-heat);
-  opacity: 0.35;
-  pointer-events: none;
-}

@@ -26,6 +26,9 @@ export interface LiveSession {
   setOn(on: boolean): void;
   /** dB per FFT bin (0 … sampleRate / 2) of what the visitor hears: Oto's output, or the delayed raw mic. */
   spectrum(out: Float32Array<ArrayBuffer>): void;
+  /** The latest `fftSize` time-domain samples of the same signal, for the header's scope. */
+  waveform(out: Float32Array<ArrayBuffer>): void;
+  readonly fftSize: number;
   /** Called when the worklet reports an overload or a runtime error; it has switched to bypass. */
   onFault?: (message: string) => void;
   stop(): void;
@@ -130,6 +133,8 @@ export async function startLive(on: boolean, signal: AbortSignal): Promise<LiveS
       bins: analyser.frequencyBinCount,
       setOn: (v) => node.port.postMessage({ type: "bypass", value: !v }),
       spectrum: (out) => analyser.getFloatFrequencyData(out),
+      waveform: (out) => analyser.getFloatTimeDomainData(out),
+      fftSize: analyser.fftSize,
       stop() {
         node.port.onmessage = null;
         stream.getTracks().forEach((t) => t.stop());
