@@ -45,7 +45,7 @@ const {
 const path = route.startsWith("/") ? route : `/${route}`;
 const links = [
   { label: "Docs", href: "/docs", on: path.startsWith("/docs") && !path.startsWith("/docs/cli") },
-  { label: "Demo", href: "/demo", on: path.startsWith("/demo") },
+  { label: "Demo", href: "/demo", on: path.startsWith("/demo"), phoneHidden: true },
   { label: "CLI", href: "/docs/cli", on: path.startsWith("/docs/cli"), wide: true },
   { label: "GitHub", href: REPO, wide: true },
 ];
@@ -55,6 +55,8 @@ const showNavToggle = !inPage && hasDrawer && hasSidebar;
 // from blume/src/components/layout/Header.astro (2.2.7) because replacing the header drops
 // them. Re-check on Blume upgrades.
 const clickScript = `(()=>{const dr=()=>{const h=document.querySelector("[data-blume-header]");if(h){document.documentElement.style.setProperty("--blume-drawer-top",h.getBoundingClientRect().bottom+"px");}};const save=(k,v)=>{try{localStorage.setItem(k,v);}catch{}};document.addEventListener("click",(e)=>{const t=e.target.closest("[data-blume-theme-toggle]");if(t){const d=document.documentElement;const next=d.dataset.theme==="dark"?"light":"dark";const s=document.createElement("style");s.appendChild(document.createTextNode("*,*::before,*::after{transition:none!important}"));document.head.appendChild(s);d.dataset.theme=next;window.getComputedStyle(d).opacity;setTimeout(()=>document.head.removeChild(s),1);save("blume-theme",next);}const n=e.target.closest("[data-blume-nav-toggle]");if(n){const d=document.documentElement;const open=d.toggleAttribute("data-blume-nav-open");if(open){dr();}}const b=e.target.closest("[data-blume-banner-dismiss]");if(b){document.documentElement.setAttribute("data-blume-banner-hidden","");requestAnimationFrame(dr);const bar=b.closest("[data-blume-banner]");const k=bar&&bar.getAttribute("data-banner-key");if(k){save("blume-banner:"+k,"1");}}});addEventListener("resize",()=>{const d=document.documentElement;if(!d.hasAttribute("data-blume-nav-open")){return;}if(matchMedia("(min-width:64rem)").matches){d.removeAttribute("data-blume-nav-open");}else{dr();}});})();`;
+// Re-run on every client-router swap (data-astro-rerun), since the swap brings a fresh skip link.
+const skipScript = `document.querySelector('a[href="#blume-content"]')?.setAttribute("href","#oto-content");`;
 ---
 
 <header class="oh" data-oto-header data-blume-header={inPage ? undefined : ""}>
@@ -89,7 +91,7 @@ const clickScript = `(()=>{const dr=()=>{const h=document.querySelector("[data-b
     {
       links.map((l) => (
         <a
-          class:list={["oh-link", { "oh-wide": l.wide }]}
+          class:list={["oh-link", { "oh-wide": l.wide, "oh-not-phone": l.phoneHidden }]}
           href={l.href}
           aria-current={l.on ? "page" : undefined}
         >
@@ -125,12 +127,18 @@ const clickScript = `(()=>{const dr=()=>{const h=document.querySelector("[data-b
       )
     }
   </div>
-  <a class="oh-dl" href="/#download">
+  <a class="oh-dl" href="/#download" aria-label="Download Oto">
     <span class="oh-dl-label">Download</span>
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v13M6 11l6 6 6-6M5 20h14" /></svg>
   </a>
 </header>
 {!inPage && <script is:inline set:html={clickScript} />}
+{
+  /* Custom pages: Blume's "Skip to content" targets <main>, which this header sits inside, so
+     point it just past the header instead. */
+  inPage && <span id="oto-content" tabindex="-1" class="oh-skip-target"></span>
+}
+{inPage && <script is:inline data-astro-rerun set:html={skipScript} />}
 
 <script>
   import { watchScope, type ScopeSource } from "../lib/scope.ts";
@@ -352,8 +360,11 @@ const clickScript = `(()=>{const dr=()=>{const h=document.querySelector("[data-b
   }
   .oh-scope canvas {
     flex: 1;
-    min-width: 2.5rem;
+    min-width: 0;
     height: 1.5rem;
+  }
+  .oh-scope span {
+    flex-shrink: 0;
   }
   .oh-scope .oh-live-on {
     color: var(--blume-accent);
@@ -424,6 +435,9 @@ const clickScript = `(()=>{const dr=()=>{const h=document.querySelector("[data-b
   .oh-dl:hover {
     filter: brightness(1.08);
   }
+  .oh .oh-dl:focus-visible {
+    outline-color: var(--blume-accent-foreground);
+  }
   .oh :focus-visible {
     outline: 2px solid var(--blume-accent);
     outline-offset: -2px;
@@ -434,14 +448,21 @@ const clickScript = `(()=>{const dr=()=>{const h=document.querySelector("[data-b
       display: none !important;
     }
   }
+  /* Too narrow for the status text beside the trace; the hero's own status line says the same. */
+  @media (max-width: 49.99rem) {
+    .oh-scope span {
+      display: none;
+    }
+  }
   @media (max-width: 40rem) {
     .oh {
       font-size: 0.7rem;
     }
+    /* Phones keep the theme toggle and search; the live status shows in the hero just below,
+       and Demo is one tap away in the docs. */
     .oh-brand small,
-    .oh-scope span,
     .oh-dl-label,
-    .oh-theme {
+    .oh-not-phone {
       display: none !important;
     }
     .oh-brand {
@@ -474,6 +495,10 @@ const clickScript = `(()=>{const dr=()=>{const h=document.querySelector("[data-b
     }
   }
 
+  .oh-skip-target {
+    display: block;
+    outline: none;
+  }
   /* Custom pages: PageLayout's own header gives way to this one (see the note at the top). */
   body:has(main [data-oto-header]) > header[data-blume-header] {
     display: none;

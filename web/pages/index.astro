@@ -462,6 +462,9 @@ const downloads = [
       if (leaving.signal.aborted) return s.stop();
       session = s;
       session.onFault = (message) => {
+        // The worklet has fallen back to bypass: show Oto as off everywhere (switch, spectrogram
+        // mark, header scope) before saying why.
+        if (on) setOn(false);
         status.textContent = message;
         sw.disabled = true;
       };
