@@ -397,7 +397,8 @@ const downloads = [
     const mono = getComputedStyle(document.documentElement).getPropertyValue("--blume-font-mono").trim() || "monospace";
     const spec = new Spectrogram(canvas, `500 11px ${mono}`);
 
-    let alive = true;
+    // Aborted on teardown: cancels a start still waiting on assets, the mic prompt or the worklet.
+    const leaving = new AbortController();
     let session: LiveSession | null = null;
     let starting = false;
     let on = false;
@@ -445,16 +446,16 @@ const downloads = [
       status.textContent = "Loading Oto-1 and asking for your mic…";
       let s: LiveSession;
       try {
-        s = await startLive(false);
+        s = await startLive(false, leaving.signal);
       } catch (e) {
         starting = false;
+        if (leaving.signal.aborted) return;
         goLabel.textContent = "Start with my mic";
         status.textContent = e instanceof LiveError ? ERRORS[e.code] : ERRORS.worklet;
         return;
       }
       starting = false;
-      // The visitor navigated away while the mic prompt or the model load was pending.
-      if (!alive) return s.stop();
+      if (leaving.signal.aborted) return s.stop();
       session = s;
       session.onFault = (message) => {
         status.textContent = message;
@@ -504,7 +505,7 @@ const downloads = [
     resize.observe(canvas);
 
     return () => {
-      alive = false;
+      leaving.abort();
       cancelAnimationFrame(paint);
       if (session) stop();
       removeEventListener("keydown", onKey);

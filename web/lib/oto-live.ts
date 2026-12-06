@@ -9,7 +9,7 @@ const SIMD_PROBE = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 
 const MODEL = "/demo/models/oto1_lite_clean.otow";
 const FFT_SIZE = 2048;
 
-export type LiveErrorCode = "mic-denied" | "no-mic" | "unsupported" | "assets" | "sample-rate" | "worklet";
+export type LiveErrorCode = "mic-denied" | "no-mic" | "unsupported" | "assets" | "sample-rate" | "worklet" | "aborted";
 
 export class LiveError extends Error {
   constructor(
@@ -56,19 +56,35 @@ export function preload() {
   return assets;
 }
 
-export async function startLive(on: boolean): Promise<LiveSession> {
+/**
+ * Start Oto-1 on the visitor's mic. Aborting `signal` (the page navigating away) rejects with
+ * code "aborted" and releases anything acquired so far, including a mic granted afterwards.
+ */
+export async function startLive(on: boolean, signal: AbortSignal): Promise<LiveSession> {
   if (!navigator.mediaDevices?.getUserMedia || typeof AudioWorkletNode === "undefined") {
     throw new LiveError("unsupported", "This browser can't run the live demo (no AudioWorklet or microphone access).");
   }
+  const aborted = new Promise<never>((_, reject) => {
+    const fire = () => reject(new LiveError("aborted", "Stopped before it started."));
+    if (signal.aborted) fire();
+    else signal.addEventListener("abort", fire, { once: true });
+  });
+  aborted.catch(() => {});
+  const until = <T>(p: Promise<T>) => Promise.race([p, aborted]);
+
   // Assets first: a deploy missing the wasm fails here, before the visitor is asked for their mic.
-  const { bytes, weights } = await preload();
+  const { bytes, weights } = await until(preload());
   let stream: MediaStream;
+  // Before the context: Safari may change the hardware rate when capture starts.
+  const capture = navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 },
+  });
+  // A mic granted after an abort is released straight away.
+  capture.then((s) => signal.aborted && s.getTracks().forEach((t) => t.stop())).catch(() => {});
   try {
-    // Before the context: Safari may change the hardware rate when capture starts.
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 },
-    });
+    stream = await until(capture);
   } catch (e) {
+    if (e instanceof LiveError) throw e;
     const name = (e as DOMException)?.name;
     if (name === "NotFoundError" || name === "OverconstrainedError") throw new LiveError("no-mic", "No microphone found.");
     throw new LiveError("mic-denied", "Microphone access was blocked.");
@@ -79,15 +95,16 @@ export async function startLive(on: boolean): Promise<LiveSession> {
     if (ctx.sampleRate !== 48000) {
       throw new LiveError("sample-rate", `Your browser opened audio at ${ctx.sampleRate} Hz; the browser demo needs 48 kHz.`);
     }
-    await ctx.audioWorklet.addModule("/demo/worklet.js");
+    await until(ctx.audioWorklet.addModule("/demo/worklet.js"));
     const node = new AudioWorkletNode(ctx, "oto-processor", {
       processorOptions: { arch: 1, seed: 1, voicePreset: 0, isolating: false, weights, bytes, warmup: 300, forcedBypass: !on },
     });
-    // The processor answers its first render with `ready` or `error`; wait for it so a failed
-    // init is reported as a start failure instead of a stuck bypass.
-    const init = new Promise<{ type: string }>((resolve) => {
+    // The processor answers its first render with `ready` or `error`. Start counts only once the
+    // context is running and the processor is ready; an error, a stall or an abort fails it.
+    const init = new Promise<void>((resolve, reject) => {
       node.port.onmessage = (e: MessageEvent) => {
-        if (e.data?.type === "ready" || e.data?.type === "error") resolve(e.data);
+        if (e.data?.type === "ready") resolve();
+        if (e.data?.type === "error") reject(new LiveError("worklet", "Oto-1 couldn't start in this browser."));
       };
     });
     const src = ctx.createMediaStreamSource(stream);
@@ -95,9 +112,15 @@ export async function startLive(on: boolean): Promise<LiveSession> {
     analyser.fftSize = FFT_SIZE;
     analyser.smoothingTimeConstant = 0.2;
     src.connect(node).connect(analyser).connect(ctx.destination);
-    await ctx.resume();
-    const first = await Promise.race([init, new Promise<null>((r) => setTimeout(() => r(null), 10000))]);
-    if (first?.type !== "ready") throw new LiveError("worklet", "Oto-1 couldn't start in this browser.");
+    let timer = 0;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = window.setTimeout(() => reject(new LiveError("worklet", "Oto-1 took too long to start.")), 10000);
+    });
+    try {
+      await until(Promise.race([Promise.all([ctx.resume(), init]), deadline]));
+    } finally {
+      clearTimeout(timer);
+    }
 
     const live = ctx;
     const session: LiveSession = {
