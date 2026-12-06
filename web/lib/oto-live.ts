@@ -74,6 +74,8 @@ export async function startLive(on: boolean, signal: AbortSignal): Promise<LiveS
 
   // Assets first: a deploy missing the wasm fails here, before the visitor is asked for their mic.
   const { bytes, weights } = await until(preload());
+  // The abort can land between preload settling and this line; never prompt for a mic after it.
+  if (signal.aborted) throw new LiveError("aborted", "Stopped before it started.");
   let stream: MediaStream;
   // Before the context: Safari may change the hardware rate when capture starts.
   const capture = navigator.mediaDevices.getUserMedia({
