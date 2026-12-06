@@ -1,0 +1,122 @@
+/*
+ * Oto site theme: the landing page's spectrogram palette carried into the docs.
+ * Dark by default with a light theme behind the header toggle (blume.config.ts:
+ * mode "dark", toggle on). Each set is declared on its data-theme selector, which
+ * outranks Blume's built-in values. The spectrogram itself stays dark in both:
+ * it's an instrument screen (see .spec in pages/index.astro).
+ */
+:root {
+  /* Spectrogram heat scale. lib/spectrogram.ts paints the canvas with the same stops. */
+  --oto-heat-1: oklch(25.7% 0.100 306.8);
+  --oto-heat-2: oklch(46.4% 0.161 351.0);
+  --oto-heat-3: oklch(66.3% 0.190 34.8);
+  --oto-heat-4: oklch(82.1% 0.149 72.1);
+  --oto-heat-5: oklch(97.3% 0.035 91.1);
+  --blume-content-width: 44rem;
+}
+
+:root[data-theme="dark"] {
+  --blume-background: oklch(15.0% 0.013 300.1);
+  --blume-foreground: oklch(94.8% 0.011 76.6);
+  --blume-muted: oklch(19.4% 0.017 302.0);
+  --blume-muted-foreground: oklch(67.4% 0.022 308.1);
+  --blume-border: oklch(25.8% 0.021 305.6);
+  --blume-accent: oklch(72.7% 0.176 41.2);
+  --blume-accent-foreground: oklch(16.4% 0.016 48.5);
+  --blume-action: oklch(94.8% 0.011 76.6);
+  --blume-action-foreground: oklch(17.5% 0.015 304.4);
+  --blume-code-background: oklch(17.1% 0.015 304.4);
+  --blume-code-highlight: oklch(72.7% 0.176 41.2 / 0.09);
+  --blume-code-highlight-border: oklch(72.7% 0.176 41.2);
+
+  /* Surfaces and lines the landing page and docs share. */
+  --oto-card: oklch(17.1% 0.015 304.4);
+  --oto-term: oklch(13.2% 0.010 297.6);
+  --oto-chip: oklch(21.4% 0.020 303.0);
+  --oto-faint: oklch(45.8% 0.026 306.4);
+  /* Heat for text and strokes: bright on the dark ground. */
+  --oto-stroke-1: var(--oto-heat-2);
+  --oto-stroke-2: var(--oto-heat-3);
+  --oto-stroke-3: var(--oto-heat-4);
+  --oto-heat: linear-gradient(in oklch 90deg, var(--oto-heat-2), var(--oto-heat-3) 45%, var(--oto-heat-4) 80%, var(--oto-heat-5));
+
+  color-scheme: dark;
+}
+
+/* Light: warm paper and violet ink, with the heat scale pulled darker so it reads on paper. */
+:root[data-theme="light"] {
+  --blume-background: oklch(98.4% 0.006 80.0);
+  --blume-foreground: oklch(19.0% 0.020 300.0);
+  --blume-muted: oklch(95.6% 0.009 78.0);
+  --blume-muted-foreground: oklch(47.0% 0.025 305.0);
+  --blume-border: oklch(89.8% 0.012 72.0);
+  --blume-accent: oklch(57.0% 0.190 38.0);
+  --blume-accent-foreground: oklch(98.5% 0.008 80.0);
+  --blume-action: oklch(19.0% 0.020 300.0);
+  --blume-action-foreground: oklch(98.4% 0.006 80.0);
+  --blume-code-background: oklch(96.4% 0.009 76.0);
+  --blume-code-highlight: oklch(57.0% 0.190 38.0 / 0.08);
+  --blume-code-highlight-border: oklch(57.0% 0.190 38.0);
+
+  --oto-card: oklch(99.6% 0.003 80.0);
+  --oto-term: oklch(95.4% 0.010 76.0);
+  --oto-chip: oklch(94.5% 0.012 74.0);
+  --oto-faint: oklch(70.0% 0.020 305.0);
+  --oto-stroke-1: oklch(45.0% 0.170 351.0);
+  --oto-stroke-2: oklch(57.0% 0.200 34.8);
+  --oto-stroke-3: oklch(66.0% 0.160 60.0);
+  --oto-heat: linear-gradient(in oklch 90deg, var(--oto-stroke-1), var(--oto-stroke-2) 55%, var(--oto-stroke-3));
+
+  color-scheme: light;
+}
+
+::selection {
+  background: color-mix(in oklch, var(--blume-accent) 35%, transparent);
+  color: var(--blume-foreground);
+}
+
+/* Headings: the display face at its heaviest, tight like the landing page. */
+#blume-content :is(h1, h2) {
+  font-weight: 800;
+  letter-spacing: -0.045em;
+}
+#blume-content h3 {
+  font-weight: 700;
+  letter-spacing: -0.03em;
+}
+
+/* Prose links: body-colour text, accent underline. */
+#blume-content article a:not([class]) {
+  color: var(--blume-foreground);
+  text-decoration-line: underline;
+  text-decoration-color: color-mix(in oklch, var(--blume-accent) 55%, transparent);
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 3px;
+}
+#blume-content article a:not([class]):hover {
+  text-decoration-color: var(--blume-accent);
+}
+
+/* Inline code: mono on a faint chip. */
+#blume-content article :not(pre) > code {
+  background: var(--oto-chip);
+  border: 1px solid var(--blume-border);
+  border-radius: 5px;
+  padding: 0.1em 0.35em;
+  font-size: 0.88em;
+}
+
+/* A thin heat line under the sticky header, the one decorative flourish. */
+body > header,
+header.sticky {
+  border-bottom: 1px solid var(--blume-border);
+}
+header.sticky::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 -1px 0;
+  height: 1px;
+  background: var(--oto-heat);
+  opacity: 0.35;
+  pointer-events: none;
+}

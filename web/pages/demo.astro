@@ -36,12 +36,16 @@ const button =
   }}
 >
   <section class="mx-auto max-w-4xl px-6 py-12 text-foreground">
-    <h1 class="text-3xl font-semibold tracking-tight">Oto-1 in an AudioWorklet</h1>
-    <p class="mt-4 text-muted-foreground">
+    <p class="font-mono text-xs uppercase tracking-[0.08em] text-accent">Browser bench</p>
+    <h1 class="mt-3 font-display text-4xl font-extrabold tracking-[-0.05em] sm:text-5xl">Oto-1 in an AudioWorklet</h1>
+    <p class="mt-3 text-sm text-muted-foreground">
+      Just want to hear Oto? <a class="font-medium text-foreground underline decoration-accent/60 underline-offset-4 hover:decoration-accent" href="/">Try it live on the home page</a>. This page is for timing the kernel and testing models.
+    </p>
+    <p class="mt-6 leading-relaxed text-muted-foreground">
       The pure-Rust Oto-1 kernel compiled to <code>wasm32-unknown-unknown</code> (no wasm-bindgen, zero
-      imports) runs one 512-sample hop per four 128-sample render quanta inside the worklet. Pick
+      imports) runs one 512-sample hop per four 128-sample render quanta inside the worklet. Pick{" "}
       <strong>Oto-1 Lite Clean / Isolate</strong> (374K) for live browser mic use within the 2 ms
-      single-quantum budget, or try the full-size <strong>Oto-1 Clean / Isolate</strong> (1.1M Q8)
+      single-quantum budget, or try the full-size{" "}<strong>Oto-1 Clean / Isolate</strong> (1.1M Q8)
       desktop models (which may trip the 2 ms overload guard on power-saving cores), random benchmark
       weights, or any <code>.otow</code> file. The Voice Enhancer (presence-gated EQ, auto-gain and
       compression, then a −1 dBFS limiter) switches live and adds no delay. Chain delay is 1024 samples
