@@ -356,127 +356,162 @@ const downloads = [
   import { LiveError, preload, startLive, type LiveSession } from "../lib/oto-live.ts";
   import { Spectrogram } from "../lib/spectrogram.ts";
 
-  // Show the download links for the visitor's OS. Without JavaScript (or on any other OS) the
-  // macOS links stay and the Download section lists everything.
-  type UAData = { platform?: string };
-  const ua = navigator as Navigator & { userAgentData?: UAData };
-  const platform = `${ua.userAgentData?.platform ?? ""} ${navigator.platform} ${navigator.userAgent}`;
-  const isLinux = /linux/i.test(platform) && !/android|cros/i.test(platform);
-  const isMac = /mac/i.test(platform) && !/iphone|ipad/i.test(platform);
-  if (isLinux) {
-    document.querySelectorAll<HTMLElement>('a[data-os="mac"]').forEach((el) => (el.hidden = true));
-    document.querySelectorAll<HTMLElement>('a[data-os="linux"]').forEach((el) => (el.hidden = false));
-  }
-  const yours = isLinux ? "linux" : isMac ? "mac" : null;
-  if (yours) document.querySelector<HTMLElement>(`[data-platform="${yours}"] .is-yours`)?.removeAttribute("hidden");
+  // Blume pages use Astro's client router: this module runs once, but the home page can be
+  // swapped in and out without a reload. So bind on every `astro:page-load` and release the mic,
+  // listeners and observer on `astro:before-swap` (like /demo's main.js).
+  let teardown: (() => void) | null = null;
+  document.addEventListener("astro:before-swap", () => {
+    teardown?.();
+    teardown = null;
+  });
+  document.addEventListener("astro:page-load", () => {
+    teardown?.();
+    teardown = bindHome();
+  });
 
-  // ── Live spectrogram ──
-  const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
-  const canvas = $<HTMLCanvasElement>("spec-canvas");
-  const go = $<HTMLButtonElement>("spec-go");
-  const goLabel = $("spec-go-label");
-  const sw = $<HTMLButtonElement>("spec-switch");
-  const status = $("spec-status");
-  const dot = $("spec-dot");
-  const mono = getComputedStyle(document.documentElement).getPropertyValue("--blume-font-mono").trim() || "monospace";
-  const spec = new Spectrogram(canvas, `500 11px ${mono}`);
+  function bindHome(): (() => void) | null {
+    const canvas = document.getElementById("spec-canvas") as HTMLCanvasElement | null;
+    if (!canvas) return null;
 
-  let session: LiveSession | null = null;
-  let starting = false;
-  let on = false;
-  let raf = 0;
-  let bins = new Float32Array(0);
-
-  const ERRORS: Record<string, string> = {
-    "mic-denied": "Microphone blocked · allow it in the address bar and try again",
-    "no-mic": "No microphone found",
-    unsupported: "This browser can't run the live demo · try Chrome, Firefox or Safari",
-    assets: "Live demo unavailable right now · download Oto to try it",
-    "sample-rate": "Your audio runs at an unsupported rate · download Oto to try it",
-    worklet: "Oto-1 couldn't start in this browser · download Oto to try it",
-  };
-
-  function setOn(v: boolean) {
-    on = v;
-    sw.setAttribute("aria-checked", String(v));
-    session?.setOn(v);
-    if (session) spec.mark(v ? "Oto on" : "Oto off");
-  }
-
-  function frame() {
-    if (!session) return;
-    session.spectrum(bins);
-    spec.pushSpectrum(bins, session.sampleRate);
-    raf = requestAnimationFrame(frame);
-  }
-
-  function stop(message = "Stopped · start again any time") {
-    cancelAnimationFrame(raf);
-    session?.stop();
-    session = null;
-    go.classList.remove("live");
-    goLabel.textContent = "Start with my mic";
-    sw.disabled = true;
-    dot.classList.remove("on");
-    status.textContent = message;
-  }
-
-  async function start() {
-    if (starting) return;
-    starting = true;
-    goLabel.textContent = "Starting…";
-    status.textContent = "Loading Oto-1 and asking for your mic…";
-    try {
-      session = await startLive(false);
-    } catch (e) {
-      starting = false;
-      goLabel.textContent = "Start with my mic";
-      status.textContent = e instanceof LiveError ? ERRORS[e.code] : ERRORS.worklet;
-      return;
+    // Show the download links for the visitor's OS. Without JavaScript (or on any other OS) the
+    // macOS links stay and the Download section lists everything.
+    type UAData = { platform?: string };
+    const ua = navigator as Navigator & { userAgentData?: UAData };
+    const platform = `${ua.userAgentData?.platform ?? ""} ${navigator.platform} ${navigator.userAgent}`;
+    const isLinux = /linux/i.test(platform) && !/android|cros/i.test(platform);
+    const isMac = /mac/i.test(platform) && !/iphone|ipad/i.test(platform);
+    if (isLinux) {
+      document.querySelectorAll<HTMLElement>('a[data-os="mac"]').forEach((el) => (el.hidden = true));
+      document.querySelectorAll<HTMLElement>('a[data-os="linux"]').forEach((el) => (el.hidden = false));
     }
-    starting = false;
-    session.onFault = (message) => {
-      status.textContent = message;
-      sw.disabled = true;
+    const yours = isLinux ? "linux" : isMac ? "mac" : null;
+    if (yours) document.querySelector<HTMLElement>(`[data-platform="${yours}"] .is-yours`)?.removeAttribute("hidden");
+
+    // ── Live spectrogram ──
+    const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+    const go = $<HTMLButtonElement>("spec-go");
+    const goLabel = $("spec-go-label");
+    const sw = $<HTMLButtonElement>("spec-switch");
+    const status = $("spec-status");
+    const dot = $("spec-dot");
+    const mono = getComputedStyle(document.documentElement).getPropertyValue("--blume-font-mono").trim() || "monospace";
+    const spec = new Spectrogram(canvas, `500 11px ${mono}`);
+
+    let alive = true;
+    let session: LiveSession | null = null;
+    let starting = false;
+    let on = false;
+    let raf = 0;
+    let bins = new Float32Array(0);
+
+    const ERRORS: Record<string, string> = {
+      "mic-denied": "Microphone blocked · allow it in the address bar and try again",
+      "no-mic": "No microphone found",
+      unsupported: "This browser can't run the live demo · try Chrome, Firefox or Safari",
+      assets: "Live demo unavailable right now · download Oto to try it",
+      "sample-rate": "Your audio runs at an unsupported rate · download Oto to try it",
+      worklet: "Oto-1 couldn't start in this browser · download Oto to try it",
     };
-    bins = new Float32Array(session.bins);
-    // No clear: the example scrolls off to the left as the visitor's own audio comes in.
-    setOn(false);
-    go.classList.add("live");
-    goLabel.textContent = "Stop";
-    sw.disabled = false;
-    dot.classList.add("on");
-    status.textContent = "Live · your mic, Oto off · talk, then switch Oto on (or press Space)";
-    frame();
+
+    function setOn(v: boolean) {
+      on = v;
+      sw.setAttribute("aria-checked", String(v));
+      session?.setOn(v);
+      if (session) spec.mark(v ? "Oto on" : "Oto off");
+    }
+
+    function frame() {
+      if (!session) return;
+      session.spectrum(bins);
+      spec.pushSpectrum(bins, session.sampleRate);
+      raf = requestAnimationFrame(frame);
+    }
+
+    function stop(message = "Stopped · start again any time") {
+      cancelAnimationFrame(raf);
+      session?.stop();
+      session = null;
+      go.classList.remove("live");
+      goLabel.textContent = "Start with my mic";
+      sw.disabled = true;
+      dot.classList.remove("on");
+      status.textContent = message;
+    }
+
+    async function start() {
+      if (starting) return;
+      starting = true;
+      goLabel.textContent = "Starting…";
+      status.textContent = "Loading Oto-1 and asking for your mic…";
+      let s: LiveSession;
+      try {
+        s = await startLive(false);
+      } catch (e) {
+        starting = false;
+        goLabel.textContent = "Start with my mic";
+        status.textContent = e instanceof LiveError ? ERRORS[e.code] : ERRORS.worklet;
+        return;
+      }
+      starting = false;
+      // The visitor navigated away while the mic prompt or the model load was pending.
+      if (!alive) return s.stop();
+      session = s;
+      session.onFault = (message) => {
+        status.textContent = message;
+        sw.disabled = true;
+      };
+      bins = new Float32Array(session.bins);
+      // No clear: the example scrolls off to the left as the visitor's own audio comes in.
+      setOn(false);
+      go.classList.add("live");
+      goLabel.textContent = "Stop";
+      sw.disabled = false;
+      dot.classList.add("on");
+      status.textContent = "Live · your mic, Oto off · talk, then switch Oto on (or press Space)";
+      frame();
+    }
+
+    const warm = () => void preload().catch(() => {});
+    go.addEventListener("pointerenter", warm, { once: true });
+    go.addEventListener("focus", warm, { once: true });
+    go.addEventListener("click", () => (session ? stop() : void start()));
+    sw.addEventListener("click", () => {
+      setOn(!on);
+      status.textContent = on ? "Live · Oto on · that's what your calls would hear" : "Live · Oto off · your raw mic";
+    });
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (e.code !== "Space" || e.repeat || !session || sw.disabled || t?.closest("input, textarea, select, button, a, [contenteditable]")) return;
+      e.preventDefault();
+      sw.click();
+    };
+    addEventListener("keydown", onKey);
+    // Stop the mic when the page is hidden (tab switch, bfcache) so the browser's recording
+    // indicator never outlives the demo.
+    const onHide = () => session && stop();
+    addEventListener("pagehide", onHide);
+
+    // Paint once layout has settled (fonts and the header can move the canvas box).
+    const paint = requestAnimationFrame(() => spec.paintExample());
+    let width = canvas.getBoundingClientRect().width;
+    const resize = new ResizeObserver(() => {
+      const w = canvas.getBoundingClientRect().width;
+      if (Math.abs(w - width) < 2) return;
+      width = w;
+      if (session) spec.resize();
+      else spec.paintExample();
+    });
+    resize.observe(canvas);
+
+    return () => {
+      alive = false;
+      cancelAnimationFrame(paint);
+      if (session) stop();
+      removeEventListener("keydown", onKey);
+      removeEventListener("pagehide", onHide);
+      resize.disconnect();
+    };
   }
-
-  go.addEventListener("pointerenter", () => void preload().catch(() => {}), { once: true });
-  go.addEventListener("focus", () => void preload().catch(() => {}), { once: true });
-  go.addEventListener("click", () => (session ? stop() : void start()));
-  sw.addEventListener("click", () => {
-    setOn(!on);
-    status.textContent = on ? "Live · Oto on · that's what your calls would hear" : "Live · Oto off · your raw mic";
-  });
-  addEventListener("keydown", (e) => {
-    const t = e.target as HTMLElement | null;
-    if (e.code !== "Space" || !session || sw.disabled || t?.closest("input, textarea, select, button, a, [contenteditable]")) return;
-    e.preventDefault();
-    sw.click();
-  });
-  // Stop the mic when the page is hidden (tab switch, bfcache) so the browser's recording
-  // indicator never outlives the demo.
-  addEventListener("pagehide", () => session && stop());
-
-  // Paint once layout has settled (fonts and the header can move the canvas box).
-  requestAnimationFrame(() => spec.paintExample());
-  let width = canvas.getBoundingClientRect().width;
-  new ResizeObserver(() => {
-    const w = canvas.getBoundingClientRect().width;
-    if (Math.abs(w - width) < 2) return;
-    width = w;
-    if (session) spec.resize();
-    else spec.paintExample();
-  }).observe(canvas);
 </script>
 
 <style>

@@ -60,7 +60,8 @@ export async function startLive(on: boolean): Promise<LiveSession> {
   if (!navigator.mediaDevices?.getUserMedia || typeof AudioWorkletNode === "undefined") {
     throw new LiveError("unsupported", "This browser can't run the live demo (no AudioWorklet or microphone access).");
   }
-  const loaded = preload();
+  // Assets first: a deploy missing the wasm fails here, before the visitor is asked for their mic.
+  const { bytes, weights } = await preload();
   let stream: MediaStream;
   try {
     // Before the context: Safari may change the hardware rate when capture starts.
@@ -72,48 +73,53 @@ export async function startLive(on: boolean): Promise<LiveSession> {
     if (name === "NotFoundError" || name === "OverconstrainedError") throw new LiveError("no-mic", "No microphone found.");
     throw new LiveError("mic-denied", "Microphone access was blocked.");
   }
-  const ctx = new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
-  const fail = (err: unknown): never => {
-    stream.getTracks().forEach((t) => t.stop());
-    void ctx.close().catch(() => {});
-    throw err;
-  };
-  if (ctx.sampleRate !== 48000) {
-    fail(new LiveError("sample-rate", `Your browser opened audio at ${ctx.sampleRate} Hz; the browser demo needs 48 kHz.`));
-  }
-  let node: AudioWorkletNode;
+  let ctx: AudioContext | null = null;
   try {
-    const { bytes, weights } = await loaded;
+    ctx = new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
+    if (ctx.sampleRate !== 48000) {
+      throw new LiveError("sample-rate", `Your browser opened audio at ${ctx.sampleRate} Hz; the browser demo needs 48 kHz.`);
+    }
     await ctx.audioWorklet.addModule("/demo/worklet.js");
-    node = new AudioWorkletNode(ctx, "oto-processor", {
+    const node = new AudioWorkletNode(ctx, "oto-processor", {
       processorOptions: { arch: 1, seed: 1, voicePreset: 0, isolating: false, weights, bytes, warmup: 300, forcedBypass: !on },
     });
+    // The processor answers its first render with `ready` or `error`; wait for it so a failed
+    // init is reported as a start failure instead of a stuck bypass.
+    const init = new Promise<{ type: string }>((resolve) => {
+      node.port.onmessage = (e: MessageEvent) => {
+        if (e.data?.type === "ready" || e.data?.type === "error") resolve(e.data);
+      };
+    });
+    const src = ctx.createMediaStreamSource(stream);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = FFT_SIZE;
+    analyser.smoothingTimeConstant = 0.2;
+    src.connect(node).connect(analyser).connect(ctx.destination);
+    await ctx.resume();
+    const first = await Promise.race([init, new Promise<null>((r) => setTimeout(() => r(null), 10000))]);
+    if (first?.type !== "ready") throw new LiveError("worklet", "Oto-1 couldn't start in this browser.");
+
+    const live = ctx;
+    const session: LiveSession = {
+      sampleRate: live.sampleRate,
+      bins: analyser.frequencyBinCount,
+      setOn: (v) => node.port.postMessage({ type: "bypass", value: !v }),
+      spectrum: (out) => analyser.getFloatFrequencyData(out),
+      stop() {
+        node.port.onmessage = null;
+        stream.getTracks().forEach((t) => t.stop());
+        void live.close().catch(() => {});
+      },
+    };
+    node.port.onmessage = (e: MessageEvent) => {
+      const d = e.data;
+      if (d?.type === "overload") session.onFault?.("This device is too slow for live Oto-1 in the browser, so it switched to bypass.");
+      if (d?.type === "error") session.onFault?.(d.code === "sampleRate" ? d.message : "Oto-1 hit an error and switched to bypass.");
+    };
+    return session;
   } catch (e) {
-    return fail(e instanceof LiveError ? e : new LiveError("worklet", "Oto-1 couldn't start in this browser."));
+    stream.getTracks().forEach((t) => t.stop());
+    void ctx?.close().catch(() => {});
+    throw e instanceof LiveError ? e : new LiveError("worklet", "Oto-1 couldn't start in this browser.");
   }
-
-  const src = ctx.createMediaStreamSource(stream);
-  const analyser = ctx.createAnalyser();
-  analyser.fftSize = FFT_SIZE;
-  analyser.smoothingTimeConstant = 0.2;
-  src.connect(node).connect(analyser).connect(ctx.destination);
-
-  const session: LiveSession = {
-    sampleRate: ctx.sampleRate,
-    bins: analyser.frequencyBinCount,
-    setOn: (v) => node.port.postMessage({ type: "bypass", value: !v }),
-    spectrum: (out) => analyser.getFloatFrequencyData(out),
-    stop() {
-      node.port.onmessage = null;
-      stream.getTracks().forEach((t) => t.stop());
-      void ctx.close().catch(() => {});
-    },
-  };
-  node.port.onmessage = (e: MessageEvent) => {
-    const d = e.data;
-    if (d?.type === "overload") session.onFault?.("This device is too slow for live Oto-1 in the browser, so it switched to bypass.");
-    if (d?.type === "error") session.onFault?.(d.code === "sampleRate" ? d.message : "Oto-1 hit an error and switched to bypass.");
-  };
-  await ctx.resume();
-  return session;
 }
