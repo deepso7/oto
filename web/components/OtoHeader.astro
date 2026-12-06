@@ -55,10 +55,17 @@ const showNavToggle = !inPage && hasDrawer && hasSidebar;
 // from blume/src/components/layout/Header.astro (2.2.7) because replacing the header drops
 // them. Re-check on Blume upgrades.
 const clickScript = `(()=>{const dr=()=>{const h=document.querySelector("[data-blume-header]");if(h){document.documentElement.style.setProperty("--blume-drawer-top",h.getBoundingClientRect().bottom+"px");}};const save=(k,v)=>{try{localStorage.setItem(k,v);}catch{}};document.addEventListener("click",(e)=>{const t=e.target.closest("[data-blume-theme-toggle]");if(t){const d=document.documentElement;const next=d.dataset.theme==="dark"?"light":"dark";const s=document.createElement("style");s.appendChild(document.createTextNode("*,*::before,*::after{transition:none!important}"));document.head.appendChild(s);d.dataset.theme=next;window.getComputedStyle(d).opacity;setTimeout(()=>document.head.removeChild(s),1);save("blume-theme",next);}const n=e.target.closest("[data-blume-nav-toggle]");if(n){const d=document.documentElement;const open=d.toggleAttribute("data-blume-nav-open");if(open){dr();}}const b=e.target.closest("[data-blume-banner-dismiss]");if(b){document.documentElement.setAttribute("data-blume-banner-hidden","");requestAnimationFrame(dr);const bar=b.closest("[data-blume-banner]");const k=bar&&bar.getAttribute("data-banner-key");if(k){save("blume-banner:"+k,"1");}}});addEventListener("resize",()=>{const d=document.documentElement;if(!d.hasAttribute("data-blume-nav-open")){return;}if(matchMedia("(min-width:64rem)").matches){d.removeAttribute("data-blume-nav-open");}else{dr();}});})();`;
-// Re-run on every client-router swap (data-astro-rerun), since the swap brings a fresh skip link.
-const skipScript = `document.querySelector('a[href="#blume-content"]')?.setAttribute("href","#oto-content");`;
 ---
 
+{
+  /* Custom pages: Blume's "Skip to content" targets <main>, which this header sits inside, so
+     it is hidden (below) and this one skips past the header instead. */
+  inPage && (
+    <a class="oh-skip" href="#oto-content">
+      Skip to content
+    </a>
+  )
+}
 <header class="oh" data-oto-header data-blume-header={inPage ? undefined : ""}>
   {
     showNavToggle && (
@@ -80,7 +87,7 @@ const skipScript = `document.querySelector('a[href="#blume-content"]')?.setAttri
       <circle cx="512" cy="512" r="78" stroke-width="44" />
       <path d="M662 458V566M704 416V608M746 458V566M788 494V530" />
     </svg>
-    <span>Oto</span>
+    <span class="oh-name">Oto</span>
     <small>v{VERSION}</small>
   </a>
   <div class="oh-scope" aria-hidden="true">
@@ -134,12 +141,7 @@ const skipScript = `document.querySelector('a[href="#blume-content"]')?.setAttri
   </a>
 </header>
 {!inPage && <script is:inline set:html={clickScript} />}
-{
-  /* Custom pages: Blume's "Skip to content" targets <main>, which this header sits inside, so
-     point it just past the header instead. */
-  inPage && <span id="oto-content" tabindex="-1" class="oh-skip-target"></span>
-}
-{inPage && <script is:inline data-astro-rerun set:html={skipScript} />}
+{inPage && <span id="oto-content" tabindex="-1" class="oh-skip-target"></span>}
 
 <script>
   import { watchScope, type ScopeSource } from "../lib/scope.ts";
@@ -380,18 +382,30 @@ const skipScript = `document.querySelector('a[href="#blume-content"]')?.setAttri
     }
   }
   /* Live: an on/off dot beside the trace, at every width. */
+  /* Off: a ring; on: a filled dot. Shape as well as colour, so forced-colors mode tells them apart. */
   .oh-dot {
     display: none;
     flex-shrink: 0;
-    width: 7px;
-    height: 7px;
+    width: 8px;
+    height: 8px;
     border-radius: 9px;
-    background: var(--blume-muted-foreground);
+    border: 1.5px solid var(--blume-muted-foreground);
   }
   .oh-scope[data-live] .oh-dot {
     display: block;
   }
+  @media (forced-colors: active) {
+    .oh-dot {
+      forced-color-adjust: none;
+      border-color: CanvasText;
+    }
+    .oh-scope[data-on] .oh-dot {
+      background: CanvasText !important;
+      border-color: CanvasText !important;
+    }
+  }
   .oh-scope[data-on] .oh-dot {
+    border-color: var(--blume-accent);
     background: var(--blume-accent);
     box-shadow: 0 0 8px var(--blume-accent);
   }
@@ -500,7 +514,8 @@ const skipScript = `document.querySelector('a[href="#blume-content"]')?.setAttri
       margin-left: auto;
     }
     .oh-scope {
-      padding: 0 0.75rem;
+      padding: 0 0.6rem;
+      gap: 0.5rem;
     }
     .oh-link {
       padding: 0 0.85rem;
@@ -518,6 +533,26 @@ const skipScript = `document.querySelector('a[href="#blume-content"]')?.setAttri
     }
   }
 
+  @media (max-width: 22rem) {
+    .oh-name {
+      display: none;
+    }
+  }
+  .oh-skip {
+    position: absolute;
+    left: -999px;
+    top: 0;
+    z-index: 100;
+    padding: 0.5rem 1rem;
+    background: var(--blume-accent);
+    color: var(--blume-accent-foreground);
+  }
+  .oh-skip:focus {
+    left: 0;
+  }
+  body:has(main [data-oto-header]) > a[href="#blume-content"] {
+    display: none;
+  }
   .oh-skip-target {
     display: block;
     outline: none;
