@@ -26,11 +26,19 @@ export default defineConfig({
 
   logo: { image: "/logo.svg", text: "Oto", href: "/" },
 
+  // One look for the landing page, the demo and the docs. The spectrogram hero
+  // sets the palette: violet-black ground, orange-to-cream heat for signal. Dark
+  // by default; the header toggle switches to the light set in theme.css.
   theme: {
-    accent: { light: "#2F6FDB", dark: "#4A97F8" },
+    accent: { light: "oklch(57.0% 0.190 38.0)", dark: "oklch(72.7% 0.176 41.2)" },
+    background: { light: "oklch(98.4% 0.006 80.0)", dark: "oklch(15.0% 0.013 300.1)" },
     radius: "md",
-    mode: "system",
-    fonts: { display: "inter-tight", body: "inter", mono: "geist-mono" },
+    mode: "dark",
+    fonts: {
+      display: { name: "Bricolage Grotesque", weights: [500, 600, 700, 800] },
+      body: { name: "DM Sans", weights: [400, 500, 600] },
+      mono: { name: "DM Mono", weights: [400, 500] },
+    },
   },
 
   navigation: {

@@ -1,5 +1,6 @@
 ---
 import PageLayout from "blume/components/layout/PageLayout.astro";
+import OtoHeader from "../components/OtoHeader.astro";
 import data from "blume:data";
 import { withCustomPageActions } from "../lib/navigation.ts";
 import {
@@ -12,93 +13,55 @@ import {
   REPO,
   VERSION,
 } from "../lib/release.ts";
+import { freqPos } from "../lib/spectrogram.ts";
 
 const { config } = data;
 
-// Hero signal-flow bars. Raw: ragged, uneven and faint (the room). Clean: an
-// even, steady speech envelope. Deterministic so every build renders the same.
-const BAR_COUNT = 24;
-const BAR_STEP = 12;
-const BAR_HEIGHT = 64;
-const rawBars = Array.from({ length: BAR_COUNT }, (_, i) => {
-  const h = 10 + ((i * 37 + 11) % 23) * 2 + ((i * 13) % 5) * 1.5;
-  return { x: 6 + i * BAR_STEP, h: Math.min(h, 58), o: 0.28 + ((i * 7) % 5) * 0.07 };
-});
-const cleanBars = Array.from({ length: BAR_COUNT }, (_, i) => {
-  const t = i / (BAR_COUNT - 1);
-  const h = 14 + 30 * Math.sin(Math.PI * t) * (0.82 + 0.18 * Math.cos(i * 1.3));
-  return { x: 6 + i * BAR_STEP, h: Math.round(h) };
-});
-const barsWidth = BAR_COUNT * BAR_STEP;
+const axis = [100, 300, 1000, 3000, 10000].map((f) => ({
+  label: f >= 1000 ? `${f / 1000}k` : String(f),
+  top: `${(freqPos(f) * 100).toFixed(2)}%`,
+}));
+
+const removes = [
+  { tag: "removes", name: "Fans & hum", body: "The steady noise under everything.", gone: true },
+  { tag: "removes", name: "Keyboards", body: "Clicks and clacks between your words.", gone: true },
+  { tag: "isolate mode", name: "Other voices", body: "People talking near you, or silence. Never raw audio.", gone: true },
+  { tag: "keeps", name: "You", body: "Your natural voice, with optional Warm or Broadcast shaping.", gone: false },
+];
 
 const metrics = [
   { value: "21.3 ms", label: "Oto-1 chain delay at 48 kHz" },
-  { value: "0%", label: "Idle CPU when no app is recording" },
+  { value: "0%", label: "CPU when no app is recording" },
   { value: "733 KiB", label: "Pure-Rust neural model weights" },
-  { value: "100%", label: "Local on CPU · Zero telemetry" },
-];
-
-const reasons = [
-  {
-    icon: "apps",
-    title: "Works in every app",
-    body: 'Pick "Oto Microphone" once. Zoom, Meet, Discord, Slack, OBS, Firefox, and DAWs all get the same clean signal with tunable strength.',
-  },
-  {
-    icon: "shield",
-    title: "Fail-closed Voice Isolation",
-    body: "Switch from Noise Cancellation to Voice Isolation to strip out nearby voices too. On load or inference fault, Oto-1 Isolate outputs silence—never leaking your raw mic.",
-  },
-  {
-    icon: "sliders",
-    title: "Zero-delay Voice Enhancer",
-    body: "Presence-gated EQ, auto-gain, compression, and a −1 dBFS limiter run inside the same hop. Your voice stays even; pauses never pump room noise.",
-  },
-  {
-    icon: "idle",
-    title: "Silent when idle",
-    body: "No background fan spin, no Electron shell, no GPU wakeups. Audio stops flowing the instant your call ends, dropping CPU usage to 0%.",
-  },
+  { value: "0", label: "Bytes of audio sent anywhere" },
 ];
 
 const modes = [
   {
     name: "Oto-1 Clean",
     badge: "Noise Cancellation",
-    body: "Removes fans, keyboards, traffic, and room hum while keeping natural voice timbre. Dial in Light, Balanced, or Strong attenuation.",
+    body: "Removes fans, keyboards, traffic and room hum while keeping your voice's natural timbre. Light, Balanced or Strong.",
   },
   {
     name: "Oto-1 Isolate",
     badge: "Voice Isolation",
-    body: "Strips both background noise and other people talking near you. Verified fail-closed across every fault path with oto fault-check.",
+    body: "Removes background noise and other people talking near you. On any load or inference fault it outputs silence, never your raw mic.",
   },
 ];
 
 const models = [
-  { model: "Oto-1 Clean", role: "Default", delay: "21.33 ms", placement: "Inline Rust", licence: "MIT / Apache-2.0", own: true },
-  { model: "Oto-1 Isolate", role: "Voice Isolation", delay: "21.33 ms", placement: "Inline · Fail-closed", licence: "MIT / Apache-2.0", own: true },
-  { model: "Oto-1 Lite Clean", role: "Lighter Noise Cancellation", delay: "21.33 ms", placement: "Inline Rust", licence: "MIT / Apache-2.0", own: true },
-  { model: "Oto-1 Lite Isolate", role: "Lighter Voice Isolation", delay: "21.33 ms", placement: "Inline · Fail-closed", licence: "MIT / Apache-2.0", own: true },
+  { model: "Oto-1 Clean", role: "Noise Cancellation (default)", placement: "Inline Rust" },
+  { model: "Oto-1 Isolate", role: "Voice Isolation", placement: "Inline · fail-closed" },
+  { model: "Oto-1 Lite Clean", role: "Lighter Noise Cancellation", placement: "Inline Rust" },
+  { model: "Oto-1 Lite Isolate", role: "Lighter Voice Isolation", placement: "Inline · fail-closed" },
 ];
 
 // Each preset carries a sketch of its tonal shape (x: 0..120, y: 0..40, 20 = flat).
 const presets = [
-  { name: "Off", body: "Disables EQ, auto-gain, and compression—only the denoiser and −1 dBFS limiter remain.", curve: "M0 20 L120 20" },
-  {
-    name: "Natural",
-    body: "Subtle clarity and level consistency for everyday Zoom, Meet, and Slack calls.",
-    curve: "M0 22 C20 22 34 21 48 20 S72 14 82 15 S104 19 120 20",
-  },
-  {
-    name: "Warm",
-    body: "Adds low-end body and tames harshness on thin laptop and headset mics.",
-    curve: "M0 13 C14 13 24 15 38 19 S70 21 80 21 S104 25 120 27",
-  },
-  {
-    name: "Broadcast",
-    body: "Tighter compression, stronger presence, and steady loudness for podcasts and streams.",
-    curve: "M0 26 C14 25 26 22 40 18 S66 9 80 9 S104 15 120 18",
-  },
+  { name: "Off", body: "No EQ, auto-gain or compression. Only the denoiser and a −1 dBFS limiter.", curve: "M0 20 L120 20" },
+  { name: "Natural", body: "Subtle clarity and steady levels for everyday calls.", curve: "M0 22 C20 22 34 21 48 20 S72 14 82 15 S104 19 120 20" },
+  { name: "Warm", body: "More body, less harshness on thin laptop and headset mics.", curve: "M0 13 C14 13 24 15 38 19 S70 21 80 21 S104 25 120 27" },
+  { name: "Broadcast", body: "Tighter compression and presence for podcasts and streams.", curve: "M0 26 C14 25 26 22 40 18 S66 9 80 9 S104 15 120 18" },
 ];
 
 const cli = [
@@ -106,11 +69,6 @@ const cli = [
   "oto process interview.wav interview-clean.wav --enhance broadcast",
   "oto latency --stimulus speech",
 ];
-// Rendered as one string: Astro keeps template indentation inside <pre>. The
-// lines are static, so escaping `&` and `<` is all they need.
-const cliHtml = cli
-  .map((line) => `<span class="select-none text-muted-foreground" aria-hidden="true">$ </span>${line.replace(/&/g, "&amp;").replace(/</g, "&lt;")}`)
-  .join("\n");
 
 // Every download, per OS. The hero and closing buttons show the visitor's OS (see the script at
 // the bottom); this list always shows everything.
@@ -119,9 +77,7 @@ const downloads = [
     os: "mac",
     name: "macOS",
     floor: "macOS 12+ · Apple silicon & Intel",
-    items: [
-      { label: "Disk image", file: MAC_DMG.file, href: MAC_DMG.href, note: "Signed and notarized. Updates itself." },
-    ],
+    items: [{ label: "Disk image", file: MAC_DMG.file, href: MAC_DMG.href, note: "Signed and notarized. Updates itself." }],
     command: BREW_INSTALL,
   },
   {
@@ -136,16 +92,6 @@ const downloads = [
     command: `sudo apt install ./${LINUX_DEB.file}`,
   },
 ];
-
-const eyebrow = "font-mono text-xs font-medium uppercase tracking-[0.14em] text-accent";
-const h2 = "mt-3 font-display text-3xl font-semibold tracking-[-0.03em] text-balance sm:text-4xl";
-const intro = "mt-4 max-w-2xl text-base leading-relaxed text-muted-foreground sm:text-lg text-pretty";
-const btnPrimary =
-  "btn-primary inline-flex h-11 items-center justify-center gap-2 rounded-blume px-5 text-sm font-medium text-accent-foreground shadow-sm transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent";
-const btnSecondary =
-  "inline-flex h-11 items-center justify-center gap-2 rounded-blume border border-border bg-background px-5 text-sm font-medium text-foreground transition hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent";
-const textLink =
-  "inline-flex items-center gap-1 text-sm font-medium text-accent underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent";
 ---
 
 <PageLayout
@@ -158,510 +104,250 @@ const textLink =
   appleIcon={config.appleIcon}
   fontCssVars={data.fontCssVars}
   themeMode={config.theme.mode}
-  searchEnabled={config.search.enabled}
+  searchEnabled={false}
   siteUrl={config.site}
   ogEnabled={config.og.enabled}
   structuredDataEnabled={config.structuredData}
   page={{
-    title: "Oto — Your microphone, minus the room.",
+    title: "Oto — Your mic, minus the room.",
     description:
-      'A realtime, local, open-source noise-cancelling virtual microphone for macOS and Linux. Pick "Oto Microphone" in any app and get clean, studio-shaped speech.',
+      'A realtime, local, open-source noise-cancelling virtual microphone for macOS and Linux. Hear it on your own voice in the browser, then pick "Oto Microphone" in any app.',
     route: "/",
   }}
 >
-  <div class="oto-landing text-foreground">
-    {/* ───────────────────────────── 1. Hero ───────────────────────────── */}
-    <section class="hero relative overflow-hidden border-b border-border">
-      <div class="hero-grid" aria-hidden="true"></div>
-      <div
-        class="relative mx-auto grid max-w-6xl items-center gap-12 px-5 pt-16 pb-14 sm:px-8 sm:pt-20 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.02fr)] lg:gap-14 lg:pt-24 lg:pb-20"
-      >
-        <div class="min-w-0">
-          <p
-            class="inline-block rounded-xl border border-border bg-background/70 px-3 py-1 font-mono text-[11px] leading-relaxed tabular-nums text-muted-foreground backdrop-blur sm:rounded-full sm:text-xs"
-          >
-            <span class="me-2 inline-block size-1.5 -translate-y-px rounded-full bg-accent align-middle" aria-hidden="true"></span>
-            v{VERSION} · macOS 12+ · Linux (PipeWire) · Open source (MIT / Apache-2.0)
-          </p>
-          <h1
-            class="mt-6 font-display text-[2.6rem] leading-[1.02] font-semibold tracking-[-0.045em] text-balance sm:text-6xl lg:text-[4.1rem]"
-          >
-            Your microphone, minus the room.
-          </h1>
-          <p class="mt-6 max-w-xl text-base leading-relaxed text-muted-foreground sm:text-lg text-pretty">
-            Oto creates a virtual microphone that cleans your voice locally in Rust before any app hears it. Pick
-            "Oto Microphone" in Zoom, Meet, Discord, OBS, Audacity, or Firefox—and leave background noise behind.
-          </p>
-          <div class="mt-8 flex flex-wrap items-center gap-3">
-            <a class={btnPrimary} href={MAC_DMG.href} data-os="mac">
-              <svg viewBox="0 0 16 16" class="size-4" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
-                <path d="M8 2.5v7.5M4.75 7 8 10.25 11.25 7M3 13h10" stroke-linecap="round" stroke-linejoin="round"></path>
-              </svg>
-              Download for macOS
-            </a>
-            <a class={btnPrimary} href="#download" data-os="linux" hidden>
-              <svg viewBox="0 0 16 16" class="size-4" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
-                <path d="M8 2.5v7.5M4.75 7 8 10.25 11.25 7M3 13h10" stroke-linecap="round" stroke-linejoin="round"></path>
-              </svg>
-              Download for Linux
-            </a>
-            <a class={btnSecondary} href="/demo">Try in browser</a>
-            <a class:list={[textLink, "px-1"]} href="/docs">Read the docs →</a>
-          </div>
+  <OtoHeader inPage route="/" searchEnabled={config.search.enabled} />
+  <div class="oto">
+    {/* ───────────── Hero: headline + live spectrogram ───────────── */}
+    <section class="hero" aria-labelledby="hero-heading">
+      <div class="wrap head">
+        <div>
+          <p class="kicker mono">v{VERSION} · macOS &amp; Linux · free and open source</p>
+          <h1 id="hero-heading">Your mic,<br />minus <span class="room">the room</span>.</h1>
         </div>
-
-        {/* Menu-bar popover mockup, modeled on Oto.app. */}
-        <div class="min-w-0">
-          <div
-            class="stage"
-            role="img"
-            aria-label="Oto menu-bar popover: Noise Cancellation active, Strength Balanced, Voice Enhancer Natural, running Oto-1 Clean at 21.3 ms."
-          >
-            <div class="menubar" aria-hidden="true">
-              <span class="menubar-dots"><i></i><i></i><i></i></span>
-              <span class="menubar-right">
-                <span class="menubar-item is-open">
-                  <svg viewBox="216 384 592 256" class="h-2.5 w-auto" fill="none" stroke="currentColor" stroke-width="44" stroke-linecap="round">
-                    <path d="M236 476V548M320 440V584" stroke-opacity=".55"></path>
-                    <circle cx="512" cy="512" r="78" stroke-width="54"></circle>
-                    <path d="M704 440V584M788 476V548"></path>
-                  </svg>
-                </span>
-                <span class="menubar-item">
-                  <svg viewBox="0 0 20 12" class="h-2.5 w-auto" fill="none" stroke="currentColor" stroke-width="1.4">
-                    <rect x="1" y="1.5" width="15" height="9" rx="2.4"></rect>
-                    <rect x="3" y="3.5" width="9" height="5" rx="1" fill="currentColor" stroke="none"></rect>
-                    <path d="M18 5v2" stroke-linecap="round"></path>
-                  </svg>
-                </span>
-                <span class="menubar-clock tabular-nums">Mon 9:41</span>
-              </span>
-            </div>
-
-            <div class="popover" aria-hidden="true">
-              <div class="flex items-center justify-between">
-                <span class="flex items-center gap-2 text-[13px] font-semibold tracking-tight">
-                  <span class="app-tile">
-                    <svg viewBox="216 384 592 256" class="w-3.5" fill="none" stroke="#fff" stroke-width="44" stroke-linecap="round">
-                      <path d="M236 476V548M320 440V584" stroke-opacity=".6"></path>
-                      <circle cx="512" cy="512" r="78" stroke-width="54"></circle>
-                      <path d="M704 440V584M788 476V548"></path>
-                    </svg>
-                  </span>
-                  Oto
-                </span>
-                <span class="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
-                  <span class="live-dot"></span>
-                  Active
-                </span>
-              </div>
-
-              <div class="seg mt-3.5 grid-cols-2">
-                <span class="is-on">Noise Cancellation</span>
-                <span>Voice Isolation</span>
-              </div>
-
-              <div class="mt-4 space-y-2.5">
-                <div class="meter-row">
-                  <span class="meter-label">In</span>
-                  <span class="meter"><span class="meter-fill meter-in"></span></span>
-                </div>
-                <div class="meter-row">
-                  <span class="meter-label">Out</span>
-                  <span class="meter"><span class="meter-fill meter-out"></span></span>
-                </div>
-              </div>
-
-              <p class="pop-label mt-4">Strength</p>
-              <div class="seg mt-1.5 grid-cols-3">
-                <span>Light</span>
-                <span class="is-on">Balanced</span>
-                <span>Strong</span>
-              </div>
-
-              <p class="pop-label mt-3.5">Voice Enhancer</p>
-              <div class="seg mt-1.5 grid-cols-4">
-                <span>Off</span>
-                <span class="is-on">Natural</span>
-                <span>Warm</span>
-                <span>Broadcast</span>
-              </div>
-
-              <div class="pop-footer mt-4 pt-3 font-mono text-[10.5px] tabular-nums text-muted-foreground">
-                Oto-1 Clean · 21.3 ms · 0% idle
-              </div>
-            </div>
-          </div>
+        <div class="head-side">
+          <p>
+            This is a live picture of sound. <strong>Start it, talk, then switch Oto on.</strong> The static is your room;
+            the bright stripes are you.
+          </p>
+          <p class="head-links">
+            <a href={MAC_DMG.href} data-os="mac">Download for macOS ↓</a>
+            <a href="#download" data-os="linux" hidden>Download for Linux ↓</a>
+            <a href="/docs">Read the docs →</a>
+          </p>
         </div>
       </div>
 
-      {/* Acoustic signal flow: Raw mic -> Oto-1 -> Oto Microphone. */}
-      <div class="relative mx-auto max-w-6xl px-5 pb-14 sm:px-8 lg:pb-20">
-        <figure
-          class="flow rounded-blume border border-border bg-background/80 px-4 py-6 backdrop-blur sm:px-8 sm:py-8"
-          aria-label="Signal flow: the raw microphone signal passes through Oto-1 (21.3 ms) and comes out as Oto Microphone."
-        >
-          <div class="flow-row" aria-hidden="true">
-            <svg class="flow-bars" viewBox={`0 0 ${barsWidth} ${BAR_HEIGHT}`} preserveAspectRatio="xMidYMid meet">
-              {
-                rawBars.map((bar) => (
-                  <line
-                    x1={bar.x}
-                    x2={bar.x}
-                    y1={(BAR_HEIGHT - bar.h) / 2}
-                    y2={(BAR_HEIGHT + bar.h) / 2}
-                    stroke="currentColor"
-                    stroke-opacity={bar.o}
-                    stroke-width="4"
-                    stroke-linecap="round"
-                    class="text-muted-foreground"
-                  />
-                ))
-              }
-            </svg>
-            <span class="flow-wire"></span>
-            <svg class="flow-lens" viewBox="0 0 96 96">
-              <defs>
-                <linearGradient id="oto-lens" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0" stop-color="#4392F7"></stop>
-                  <stop offset="1" stop-color="#285CC2"></stop>
-                </linearGradient>
-                <radialGradient id="oto-glow">
-                  <stop offset="0" stop-color="#4392F7" stop-opacity=".42"></stop>
-                  <stop offset="1" stop-color="#4392F7" stop-opacity="0"></stop>
-                </radialGradient>
-              </defs>
-              <circle cx="48" cy="48" r="47" fill="url(#oto-glow)"></circle>
-              <circle cx="48" cy="48" r="22" fill="none" stroke="url(#oto-lens)" stroke-width="11"></circle>
-              <circle cx="48" cy="48" r="33" fill="none" stroke="currentColor" stroke-opacity=".14" stroke-width="1" class="text-foreground"></circle>
-            </svg>
-            <span class="flow-wire is-clean"></span>
-            <svg class="flow-bars" viewBox={`0 0 ${barsWidth} ${BAR_HEIGHT}`} preserveAspectRatio="xMidYMid meet">
-              {
-                cleanBars.map((bar) => (
-                  <line
-                    x1={bar.x}
-                    x2={bar.x}
-                    y1={(BAR_HEIGHT - bar.h) / 2}
-                    y2={(BAR_HEIGHT + bar.h) / 2}
-                    stroke="currentColor"
-                    stroke-width="4"
-                    stroke-linecap="round"
-                    class="text-accent"
-                  />
-                ))
-              }
-            </svg>
-          </div>
-          <figcaption class="flow-row mt-4 font-mono text-[10.5px] tabular-nums sm:text-xs">
-            <span class="flow-caption text-muted-foreground">Raw mic</span>
-            <span class="flow-caption-mid font-medium text-accent">Oto-1 · 21.3 ms</span>
-            <span class="flow-caption text-foreground">Oto Microphone</span>
-          </figcaption>
-        </figure>
+      <div class="spec" id="spec">
+        <canvas id="spec-canvas" role="img" aria-label="Spectrogram: a voice in a noisy room with Oto off, then the same voice with only the voice left when Oto is on."></canvas>
+        <div class="axis mono" aria-hidden="true">
+          {axis.map((a) => <span style={`top:${a.top}`}>{a.label}</span>)}
+        </div>
+        <p class="spec-status mono" aria-live="polite"><i id="spec-dot"></i><span id="spec-status">Example · not your mic yet</span></p>
+        <div class="dock">
+          <button class="go" id="spec-go" type="button"><span class="rec" aria-hidden="true"></span><span id="spec-go-label">Start with my mic</span></button>
+          <button class="switch" id="spec-switch" type="button" role="switch" aria-checked="false" disabled>
+            <span class="track" aria-hidden="true"></span>Oto
+          </button>
+        </div>
+      </div>
+      <div class="wrap hint mono">
+        <span>🎧 Headphones on, or you'll hear yourself twice</span>
+        <span>Same <b>21 ms</b> delay with Oto on and off · nothing leaves this tab</span>
       </div>
     </section>
 
-    {/* ───────────────────────────── 2. Metrics ───────────────────────────── */}
-    <section class="border-b border-border" aria-label="Key metrics">
-      <dl class="mx-auto grid max-w-6xl grid-cols-2 lg:grid-cols-4">
-        {
-          metrics.map((metric, i) => (
-            <div
-              class:list={[
-                "flex flex-col gap-1.5 px-5 py-8 sm:px-8 sm:py-10",
-                i % 2 === 1 && "border-l border-border",
-                i >= 2 && "border-t border-border lg:border-t-0",
-                i === 2 && "lg:border-l",
-              ]}
-            >
-              <dt class="text-xs leading-snug text-muted-foreground sm:text-sm">{metric.label}</dt>
-              <dd class="order-first font-display text-3xl font-semibold tracking-[-0.04em] tabular-nums sm:text-4xl">{metric.value}</dd>
-            </div>
-          ))
-        }
-      </dl>
+    {/* ───────────── What it removes ───────────── */}
+    <section class="removes" aria-label="What Oto removes">
+      {
+        removes.map((r) => (
+          <div>
+            <small class="mono">{r.tag}</small>
+            <h3 class:list={{ gone: r.gone }}>{r.name}</h3>
+            <p>{r.body}</p>
+          </div>
+        ))
+      }
     </section>
 
-    {/* ───────────────────────────── 3. Why Oto ───────────────────────────── */}
-    <section class="mx-auto max-w-6xl px-5 py-20 sm:px-8 sm:py-28" aria-labelledby="why-heading">
-      <p class={eyebrow}>Built like an audio plug-in</p>
-      <h2 id="why-heading" class={h2}>Every app gets a clean voice.</h2>
-      <p class={intro}>
-        Per-app voice isolation disappears the moment you open Firefox, Audacity, OBS, or a DAW. Oto works one layer
-        deeper—at the OS audio level.
+    {/* ───────────── How it works ───────────── */}
+    <section class="wrap block how" aria-labelledby="how-heading">
+      <h2 id="how-heading">One microphone,<br />every app.</h2>
+      <div>
+        <div class="flow mono" aria-label="Signal flow">
+          <span>Your mic</span><em aria-hidden="true">→</em><span class="hot">Oto-1 · Rust · your CPU</span><em aria-hidden="true">→</em><span
+            >“Oto Microphone”</span
+          ><em aria-hidden="true">→</em><span>Zoom · Meet · Discord · OBS · DAWs</span>
+        </div>
+        <p class="lede">
+          Pick “Oto Microphone” once and every app gets the clean signal, including the ones that never had noise
+          suppression: Firefox, Audacity, OBS and your DAW. No cloud, no account, no telemetry.
+        </p>
+      </div>
+    </section>
+    <dl class="metrics">
+      {
+        metrics.map((m) => (
+          <div>
+            <dt>{m.label}</dt>
+            <dd class="mono">{m.value}</dd>
+          </div>
+        ))
+      }
+    </dl>
+
+    {/* ───────────── Oto-1 ───────────── */}
+    <section class="wrap block" aria-labelledby="engine-heading">
+      <p class="eyebrow mono">Oto-1 engine</p>
+      <h2 id="engine-heading">Our own neural denoiser, in pure Rust.</h2>
+      <p class="lede">
+        Oto-1 runs inside the realtime audio callback with no heap allocations and no ML runtime: 21.33 ms chain delay,
+        trained on permissively licensed audio, MIT / Apache-2.0.
       </p>
-      <div class="tiles mt-12 grid gap-px overflow-hidden rounded-blume border border-border bg-border sm:grid-cols-2 lg:grid-cols-4">
+      <div class="modes">
         {
-          reasons.map((reason) => (
-            <article class="flex flex-col bg-background p-6 sm:p-7">
-              <span class="icon-chip" aria-hidden="true">
-                <svg viewBox="0 0 20 20" class="size-[18px]" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-                  {reason.icon === "apps" && (
-                    <>
-                      <rect x="3" y="3" width="5.5" height="5.5" rx="1.4" />
-                      <rect x="11.5" y="3" width="5.5" height="5.5" rx="1.4" />
-                      <rect x="3" y="11.5" width="5.5" height="5.5" rx="1.4" />
-                      <rect x="11.5" y="11.5" width="5.5" height="5.5" rx="1.4" />
-                    </>
-                  )}
-                  {reason.icon === "shield" && (
-                    <>
-                      <path d="M10 2.75 4 5v4.6c0 3.7 2.5 6.4 6 7.65 3.5-1.25 6-3.95 6-7.65V5l-6-2.25Z" />
-                      <path d="M7.5 10h5" />
-                    </>
-                  )}
-                  {reason.icon === "sliders" && (
-                    <>
-                      <path d="M5 3v14M10 3v14M15 3v14" stroke-opacity=".45" />
-                      <circle cx="5" cy="12" r="1.9" fill="currentColor" />
-                      <circle cx="10" cy="6.5" r="1.9" fill="currentColor" />
-                      <circle cx="15" cy="10" r="1.9" fill="currentColor" />
-                    </>
-                  )}
-                  {reason.icon === "idle" && (
-                    <>
-                      <circle cx="10" cy="10" r="7" />
-                      <path d="M6.5 10h7" />
-                    </>
-                  )}
-                </svg>
-              </span>
-              <h3 class="mt-5 text-[15px] font-semibold tracking-tight">{reason.title}</h3>
-              <p class="mt-2 text-sm leading-relaxed text-muted-foreground">{reason.body}</p>
+          modes.map((m) => (
+            <article class="card">
+              <div class="card-top">
+                <h3>{m.name}</h3>
+                <span class="badge mono">{m.badge}</span>
+              </div>
+              <p>{m.body}</p>
             </article>
           ))
         }
       </div>
-    </section>
-
-    {/* ───────────────────────────── 4. Modes & Models ───────────────────────────── */}
-    <section class="border-y border-border bg-muted/40" aria-labelledby="engine-heading">
-      <div class="mx-auto max-w-6xl px-5 py-20 sm:px-8 sm:py-28">
-        <p class={eyebrow}>Oto-1 engine</p>
-        <h2 id="engine-heading" class={h2}>Our own pure-Rust neural denoiser.</h2>
-        <p class={intro}>
-          Oto-1 runs inline inside the realtime audio callback with zero heap allocations and zero external ML
-          runtimes—21.33 ms chain delay, trained on permissively licensed audio, and dual-licensed MIT / Apache-2.0.
-        </p>
-
-        <div class="mt-12 grid gap-4 md:grid-cols-2">
-          {
-            modes.map((mode) => (
-              <article class="rounded-blume border border-border bg-background p-6 sm:p-8">
-                <div class="flex flex-wrap items-center justify-between gap-3">
-                  <h3 class="font-display text-xl font-semibold tracking-[-0.02em]">{mode.name}</h3>
-                  <span class="badge">{mode.badge}</span>
-                </div>
-                <p class="mt-3 text-sm leading-relaxed text-muted-foreground sm:text-[15px]">{mode.body}</p>
-              </article>
-            ))
-          }
-        </div>
-
-        <div class="mt-4 overflow-x-auto rounded-blume border border-border bg-background">
-          <table class="w-full min-w-[40rem] border-collapse text-left text-sm">
-            <thead>
-              <tr class="border-b border-border">
-                {
-                  ["Model", "Role", "Chain delay", "Placement", "Licence"].map((col) => (
-                    <th scope="col" class="px-5 py-3 font-mono text-[11px] font-medium uppercase tracking-[0.12em] text-muted-foreground">
-                      {col}
-                    </th>
-                  ))
-                }
-              </tr>
-            </thead>
-            <tbody>
-              {
-                models.map((row) => (
-                  <tr class="border-b border-border last:border-b-0">
-                    <th scope="row" class="px-5 py-3.5 font-medium whitespace-nowrap">
-                      <span class="inline-flex items-center gap-2">
-                        <span class:list={["size-1.5 rounded-full", row.own ? "bg-accent" : "bg-border"]} aria-hidden="true" />
-                        {row.model}
-                      </span>
-                    </th>
-                    <td class="px-5 py-3.5 whitespace-nowrap text-muted-foreground">{row.role}</td>
-                    <td class:list={["px-5 py-3.5 font-mono whitespace-nowrap tabular-nums", row.own ? "text-foreground" : "text-muted-foreground"]}>
-                      {row.delay}
-                    </td>
-                    <td class="px-5 py-3.5 whitespace-nowrap text-muted-foreground">{row.placement}</td>
-                    <td class="px-5 py-3.5 whitespace-nowrap text-muted-foreground">{row.licence}</td>
-                  </tr>
-                ))
-              }
-            </tbody>
-          </table>
-        </div>
-        <p class="mt-5">
-          <a class={textLink} href="/docs/modes-and-models">Compare all models in the docs →</a>
-        </p>
+      <div class="models card">
+        <table>
+          <thead>
+            <tr><th scope="col">Model</th><th scope="col">Role</th><th scope="col">Chain delay</th><th scope="col">Placement</th></tr>
+          </thead>
+          <tbody>
+            {
+              models.map((row) => (
+                <tr>
+                  <th scope="row">{row.model}</th>
+                  <td>{row.role}</td>
+                  <td class="mono">21.33 ms</td>
+                  <td>{row.placement}</td>
+                </tr>
+              ))
+            }
+          </tbody>
+        </table>
       </div>
+      <p><a class="more" href="/docs/modes-and-models">Compare the models →</a></p>
     </section>
 
-    {/* ───────────────────────────── 5. Voice Enhancer ───────────────────────────── */}
-    <section class="mx-auto max-w-6xl px-5 py-20 sm:px-8 sm:py-28" aria-labelledby="enhancer-heading">
-      <p class={eyebrow}>Voice Enhancer</p>
-      <h2 id="enhancer-heading" class={h2}>Sound closer to the mic, with 0 ms added latency.</h2>
-      <p class={intro}>
-        Loudness tracking only runs while your voice is present, so pauses stay quiet. Switch presets live during a call
-        with click-free crossfades.
+    {/* ───────────── Voice Enhancer ───────────── */}
+    <section class="wrap block" aria-labelledby="enhancer-heading">
+      <p class="eyebrow mono">Voice Enhancer</p>
+      <h2 id="enhancer-heading">Sound closer to the mic, with no added delay.</h2>
+      <p class="lede">
+        EQ, auto-gain, compression and a limiter run in the same hop as Oto-1. Loudness tracking only follows your voice,
+        so pauses stay quiet. Presets switch live without clicks.
       </p>
-      <div class="mt-12 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      <div class="presets">
         {
-          presets.map((preset) => (
-            <article class="flex flex-col rounded-blume border border-border bg-background p-6">
-              <svg viewBox="0 0 120 40" class="h-10 w-full" fill="none" aria-hidden="true" preserveAspectRatio="none">
-                <path d="M0 20H120" stroke="currentColor" class="text-border" stroke-width="1" stroke-dasharray="2 3" vector-effect="non-scaling-stroke" />
+          presets.map((p) => (
+            <article class="card">
+              <svg viewBox="0 0 120 40" fill="none" aria-hidden="true" preserveAspectRatio="none">
+                <path d="M0 20H120" stroke="var(--blume-border)" stroke-dasharray="2 3" vector-effect="non-scaling-stroke" />
                 <path
-                  d={preset.curve}
-                  stroke="currentColor"
-                  class={preset.name === "Off" ? "text-muted-foreground" : "text-accent"}
-                  stroke-width="1.75"
+                  d={p.curve}
+                  stroke={p.name === "Off" ? "var(--blume-muted-foreground)" : "url(#heat)"}
+                  stroke-width="2"
                   stroke-linecap="round"
                   vector-effect="non-scaling-stroke"
                 />
               </svg>
-              <h3 class="mt-5 text-[15px] font-semibold tracking-tight">{preset.name}</h3>
-              <p class="mt-2 text-sm leading-relaxed text-muted-foreground">{preset.body}</p>
+              <h3>{p.name}</h3>
+              <p>{p.body}</p>
             </article>
           ))
         }
       </div>
+      <svg width="0" height="0" aria-hidden="true" style="position:absolute">
+        <defs>
+          <linearGradient id="heat" x1="0" x2="1">
+            <stop offset="0" style="stop-color: var(--oto-stroke-1)"></stop>
+            <stop offset=".5" style="stop-color: var(--oto-stroke-2)"></stop>
+            <stop offset="1" style="stop-color: var(--oto-stroke-3)"></stop>
+          </linearGradient>
+        </defs>
+      </svg>
     </section>
 
-    {/* ───────────────────────────── 6. Browser & CLI ───────────────────────────── */}
-    <section class="border-y border-border bg-muted/40" aria-labelledby="try-heading">
-      <div class="mx-auto max-w-6xl px-5 py-20 sm:px-8 sm:py-28">
-        <p class={eyebrow}>Try it or script it</p>
-        <h2 id="try-heading" class={h2}>Run it in your browser, or from the terminal.</h2>
-        <div class="mt-12 grid gap-4 lg:grid-cols-2">
-          <article class="flex min-w-0 flex-col rounded-blume border border-border bg-background p-6 sm:p-8">
-            <span class="badge self-start">No install</span>
-            <h3 class="mt-5 font-display text-xl font-semibold tracking-[-0.02em]">Test Oto-1 live in your browser</h3>
-            <p class="mt-3 text-sm leading-relaxed text-muted-foreground sm:text-[15px]">
-              The exact same pure-Rust Oto-1 kernel compiles to WebAssembly SIMD (zero wasm-bindgen, zero imports) and
-              runs inside an AudioWorklet. Compare raw vs cleaned live on your own mic.
-            </p>
-            <div class="ab mt-6" aria-hidden="true">
-              <div class="ab-row">
-                <span class="ab-tag">Raw</span>
-                <svg viewBox="0 0 240 24" class="h-6 w-full" preserveAspectRatio="none">
-                  <path
-                    d="M0 12 L8 7 L14 17 L22 4 L30 19 L38 9 L44 15 L52 3 L60 20 L68 8 L76 16 L84 5 L92 18 L100 10 L108 14 L116 2 L124 21 L132 9 L140 15 L148 6 L156 18 L164 11 L172 4 L180 19 L188 8 L196 16 L204 6 L212 17 L220 9 L228 15 L240 12"
-                    fill="none"
-                    stroke="currentColor"
-                    class="text-muted-foreground"
-                    stroke-opacity=".55"
-                    stroke-width="1.25"
-                    vector-effect="non-scaling-stroke"
-                  />
-                </svg>
-              </div>
-              <div class="ab-row">
-                <span class="ab-tag is-on">Oto-1</span>
-                <svg viewBox="0 0 240 24" class="h-6 w-full" preserveAspectRatio="none">
-                  <path
-                    d="M0 12 L60 12 C70 12 74 5 82 5 S94 19 102 19 S114 6 122 6 S134 17 142 17 S152 10 160 12 L240 12"
-                    fill="none"
-                    stroke="currentColor"
-                    class="text-accent"
-                    stroke-width="1.5"
-                    vector-effect="non-scaling-stroke"
-                  />
-                </svg>
-              </div>
-            </div>
-            <p class="mt-auto pt-6">
-              <a class={textLink} href="/demo">Launch /demo →</a>
-            </p>
-          </article>
-
-          <article class="flex min-w-0 flex-col rounded-blume border border-border bg-background p-6 sm:p-8">
-            <span class="badge self-start">Terminal</span>
-            <h3 class="mt-5 font-display text-xl font-semibold tracking-[-0.02em]">Drive the engine or clean WAV files</h3>
-            <p class="mt-3 text-sm leading-relaxed text-muted-foreground sm:text-[15px]">
-              Run headless, denoise recordings offline, measure real hardware latency, or audit fail-closed isolation
-              from scripts.
-            </p>
-            <div class="terminal mt-6 min-w-0 overflow-hidden rounded-blume border border-border">
-              <div class="terminal-bar" aria-hidden="true"><i></i><i></i><i></i></div>
-              <pre class="overflow-x-auto px-4 py-4 font-mono text-[12.5px] leading-[1.75]"><code set:html={cliHtml} /></pre>
-            </div>
-            <p class="mt-auto pt-6">
-              <a class={textLink} href="/docs/cli">CLI Reference →</a>
-            </p>
-          </article>
-        </div>
+    {/* ───────────── CLI + bench ───────────── */}
+    <section class="wrap block split" aria-labelledby="cli-heading">
+      <div>
+        <p class="eyebrow mono">Script it</p>
+        <h2 id="cli-heading">Or skip the app.</h2>
+        <p class="lede">
+          <code>oto</code> runs the engine headless, cleans recordings offline, measures real hardware latency and audits
+          fail-closed isolation from scripts.
+        </p>
+        <p class="links">
+          <a class="more" href="/docs/cli">CLI reference →</a>
+          <a class="more" href="/demo">Benchmark Oto-1 in your browser →</a>
+        </p>
       </div>
+      <pre class="term mono" aria-label="Example oto commands">{cli.map((line) => <span><b aria-hidden="true">$ </b>{line}{"\n"}</span>)}</pre>
     </section>
 
-    {/* ───────────────────────────── 7. Download ───────────────────────────── */}
-    <section id="download" class="mx-auto max-w-6xl scroll-mt-20 px-5 py-20 sm:px-8 sm:py-28" aria-labelledby="download-heading">
-      <p class={eyebrow}>Download · v{VERSION}</p>
-      <h2 id="download-heading" class={h2}>Get Oto for your machine.</h2>
-      <p class={intro}>
-        On macOS, Oto installs a signed Core Audio driver on first launch. On Linux it adds "Oto Microphone" to
-        PipeWire from its own process: nothing to install as root, no driver, no config files.
+    {/* ───────────── Download ───────────── */}
+    <section id="download" class="wrap block" aria-labelledby="download-heading">
+      <p class="eyebrow mono">Download · v{VERSION}</p>
+      <h2 id="download-heading">Get Oto for your machine.</h2>
+      <p class="lede">
+        On macOS, Oto installs a signed Core Audio driver on first launch. On Linux it adds “Oto Microphone” to PipeWire
+        from its own process: no driver, no root, no config files.
       </p>
-      <div class="mt-12 grid gap-4 lg:grid-cols-2">
+      <div class="downloads">
         {
           downloads.map((platform) => (
-            <article class="flex min-w-0 flex-col rounded-blume border border-border bg-background p-6 sm:p-8" data-platform={platform.os}>
-              <div class="flex flex-wrap items-center justify-between gap-3">
-                <h3 class="font-display text-xl font-semibold tracking-[-0.02em]">{platform.name}</h3>
-                <span class="badge is-yours" hidden>Your system</span>
+            <article class="card" data-platform={platform.os}>
+              <div class="card-top">
+                <h3>{platform.name}</h3>
+                <span class="badge mono is-yours" hidden>
+                  Your system
+                </span>
               </div>
-              <p class="mt-2 font-mono text-xs text-muted-foreground">{platform.floor}</p>
-              <ul class="mt-6 divide-y divide-border border-y border-border">
-                {
-                  platform.items.map((item) => (
-                    <li class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-3.5">
-                      <div class="min-w-0">
-                        <p class="text-sm font-medium">{item.label}</p>
-                        <p class="mt-0.5 text-xs leading-relaxed text-muted-foreground">{item.note}</p>
-                      </div>
-                      <a class={textLink} href={item.href}>
-                        <span class="font-mono text-xs break-all">{item.file}</span>
-                      </a>
-                    </li>
-                  ))
-                }
+              <p class="mono floor">{platform.floor}</p>
+              <ul>
+                {platform.items.map((item) => (
+                  <li>
+                    <div>
+                      <p class="item">{item.label}</p>
+                      <p class="note">{item.note}</p>
+                    </div>
+                    <a class="mono file" href={item.href}>
+                      {item.file}
+                    </a>
+                  </li>
+                ))}
               </ul>
-              <div class="terminal mt-6 min-w-0 overflow-hidden rounded-blume border border-border">
-                <pre class="overflow-x-auto px-4 py-3 font-mono text-[12.5px] leading-[1.75]"><code><span class="select-none text-muted-foreground" aria-hidden="true">$ </span>{platform.command}</code></pre>
-              </div>
+              <pre class="term mono"><b aria-hidden="true">$ </b>{platform.command}</pre>
             </article>
           ))
         }
       </div>
-      <p class="mt-5 flex flex-wrap gap-x-6 gap-y-2">
-        <a class={textLink} href="/docs/installation">Installation guide →</a>
-        <a class={textLink} href={RELEASES}>All release files and checksums →</a>
+      <p class="links">
+        <a class="more" href="/docs/installation">Installation guide →</a>
+        <a class="more" href={RELEASES}>All release files and checksums →</a>
       </p>
     </section>
 
-    {/* ───────────────────────────── 8. Closing CTA ───────────────────────────── */}
-    <section class="closing relative overflow-hidden" aria-labelledby="closing-heading">
-      <div class="relative mx-auto flex max-w-3xl flex-col items-center px-5 py-24 text-center sm:px-8 sm:py-32">
-        <img src="/oto-icon.svg" alt="" width="76" height="76" class="size-[76px]" decoding="async" />
-        <p class:list={[eyebrow, "mt-8"]}>Free and open source</p>
-        <h2 id="closing-heading" class={h2}>Your voice never leaves your machine.</h2>
-        <p class:list={[intro, "mx-auto"]}>
-          No accounts, no subscriptions, no cloud inference, and no telemetry. Signed and notarized for macOS 12+,
-          and native on Linux through PipeWire—no driver, no root.
-        </p>
-        <div class="mt-9 flex flex-wrap items-center justify-center gap-3">
-          <a class={btnPrimary} href={MAC_DMG.href} data-os="mac">Download for macOS (v{VERSION})</a>
-          <a class={btnPrimary} href="#download" data-os="linux" hidden>Download for Linux (v{VERSION})</a>
-          <a class={btnSecondary} href="/docs">Read the documentation</a>
-          <a class={btnSecondary} href={REPO}>
-            <svg viewBox="0 0 16 16" class="size-4" fill="currentColor" aria-hidden="true">
-              <path d="M8 1.2 9.9 5.1l4.3.6-3.1 3 .7 4.3L8 11l-3.8 2 .7-4.3-3.1-3 4.3-.6L8 1.2Z"></path>
-            </svg>
-            Star on GitHub
-          </a>
+    {/* ───────────── Closing ───────────── */}
+    <section class="closing" aria-labelledby="closing-heading">
+      <div class="wrap closing-in">
+        <div>
+          <h2 id="closing-heading">Free, local, <span class="heat">yours</span>.</h2>
+          <p class="mono">No account · no subscription · no cloud · MIT / Apache-2.0</p>
+        </div>
+        <div class="closing-ctas">
+          <a class="btn" href={MAC_DMG.href} data-os="mac">Download for macOS</a>
+          <a class="btn" href="#download" data-os="linux" hidden>Download for Linux</a>
+          <a class="btn ghost" href={REPO}>★ Star on GitHub</a>
         </div>
       </div>
     </section>
@@ -669,401 +355,812 @@ const textLink =
 </PageLayout>
 
 <script>
-  // Show the download button for the visitor's OS. Without JavaScript (or on any other OS) the
-  // macOS button stays and the Download section lists everything.
-  type UAData = { platform?: string };
-  const ua = navigator as Navigator & { userAgentData?: UAData };
-  const platform = `${ua.userAgentData?.platform ?? ""} ${navigator.platform} ${navigator.userAgent}`;
-  const isLinux = /linux/i.test(platform) && !/android|cros/i.test(platform);
-  const isMac = /mac/i.test(platform) && !/iphone|ipad/i.test(platform);
-  if (isLinux) {
-    document.querySelectorAll<HTMLElement>('a[data-os="mac"]').forEach((el) => (el.hidden = true));
-    document.querySelectorAll<HTMLElement>('a[data-os="linux"]').forEach((el) => (el.hidden = false));
-  }
-  const yours = isLinux ? "linux" : isMac ? "mac" : null;
-  if (yours) {
-    document.querySelector<HTMLElement>(`[data-platform="${yours}"] .is-yours`)?.removeAttribute("hidden");
+  import { LiveError, preload, startLive, type LiveSession } from "../lib/oto-live.ts";
+  import { setScopeSource } from "../lib/scope.ts";
+  import { Spectrogram } from "../lib/spectrogram.ts";
+
+  // Blume pages use Astro's client router: this module runs once, but the home page can be
+  // swapped in and out without a reload. So bind on every `astro:page-load` and release the mic,
+  // listeners and observer on `astro:before-swap` (like /demo's main.js).
+  let teardown: (() => void) | null = null;
+  document.addEventListener("astro:before-swap", () => {
+    teardown?.();
+    teardown = null;
+  });
+  document.addEventListener("astro:page-load", () => {
+    teardown?.();
+    teardown = bindHome();
+  });
+
+  function bindHome(): (() => void) | null {
+    const canvas = document.getElementById("spec-canvas") as HTMLCanvasElement | null;
+    if (!canvas) return null;
+
+    // Show the download links for the visitor's OS. Without JavaScript (or on any other OS) the
+    // macOS links stay and the Download section lists everything.
+    type UAData = { platform?: string };
+    const ua = navigator as Navigator & { userAgentData?: UAData };
+    const platform = `${ua.userAgentData?.platform ?? ""} ${navigator.platform} ${navigator.userAgent}`;
+    const isLinux = /linux/i.test(platform) && !/android|cros/i.test(platform);
+    const isMac = /mac/i.test(platform) && !/iphone|ipad/i.test(platform);
+    if (isLinux) {
+      document.querySelectorAll<HTMLElement>('a[data-os="mac"]').forEach((el) => (el.hidden = true));
+      document.querySelectorAll<HTMLElement>('a[data-os="linux"]').forEach((el) => (el.hidden = false));
+    }
+    const yours = isLinux ? "linux" : isMac ? "mac" : null;
+    if (yours) document.querySelector<HTMLElement>(`[data-platform="${yours}"] .is-yours`)?.removeAttribute("hidden");
+
+    // ── Live spectrogram ──
+    const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+    const go = $<HTMLButtonElement>("spec-go");
+    const goLabel = $("spec-go-label");
+    const sw = $<HTMLButtonElement>("spec-switch");
+    const status = $("spec-status");
+    const dot = $("spec-dot");
+    const mono = getComputedStyle(document.documentElement).getPropertyValue("--blume-font-mono").trim() || "monospace";
+    const spec = new Spectrogram(canvas, `500 11px ${mono}`);
+
+    // Aborted on teardown: cancels a start still waiting on assets, the mic prompt or the worklet.
+    const leaving = new AbortController();
+    let session: LiveSession | null = null;
+    let starting = false;
+    let on = false;
+    let raf = 0;
+    let bins = new Float32Array(0);
+
+    const ERRORS: Record<string, string> = {
+      "mic-denied": "Microphone blocked · allow it in the address bar and try again",
+      "no-mic": "No microphone found",
+      unsupported: "This browser can't run the live demo · try Chrome, Firefox or Safari",
+      assets: "Live demo unavailable right now · download Oto to try it",
+      "sample-rate": "Your audio runs at an unsupported rate · download Oto to try it",
+      worklet: "Oto-1 couldn't start in this browser · download Oto to try it",
+    };
+
+    function setOn(v: boolean) {
+      on = v;
+      sw.setAttribute("aria-checked", String(v));
+      session?.setOn(v);
+      if (session) spec.mark(v ? "Oto on" : "Oto off");
+    }
+
+    function frame() {
+      if (!session) return;
+      session.spectrum(bins);
+      spec.pushSpectrum(bins, session.sampleRate);
+      raf = requestAnimationFrame(frame);
+    }
+
+    function stop(message = "Stopped · start again any time") {
+      cancelAnimationFrame(raf);
+      if (session) setScopeSource(null);
+      session?.stop();
+      session = null;
+      go.classList.remove("live");
+      goLabel.textContent = "Start with my mic";
+      sw.disabled = true;
+      dot.classList.remove("on");
+      status.textContent = message;
+    }
+
+    async function start() {
+      if (starting) return;
+      starting = true;
+      goLabel.textContent = "Starting…";
+      status.textContent = "Loading Oto-1 and asking for your mic…";
+      let s: LiveSession;
+      try {
+        s = await startLive(false, leaving.signal);
+      } catch (e) {
+        starting = false;
+        if (leaving.signal.aborted) return;
+        goLabel.textContent = "Start with my mic";
+        status.textContent = e instanceof LiveError ? ERRORS[e.code] : ERRORS.worklet;
+        return;
+      }
+      starting = false;
+      if (leaving.signal.aborted) return s.stop();
+      session = s;
+      session.onFault = (message) => {
+        // The worklet has fallen back to bypass: show Oto as off everywhere (switch, spectrogram
+        // mark, header scope) before saying why.
+        if (on) setOn(false);
+        status.textContent = message;
+        sw.disabled = true;
+      };
+      bins = new Float32Array(session.bins);
+      // No clear: the example scrolls off to the left as the visitor's own audio comes in.
+      setOn(false);
+      go.classList.add("live");
+      goLabel.textContent = "Stop";
+      sw.disabled = false;
+      dot.classList.add("on");
+      status.textContent = "Live · your mic, Oto off · talk, then switch Oto on (or press Space)";
+      const live = session;
+      setScopeSource({ read: live.waveform, size: live.fftSize, on: () => on });
+      frame();
+    }
+
+    const warm = () => void preload().catch(() => {});
+    go.addEventListener("pointerenter", warm, { once: true });
+    go.addEventListener("focus", warm, { once: true });
+    go.addEventListener("click", () => (session ? stop() : void start()));
+    sw.addEventListener("click", () => {
+      setOn(!on);
+      status.textContent = on ? "Live · Oto on · that's what your calls would hear" : "Live · Oto off · your raw mic";
+    });
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (e.code !== "Space" || e.repeat || !session || sw.disabled || t?.closest("input, textarea, select, button, a, [contenteditable]")) return;
+      e.preventDefault();
+      sw.click();
+    };
+    addEventListener("keydown", onKey);
+    // Stop the mic when the page is hidden (tab switch, bfcache) so the browser's recording
+    // indicator never outlives the demo.
+    const onHide = () => session && stop();
+    addEventListener("pagehide", onHide);
+
+    // Paint once layout has settled (fonts and the header can move the canvas box).
+    const paint = requestAnimationFrame(() => spec.paintExample());
+    let width = canvas.getBoundingClientRect().width;
+    const resize = new ResizeObserver(() => {
+      const w = canvas.getBoundingClientRect().width;
+      if (Math.abs(w - width) < 2) return;
+      width = w;
+      if (session) spec.resize();
+      else spec.paintExample();
+    });
+    resize.observe(canvas);
+
+    return () => {
+      leaving.abort();
+      cancelAnimationFrame(paint);
+      if (session) stop();
+      removeEventListener("keydown", onKey);
+      removeEventListener("pagehide", onHide);
+      resize.disconnect();
+    };
   }
 </script>
 
 <style>
-  /* ── Brand constants (from crates/oto-app/src/view.rs) ── */
-  .oto-landing {
-    --oto-blue-1: #4392f7;
-    --oto-blue-2: #285cc2;
+  .oto {
+    --line: var(--blume-border);
+    --dim: var(--blume-muted-foreground);
+    color: var(--blume-foreground);
+    font-family: var(--blume-font-body);
   }
-
-  /* Utilities like `inline-flex` would otherwise beat the `hidden` attribute (OS-aware buttons). */
-  :global(.oto-landing [hidden]) {
+  .oto :global([hidden]) {
     display: none !important;
   }
-
-  .btn-primary {
-    background: var(--blume-accent);
-  }
-  .btn-primary:hover {
-    background: #245cc2;
-  }
-  :global([data-theme="dark"]) .btn-primary:hover {
-    background: #62a6fa;
-  }
-
-  /* ── Hero backdrop: hairline grid fading out from the top ── */
-  .hero-grid {
-    position: absolute;
-    inset: 0;
-    background-image:
-      linear-gradient(to right, var(--blume-border) 1px, transparent 1px),
-      linear-gradient(to bottom, var(--blume-border) 1px, transparent 1px);
-    background-size: 56px 56px;
-    background-position: center top;
-    mask-image: radial-gradient(ellipse 80% 70% at 50% 0%, #000 0%, transparent 75%);
-    -webkit-mask-image: radial-gradient(ellipse 80% 70% at 50% 0%, #000 0%, transparent 75%);
-    opacity: 0.55;
-    pointer-events: none;
-  }
-
-  /* ── Desktop stage behind the popover ── */
-  .stage {
-    position: relative;
-    overflow: hidden;
-    border: 1px solid var(--blume-border);
-    border-radius: calc(var(--blume-radius) * 2);
-    padding: 3.25rem 1rem 2rem;
-    background:
-      radial-gradient(120% 90% at 85% 0%, color-mix(in oklab, var(--oto-blue-1) 26%, transparent), transparent 60%),
-      radial-gradient(90% 80% at 0% 100%, color-mix(in oklab, var(--oto-blue-2) 18%, transparent), transparent 65%),
-      linear-gradient(180deg, color-mix(in oklab, var(--oto-blue-1) 9%, var(--blume-background)), var(--blume-background));
-    box-shadow: 0 1px 0 0 color-mix(in oklab, white 60%, transparent) inset;
-    display: flex;
-    justify-content: center;
-  }
-  @media (min-width: 640px) {
-    .stage {
-      padding: 3.75rem 2rem 2.5rem;
-      justify-content: flex-end;
-    }
-  }
-  :global([data-theme="dark"]) .stage {
-    background:
-      radial-gradient(120% 90% at 85% 0%, color-mix(in oklab, var(--oto-blue-1) 30%, transparent), transparent 60%),
-      radial-gradient(90% 80% at 0% 100%, color-mix(in oklab, var(--oto-blue-2) 26%, transparent), transparent 65%),
-      linear-gradient(180deg, color-mix(in oklab, var(--oto-blue-2) 14%, var(--blume-background)), var(--blume-background));
-    box-shadow: 0 1px 0 0 color-mix(in oklab, white 8%, transparent) inset;
-  }
-
-  .menubar {
-    position: absolute;
-    inset: 0 0 auto 0;
-    height: 1.75rem;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 0 0.75rem;
-    font-size: 11px;
-    font-weight: 500;
-    color: var(--blume-foreground);
-    background: color-mix(in oklab, var(--blume-background) 55%, transparent);
-    backdrop-filter: blur(18px) saturate(1.4);
-    -webkit-backdrop-filter: blur(18px) saturate(1.4);
-    border-bottom: 1px solid var(--blume-border);
-  }
-  .menubar-dots {
-    display: inline-flex;
-    gap: 0.4rem;
-  }
-  .menubar-dots i {
-    display: block;
-    width: 1.6rem;
-    height: 0.3rem;
-    border-radius: 999px;
-    background: color-mix(in oklab, var(--blume-foreground) 16%, transparent);
-  }
-  .menubar-dots i:first-child {
-    width: 0.55rem;
-  }
-  .menubar-right {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.35rem;
-  }
-  .menubar-item {
-    display: inline-flex;
-    align-items: center;
-    height: 1.25rem;
-    padding: 0 0.4rem;
-    border-radius: 0.35rem;
-  }
-  .menubar-item.is-open {
-    background: color-mix(in oklab, var(--blume-foreground) 12%, transparent);
-  }
-  .menubar-clock {
-    padding-left: 0.25rem;
-  }
-
-  /* ── Liquid Glass popover ── */
-  .popover {
-    position: relative;
-    width: 100%;
-    max-width: 21.5rem;
-    padding: 1rem 1rem 0.85rem;
-    border-radius: 1.15rem;
-    color: var(--blume-foreground);
-    background: color-mix(in oklab, var(--blume-background) 68%, transparent);
-    backdrop-filter: blur(28px) saturate(1.7);
-    -webkit-backdrop-filter: blur(28px) saturate(1.7);
-    border: 1px solid color-mix(in oklab, var(--blume-foreground) 9%, transparent);
-    box-shadow:
-      0 1px 0 0 color-mix(in oklab, white 75%, transparent) inset,
-      0 0 0 0.5px color-mix(in oklab, black 4%, transparent),
-      0 24px 48px -16px color-mix(in oklab, var(--oto-blue-2) 28%, transparent),
-      0 8px 20px -8px rgb(0 0 0 / 0.14);
-  }
-  :global([data-theme="dark"]) .popover {
-    background: color-mix(in oklab, oklch(0.22 0.01 260) 72%, transparent);
-    border-color: color-mix(in oklab, white 11%, transparent);
-    box-shadow:
-      0 1px 0 0 color-mix(in oklab, white 10%, transparent) inset,
-      0 28px 56px -18px rgb(0 0 0 / 0.7),
-      0 0 0 0.5px rgb(0 0 0 / 0.6);
-  }
-
-  .app-tile {
-    display: inline-grid;
-    place-items: center;
-    width: 1.4rem;
-    height: 1.4rem;
-    border-radius: 0.4rem;
-    background: linear-gradient(180deg, var(--oto-blue-1), var(--oto-blue-2));
-    box-shadow: 0 0 0 0.5px rgb(0 0 0 / 0.15), 0 1px 0 0 rgb(255 255 255 / 0.25) inset;
-  }
-
-  .live-dot {
-    width: 0.45rem;
-    height: 0.45rem;
-    border-radius: 999px;
-    background: #30d158;
-    box-shadow: 0 0 0 3px color-mix(in oklab, #30d158 22%, transparent);
-  }
-
-  .pop-label {
-    font-size: 11px;
-    font-weight: 600;
-    color: color-mix(in oklab, var(--blume-foreground) 72%, transparent);
-  }
-
-  .seg {
-    display: grid;
-    gap: 2px;
-    padding: 2px;
-    border-radius: 0.6rem;
-    background: color-mix(in oklab, var(--blume-foreground) 7%, transparent);
-  }
-  .seg > span {
-    display: grid;
-    place-items: center;
-    min-width: 0;
-    height: 1.7rem;
-    padding: 0 0.25rem;
-    border-radius: 0.48rem;
-    font-size: 11px;
-    font-weight: 500;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    color: color-mix(in oklab, var(--blume-foreground) 70%, transparent);
-  }
-  .seg > span.is-on {
-    color: var(--blume-foreground);
-    font-weight: 600;
-    background: var(--blume-background);
-    box-shadow: 0 1px 2px rgb(0 0 0 / 0.1), 0 0 0 0.5px rgb(0 0 0 / 0.06);
-  }
-  :global([data-theme="dark"]) .seg > span.is-on {
-    background: color-mix(in oklab, white 16%, transparent);
-    box-shadow: 0 1px 0 0 rgb(255 255 255 / 0.08) inset, 0 1px 2px rgb(0 0 0 / 0.4);
-  }
-
-  .meter-row {
-    display: grid;
-    grid-template-columns: 1.6rem 1fr;
-    align-items: center;
-    gap: 0.5rem;
-  }
-  .meter-label {
-    font-size: 11px;
-    font-weight: 600;
-    color: color-mix(in oklab, var(--blume-foreground) 72%, transparent);
-  }
-  .meter {
-    position: relative;
-    height: 0.4rem;
-    overflow: hidden;
-    border-radius: 999px;
-    background: color-mix(in oklab, var(--blume-foreground) 8%, transparent);
-  }
-  .meter::after {
-    /* Segment ticks, like a hardware LED meter. */
-    content: "";
-    position: absolute;
-    inset: 0;
-    background: repeating-linear-gradient(
-      90deg,
-      transparent 0 calc(5% - 1px),
-      color-mix(in oklab, var(--blume-background) 75%, transparent) calc(5% - 1px) 5%
-    );
-  }
-  .meter-fill {
-    position: absolute;
-    inset: 0 auto 0 0;
-    width: 100%;
-    border-radius: inherit;
-    transform-origin: left center;
-  }
-  .meter-in {
-    background: linear-gradient(90deg, color-mix(in oklab, var(--blume-foreground) 30%, transparent), color-mix(in oklab, var(--blume-foreground) 55%, transparent));
-    transform: scaleX(0.74);
-  }
-  .meter-out {
-    background: linear-gradient(90deg, var(--oto-blue-2), var(--oto-blue-1));
-    transform: scaleX(0.62);
-  }
-  :global([data-theme="dark"]) .meter-out {
-    background: linear-gradient(90deg, var(--oto-blue-2), #4a97f8);
-  }
-
-  .pop-footer {
-    border-top: 1px solid color-mix(in oklab, var(--blume-foreground) 9%, transparent);
-  }
-
-  /* ── Signal flow ── */
-  .flow-row {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) 1.25rem 4.5rem 1.25rem minmax(0, 1fr);
-    align-items: center;
-  }
-  @media (min-width: 640px) {
-    .flow-row {
-      grid-template-columns: minmax(0, 1fr) 2.5rem 6rem 2.5rem minmax(0, 1fr);
-    }
-  }
-  .flow-bars {
-    width: 100%;
-    height: auto;
-    max-height: 4rem;
-  }
-  .flow-lens {
-    width: 100%;
-    height: auto;
-  }
-  .flow-wire {
-    height: 1px;
-    background: linear-gradient(90deg, transparent, var(--blume-border));
-  }
-  .flow-wire.is-clean {
-    background: linear-gradient(90deg, color-mix(in oklab, var(--oto-blue-1) 70%, transparent), transparent);
-  }
-  .flow-caption {
-    text-align: center;
-  }
-  figcaption.flow-row .flow-caption:first-child {
-    grid-column: 1;
-  }
-  .flow-caption-mid {
-    grid-column: 2 / span 3;
-    text-align: center;
-    white-space: nowrap;
-  }
-  figcaption.flow-row .flow-caption:last-child {
-    grid-column: 5;
-  }
-
-  /* ── Cards ── */
-  .icon-chip {
-    display: inline-grid;
-    place-items: center;
-    width: 2.25rem;
-    height: 2.25rem;
-    border-radius: var(--blume-radius);
-    color: var(--blume-accent);
-    background: color-mix(in oklab, var(--blume-accent) 9%, var(--blume-background));
-    border: 1px solid color-mix(in oklab, var(--blume-accent) 22%, var(--blume-border));
-  }
-
-  .badge {
-    display: inline-flex;
-    align-items: center;
-    height: 1.5rem;
-    padding: 0 0.6rem;
-    border-radius: 999px;
+  .mono {
     font-family: var(--blume-font-mono);
-    font-size: 11px;
-    font-weight: 500;
-    letter-spacing: 0.02em;
-    color: #1e4fb8;
-    background: color-mix(in oklab, var(--blume-accent) 8%, var(--blume-background));
-    border: 1px solid color-mix(in oklab, var(--blume-accent) 25%, var(--blume-border));
   }
-  :global([data-theme="dark"]) .badge {
-    color: #7ab8ff;
+  .wrap {
+    max-width: 72rem;
+    margin-inline: auto;
+    padding-inline: 1.5rem;
+  }
+  h1,
+  h2,
+  h3 {
+    font-family: var(--blume-font-display);
+    margin: 0;
+  }
+  h2 {
+    font-size: clamp(2rem, 4.6vw, 3rem);
+    font-weight: 800;
+    line-height: 0.95;
+    letter-spacing: -0.05em;
+    text-wrap: balance;
+  }
+  .eyebrow {
+    font-size: 0.72rem;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--blume-accent);
+    margin: 0 0 0.9rem;
+  }
+  .lede {
+    color: var(--dim);
+    font-size: 1.05rem;
+    line-height: 1.6;
+    max-width: 40rem;
+    margin: 1rem 0 0;
+    text-wrap: pretty;
+  }
+  .lede code,
+  .split code {
+    font-family: var(--blume-font-mono);
+    color: var(--blume-foreground);
+  }
+  .more {
+    color: var(--blume-foreground);
+    text-decoration: underline;
+    text-decoration-color: color-mix(in oklch, var(--blume-accent) 55%, transparent);
+    text-underline-offset: 4px;
+    font-weight: 500;
+  }
+  .more:hover {
+    text-decoration-color: var(--blume-accent);
+  }
+  .links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 1.5rem;
+    margin-top: 1.5rem;
+  }
+  .block {
+    padding-block: 5.5rem 0;
+  }
+  .card {
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--oto-card);
+  }
+  .card-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+  }
+  .badge {
+    font-size: 0.7rem;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 0.2rem 0.6rem;
+    color: var(--dim);
+  }
+  .term {
+    margin: 0;
+    background: var(--oto-term);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 1rem 1.1rem;
+    font-size: 0.8rem;
+    line-height: 1.9;
+    overflow-x: auto;
+    color: var(--blume-foreground);
+    white-space: pre;
+  }
+  .term b {
+    color: var(--blume-accent);
+    font-weight: 400;
+    user-select: none;
   }
 
-  /* ── Browser A/B sketch ── */
-  .ab {
+  /* ── Hero ── */
+  .head {
     display: grid;
-    gap: 0.5rem;
-    padding: 0.85rem 1rem;
-    border-radius: var(--blume-radius);
-    border: 1px solid var(--blume-border);
-    background: var(--blume-code-background);
+    grid-template-columns: 1fr minmax(0, 22rem);
+    gap: 2rem;
+    align-items: end;
+    padding-block: 3.5rem 2.25rem;
   }
-  .ab-row {
-    display: grid;
-    grid-template-columns: 3rem 1fr;
+  .kicker {
+    font-size: 0.75rem;
+    color: var(--dim);
+    margin: 0 0 1.25rem;
+  }
+  h1 {
+    font-weight: 800;
+    font-size: clamp(3rem, 8.5vw, 6.25rem);
+    line-height: 0.86;
+    letter-spacing: -0.06em;
+  }
+  .room {
+    color: transparent;
+    -webkit-text-stroke: 1.5px var(--oto-faint);
+  }
+  .head-side p {
+    margin: 0;
+    color: var(--dim);
+    line-height: 1.55;
+    font-size: 1rem;
+  }
+  .head-side strong {
+    color: var(--blume-foreground);
+    font-weight: 600;
+  }
+  .head-links {
+    display: flex;
+    gap: 1.25rem;
+    margin-top: 1rem !important;
+    font-size: 0.9rem;
+  }
+  .head-links a {
+    color: var(--blume-foreground);
+    text-decoration: none;
+    font-weight: 500;
+  }
+  .head-links a:hover {
+    color: var(--blume-accent);
+  }
+  @media (max-width: 760px) {
+    .head {
+      grid-template-columns: 1fr;
+      padding-top: 2.5rem;
+    }
+  }
+
+  .spec {
+    position: relative;
+    height: clamp(260px, 34vw, 340px);
+    border-block: 1px solid var(--line);
+    background: oklch(15.0% 0.013 300.1);
+    /* An instrument screen: dark in both themes, so its controls keep the dark tokens. */
+    --blume-foreground: oklch(94.8% 0.011 76.6);
+    --blume-accent: oklch(72.7% 0.176 41.2);
+    color-scheme: dark;
+  }
+  .spec canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+  }
+  .axis {
+    position: absolute;
+    inset: 0 auto 0 0.6rem;
+    pointer-events: none;
+    font-size: 10px;
+    color: oklch(100.0% 0 0 / 0.5);
+  }
+  .axis span {
+    position: absolute;
+    left: 0;
+    transform: translateY(-50%);
+  }
+  .spec-status {
+    position: absolute;
+    right: 0.9rem;
+    bottom: 4.6rem;
+    margin: 0;
+    max-width: calc(100% - 4rem);
+    text-align: right;
+    font-size: 11px;
+    color: oklch(100.0% 0 0 / 0.7);
+    text-shadow: 0 1px 2px oklch(0.0% 0 0);
+  }
+  @media (max-width: 640px) {
+    .spec-status {
+      bottom: auto;
+      top: 2.4rem;
+    }
+  }
+  .spec-status i {
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    border-radius: 9px;
+    background: oklch(45.0% 0 0);
+    margin-right: 6px;
+  }
+  .spec-status i:global(.on) {
+    background: oklch(66.9% 0.218 28.5);
+    box-shadow: 0 0 8px oklch(66.9% 0.218 28.5);
+  }
+  .dock {
+    position: absolute;
+    left: 50%;
+    bottom: 1rem;
+    transform: translateX(-50%);
+    display: flex;
+    gap: 6px;
+    padding: 6px;
+    border-radius: 16px;
+    background: oklch(15.0% 0.013 300.1 / 0.85);
+    border: 1px solid oklch(100.0% 0 0 / 0.1);
+    backdrop-filter: blur(10px);
+    white-space: nowrap;
+  }
+  .go {
+    height: 46px;
+    padding: 0 1.25rem;
+    border: 0;
+    border-radius: 11px;
+    background: var(--blume-foreground);
+    color: oklch(17.5% 0.015 304.4);
+    font: 600 15px var(--blume-font-display);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+  }
+  .go .rec {
+    width: 9px;
+    height: 9px;
+    border-radius: 9px;
+    background: oklch(66.9% 0.218 28.5);
+  }
+  .go:global(.live) {
+    background: oklch(24.3% 0.018 305.3);
+    color: var(--blume-foreground);
+  }
+  .go:global(.live) .rec {
+    border-radius: 2px;
+    background: var(--blume-foreground);
+  }
+  .switch {
+    height: 46px;
+    padding: 0 0.9rem 0 1rem;
+    border-radius: 11px;
+    border: 1px solid oklch(100.0% 0 0 / 0.1);
+    background: none;
+    color: var(--blume-foreground);
+    font: 500 14px var(--blume-font-display);
+    cursor: pointer;
+    display: flex;
     align-items: center;
     gap: 0.75rem;
   }
-  .ab-tag {
-    font-family: var(--blume-font-mono);
-    font-size: 10.5px;
-    color: var(--blume-muted-foreground);
+  .switch:disabled {
+    opacity: 0.35;
+    cursor: default;
   }
-  .ab-tag.is-on {
-    color: var(--blume-accent);
-    font-weight: 600;
+  .track {
+    width: 40px;
+    height: 24px;
+    border-radius: 99px;
+    background: oklch(33.6% 0.022 307.7);
+    position: relative;
+    transition: background 0.2s;
+  }
+  .track::after {
+    content: "";
+    position: absolute;
+    left: 3px;
+    top: 3px;
+    width: 18px;
+    height: 18px;
+    border-radius: 99px;
+    background: var(--blume-foreground);
+    transition: left 0.2s;
+  }
+  .switch[aria-checked="true"] .track {
+    background: linear-gradient(in oklch 90deg, oklch(66.3% 0.190 34.8), oklch(82.1% 0.149 72.1));
+  }
+  .switch[aria-checked="true"] .track::after {
+    left: 19px;
+  }
+  .go:focus-visible,
+  .switch:focus-visible {
+    outline: 2px solid var(--blume-accent);
+    outline-offset: 2px;
+  }
+  .hint {
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.5rem 1rem;
+    padding-block: 0.75rem;
+    font-size: 11px;
+    color: var(--dim);
+  }
+  .hint b {
+    color: var(--blume-foreground);
+    font-weight: 500;
   }
 
-  /* ── Terminal ── */
-  .terminal {
-    background: var(--blume-code-background);
+  /* ── Removes ── */
+  .removes {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(13rem, 100%), 1fr));
+    border-block: 1px solid var(--line);
   }
-  .terminal-bar {
-    display: flex;
-    gap: 0.35rem;
-    padding: 0.6rem 0.85rem;
-    border-bottom: 1px solid var(--blume-border);
+  .removes > div {
+    padding: 1.5rem;
+    border-right: 1px solid var(--line);
   }
-  .terminal-bar i {
-    width: 0.55rem;
-    height: 0.55rem;
-    border-radius: 999px;
-    background: color-mix(in oklab, var(--blume-foreground) 16%, transparent);
+  .removes > div:last-child {
+    border-right: 0;
   }
-  .terminal pre {
+  .removes small {
+    font-size: 11px;
+    color: var(--dim);
+  }
+  .removes h3 {
+    margin: 0.4rem 0 0.3rem;
+    font-size: 1.35rem;
+    font-weight: 700;
+    letter-spacing: -0.04em;
+  }
+  .removes h3.gone {
+    text-decoration: line-through;
+    text-decoration-color: var(--blume-accent);
+    text-decoration-thickness: 2px;
+  }
+  .removes p {
     margin: 0;
+    color: var(--dim);
+    font-size: 0.875rem;
+    line-height: 1.45;
+  }
+
+  /* ── How ── */
+  .how {
+    display: grid;
+    grid-template-columns: 1fr 1.25fr;
+    gap: 2.5rem;
+    align-items: start;
+  }
+  @media (max-width: 760px) {
+    .how {
+      grid-template-columns: 1fr;
+    }
+  }
+  .flow {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+    font-size: 0.78rem;
+  }
+  .flow span {
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 0.5rem 0.65rem;
+    color: var(--dim);
+  }
+  .flow span.hot {
+    border-color: var(--blume-accent);
     color: var(--blume-foreground);
-    background: transparent;
+    background: color-mix(in oklch, var(--blume-accent) 8%, transparent);
+  }
+  .flow em {
+    font-style: normal;
+    color: var(--oto-faint);
+  }
+  .metrics {
+    max-width: 72rem;
+    margin: 3rem auto 0;
+    padding: 0 1.5rem;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(12rem, 100%), 1fr));
+    gap: 0;
+  }
+  .metrics > div {
+    display: flex;
+    flex-direction: column-reverse;
+    gap: 0.35rem;
+    padding: 1.25rem 0;
+    border-top: 1px solid var(--line);
+  }
+  .metrics dd {
+    margin: 0;
+    font-size: 2rem;
+    letter-spacing: -0.04em;
+    background: var(--oto-heat);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    width: fit-content;
+  }
+  .metrics dt {
+    font-size: 0.85rem;
+    color: var(--dim);
+  }
+
+  /* ── Modes, models ── */
+  .modes {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(18rem, 100%), 1fr));
+    gap: 1rem;
+    margin-top: 2.5rem;
+  }
+  .modes .card {
+    padding: 1.5rem;
+  }
+  .modes h3 {
+    font-size: 1.3rem;
+    font-weight: 700;
+    letter-spacing: -0.03em;
+  }
+  .modes p {
+    margin: 0.75rem 0 0;
+    color: var(--dim);
+    line-height: 1.55;
+    font-size: 0.95rem;
+  }
+  /* Not ".table": Tailwind's utility of that name would make it display: table. */
+  .models {
+    margin: 1rem 0 1.25rem;
+    overflow-x: auto;
+  }
+  table {
+    width: 100%;
+    min-width: 36rem;
+    border-collapse: collapse;
+    font-size: 0.9rem;
+  }
+  thead th {
+    font-family: var(--blume-font-mono);
+    font-size: 0.7rem;
+    font-weight: 400;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--dim);
+    text-align: left;
+    padding: 0.75rem 1.25rem;
+    border-bottom: 1px solid var(--line);
+  }
+  tbody th,
+  tbody td {
+    text-align: left;
+    padding: 0.8rem 1.25rem;
+    border-bottom: 1px solid var(--line);
+    white-space: nowrap;
+  }
+  tbody th {
+    font-weight: 500;
+  }
+  tbody td {
+    color: var(--dim);
+  }
+  tbody tr:last-child > * {
+    border-bottom: 0;
+  }
+
+  /* ── Presets ── */
+  .presets {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(13rem, 100%), 1fr));
+    gap: 1rem;
+    margin-top: 2.5rem;
+  }
+  .presets .card {
+    padding: 1.25rem;
+  }
+  .presets svg {
+    display: block;
+    width: 100%;
+    height: 2.5rem;
+  }
+  .presets h3 {
+    margin-top: 1rem;
+    font-size: 1.05rem;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+  .presets p {
+    margin: 0.4rem 0 0;
+    color: var(--dim);
+    font-size: 0.875rem;
+    line-height: 1.5;
+  }
+
+  /* ── CLI ── */
+  .split {
+    display: grid;
+    grid-template-columns: 1fr 1.15fr;
+    gap: 2.5rem;
+    align-items: center;
+  }
+  .split > *,
+  .how > * {
+    min-width: 0;
+  }
+  @media (max-width: 860px) {
+    .split {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  /* ── Download ── */
+  .downloads {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(20rem, 100%), 1fr));
+    gap: 1rem;
+    margin-top: 2.5rem;
+  }
+  .downloads .card {
+    padding: 1.5rem;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .downloads h3 {
+    font-size: 1.4rem;
+    font-weight: 700;
+    letter-spacing: -0.03em;
+  }
+  .downloads .is-yours {
+    color: var(--blume-accent);
+    border-color: color-mix(in oklch, var(--blume-accent) 50%, transparent);
+  }
+  .floor {
+    margin: 0.4rem 0 0;
+    font-size: 0.72rem;
+    color: var(--dim);
+  }
+  .downloads ul {
+    list-style: none;
+    margin: 1.25rem 0;
+    padding: 0;
+    border-top: 1px solid var(--line);
+  }
+  .downloads li {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.4rem 1rem;
+    padding: 0.85rem 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .item {
+    margin: 0;
+    font-weight: 500;
+    font-size: 0.92rem;
+  }
+  .note {
+    margin: 0.15rem 0 0;
+    font-size: 0.78rem;
+    color: var(--dim);
+  }
+  .file {
+    font-size: 0.75rem;
+    color: var(--blume-accent);
+    word-break: break-all;
+    text-decoration: none;
+  }
+  .file:hover {
+    text-decoration: underline;
+  }
+  .downloads .term {
+    margin-top: auto;
   }
 
   /* ── Closing ── */
   .closing {
-    background:
-      radial-gradient(60% 70% at 50% 0%, color-mix(in oklab, var(--oto-blue-1) 12%, transparent), transparent 70%),
-      var(--blume-background);
+    margin-top: 6rem;
+    border-top: 1px solid var(--line);
+    background: linear-gradient(in oklch 90deg, color-mix(in oklch, var(--blume-accent) 7%, transparent), transparent 60%);
   }
-  :global([data-theme="dark"]) .closing {
-    background:
-      radial-gradient(60% 70% at 50% 0%, color-mix(in oklab, var(--oto-blue-2) 22%, transparent), transparent 70%),
-      var(--blume-background);
+  .closing-in {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 1.5rem;
+    flex-wrap: wrap;
+    padding-block: 3.5rem;
+  }
+  .closing p {
+    margin: 0.75rem 0 0;
+    color: var(--dim);
+    font-size: 0.78rem;
+  }
+  .heat {
+    background: var(--oto-heat);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    padding-right: 0.05em;
+  }
+  .closing-ctas {
+    display: flex;
+    gap: 0.6rem;
+    flex-wrap: wrap;
+  }
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    height: 46px;
+    padding: 0 1.2rem;
+    border-radius: 11px;
+    background: var(--blume-action);
+    color: var(--blume-action-foreground);
+    font-weight: 600;
+    text-decoration: none;
+  }
+  .btn.ghost {
+    background: none;
+    color: var(--blume-foreground);
+    border: 1px solid var(--line);
+  }
+  .btn:hover {
+    filter: brightness(0.92);
   }
 </style>
