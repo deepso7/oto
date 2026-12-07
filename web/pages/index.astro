@@ -148,6 +148,14 @@ const downloads = [
           <button class="switch" id="spec-switch" type="button" role="switch" aria-checked="false" disabled>
             <span class="track" aria-hidden="true"></span>Oto
           </button>
+          <div class="mic-wrap" id="spec-mic-wrap" hidden>
+            <svg class="mic-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="9" y="3" width="6" height="11" rx="3" />
+              <path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8" />
+            </svg>
+            <select class="mic" id="spec-mic" aria-label="Input microphone"></select>
+            <svg class="mic-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10l5 5 5-5" /></svg>
+          </div>
         </div>
       </div>
       <div class="wrap hint mono">
@@ -355,7 +363,7 @@ const downloads = [
 </PageLayout>
 
 <script>
-  import { LiveError, preload, startLive, type LiveSession } from "../lib/oto-live.ts";
+  import { LiveError, listMics, preload, startLive, type LiveSession } from "../lib/oto-live.ts";
   import { setScopeSource } from "../lib/scope.ts";
   import { Spectrogram } from "../lib/spectrogram.ts";
 
@@ -395,6 +403,8 @@ const downloads = [
     const go = $<HTMLButtonElement>("spec-go");
     const goLabel = $("spec-go-label");
     const sw = $<HTMLButtonElement>("spec-switch");
+    const micWrap = $("spec-mic-wrap");
+    const micSelect = $<HTMLSelectElement>("spec-mic");
     const status = $("spec-status");
     const dot = $("spec-dot");
     const mono = getComputedStyle(document.documentElement).getPropertyValue("--blume-font-mono").trim() || "monospace";
@@ -405,6 +415,11 @@ const downloads = [
     let session: LiveSession | null = null;
     let starting = false;
     let on = false;
+    let selectedMic = "";
+    let pendingMic: string | null = null;
+    let faultMessage: string | null = null;
+    let switchSeq = 0;
+    let refreshSeq = 0;
     let raf = 0;
     let bins = new Float32Array(0);
 
@@ -416,6 +431,53 @@ const downloads = [
       "sample-rate": "Your audio runs at an unsupported rate · download Oto to try it",
       worklet: "Oto-1 couldn't start in this browser · download Oto to try it",
     };
+
+    async function refreshMics(activeId?: string, activeLabel?: string) {
+      const seq = ++refreshSeq;
+      const mics = await listMics();
+      if (leaving.signal.aborted || seq !== refreshSeq) return;
+      const liveId = activeId ?? session?.deviceId ?? "";
+      const liveLabel = activeLabel ?? session?.deviceLabel ?? "";
+      if (mics.length === 0 && !session) {
+        micWrap.hidden = true;
+        return;
+      }
+      micSelect.textContent = "";
+      for (const m of mics) {
+        const opt = document.createElement("option");
+        opt.value = m.deviceId;
+        opt.textContent = m.label;
+        micSelect.append(opt);
+      }
+      const wantId = activeId ?? (pendingMic || liveId || selectedMic);
+      const match = wantId
+        ? mics.find((m) => m.deviceId === wantId)
+        : liveLabel && mics.find((m) => m.label === liveLabel);
+      if (session?.trackEnded && !pendingMic) {
+        // Active mic track ended (even if the same device was plugged back in): keep it marked
+        // unavailable so clicking any mic (including the reconnected one) triggers a switch.
+        const gone = document.createElement("option");
+        gone.value = "";
+        gone.disabled = true;
+        gone.selected = true;
+        gone.textContent = `${liveLabel || "Previous microphone"} (disconnected)`;
+        micSelect.prepend(gone);
+      } else if (match) {
+        micSelect.value = match.deviceId;
+        selectedMic = match.deviceId;
+      } else if (session) {
+        // Active mic was unplugged while live: show it as unavailable so any remaining mic stays selectable.
+        const gone = document.createElement("option");
+        gone.value = "";
+        gone.disabled = true;
+        gone.selected = true;
+        gone.textContent = `${liveLabel || "Previous microphone"} (unavailable)`;
+        micSelect.prepend(gone);
+      } else {
+        selectedMic = micSelect.value;
+      }
+      micWrap.hidden = false;
+    }
 
     function setOn(v: boolean) {
       on = v;
@@ -432,6 +494,9 @@ const downloads = [
     }
 
     function stop(message = "Stopped · start again any time") {
+      switchSeq++;
+      pendingMic = null;
+      faultMessage = null;
       cancelAnimationFrame(raf);
       if (session) setScopeSource(null);
       session?.stop();
@@ -441,29 +506,36 @@ const downloads = [
       sw.disabled = true;
       dot.classList.remove("on");
       status.textContent = message;
+      void refreshMics();
     }
 
     async function start() {
       if (starting) return;
       starting = true;
+      micSelect.disabled = true;
       goLabel.textContent = "Starting…";
       status.textContent = "Loading Oto-1 and asking for your mic…";
       let s: LiveSession;
       try {
-        s = await startLive(false, leaving.signal);
+        s = await startLive(false, leaving.signal, selectedMic || undefined);
       } catch (e) {
         starting = false;
+        micSelect.disabled = false;
         if (leaving.signal.aborted) return;
         goLabel.textContent = "Start with my mic";
         status.textContent = e instanceof LiveError ? ERRORS[e.code] : ERRORS.worklet;
+        void refreshMics();
         return;
       }
       starting = false;
+      micSelect.disabled = false;
       if (leaving.signal.aborted) return s.stop();
       session = s;
+      faultMessage = null;
       session.onFault = (message) => {
         // The worklet has fallen back to bypass: show Oto as off everywhere (switch, spectrogram
         // mark, header scope) before saying why.
+        faultMessage = message;
         if (on) setOn(false);
         status.textContent = message;
         sw.disabled = true;
@@ -478,6 +550,7 @@ const downloads = [
       status.textContent = "Live · your mic, Oto off · talk, then switch Oto on (or press Space)";
       const live = session;
       setScopeSource({ read: live.waveform, size: live.fftSize, on: () => on });
+      void refreshMics(live.deviceId, live.deviceLabel);
       frame();
     }
 
@@ -489,6 +562,31 @@ const downloads = [
       setOn(!on);
       status.textContent = on ? "Live · Oto on · that's what your calls would hear" : "Live · Oto off · your raw mic";
     });
+    micSelect.addEventListener("change", async () => {
+      refreshSeq++;
+      const next = micSelect.value;
+      selectedMic = next;
+      if (!session) return;
+      const cur = session;
+      const seq = ++switchSeq;
+      pendingMic = next || null;
+      status.textContent = "Switching microphone…";
+      try {
+        await cur.setDevice(next || undefined);
+        if (leaving.signal.aborted || session !== cur || seq !== switchSeq) return;
+        pendingMic = null;
+        void refreshMics(cur.deviceId, cur.deviceLabel);
+        status.textContent = faultMessage ?? (on ? "Live · Oto on · that's what your calls would hear" : "Live · Oto off · your raw mic");
+      } catch (e) {
+        if (leaving.signal.aborted || session !== cur || seq !== switchSeq) return;
+        pendingMic = null;
+        void refreshMics(cur.deviceId, cur.deviceLabel);
+        status.textContent = e instanceof LiveError ? ERRORS[e.code] : "Couldn't switch microphone";
+      }
+    });
+    const onDevices = () => void refreshMics();
+    navigator.mediaDevices?.addEventListener("devicechange", onDevices);
+    void refreshMics();
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement | null;
       if (e.code !== "Space" || e.repeat || !session || sw.disabled || t?.closest("input, textarea, select, button, a, [contenteditable]")) return;
@@ -517,6 +615,7 @@ const downloads = [
       leaving.abort();
       cancelAnimationFrame(paint);
       if (session) stop();
+      navigator.mediaDevices?.removeEventListener("devicechange", onDevices);
       removeEventListener("keydown", onKey);
       removeEventListener("pagehide", onHide);
       resize.disconnect();
@@ -716,7 +815,7 @@ const downloads = [
   .spec-status {
     position: absolute;
     right: 0.9rem;
-    bottom: 4.6rem;
+    bottom: 5.5rem;
     margin: 0;
     max-width: calc(100% - 4rem);
     text-align: right;
@@ -748,13 +847,74 @@ const downloads = [
     bottom: 1rem;
     transform: translateX(-50%);
     display: flex;
+    align-items: center;
     gap: 6px;
+    max-width: calc(100% - 1.5rem);
     padding: 6px;
     border-radius: 16px;
     background: oklch(15.0% 0.013 300.1 / 0.85);
     border: 1px solid oklch(100.0% 0 0 / 0.1);
     backdrop-filter: blur(10px);
     white-space: nowrap;
+  }
+  .mic-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+    height: 46px;
+    min-width: 0;
+    border-radius: 11px;
+    border: 1px solid oklch(100.0% 0 0 / 0.1);
+    color: var(--blume-foreground);
+  }
+  .mic-wrap svg {
+    position: absolute;
+    width: 15px;
+    height: 15px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.8;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    pointer-events: none;
+    opacity: 0.7;
+  }
+  .mic-icon {
+    left: 0.75rem;
+  }
+  .mic-chev {
+    right: 0.65rem;
+  }
+  .mic {
+    appearance: none;
+    height: 100%;
+    max-width: 13.5rem;
+    padding: 0 1.9rem 0 2.15rem;
+    border: 0;
+    border-radius: 11px;
+    background: transparent;
+    color: inherit;
+    font: 500 13px var(--blume-font-display);
+    cursor: pointer;
+    text-overflow: ellipsis;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+  .mic option {
+    background: oklch(17.5% 0.015 304.4);
+    color: oklch(94.8% 0.011 76.6);
+  }
+  @media (max-width: 640px) {
+    .dock {
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+    .mic-wrap {
+      max-width: 100%;
+    }
+    .mic {
+      max-width: min(16rem, calc(100vw - 4rem));
+    }
   }
   .go {
     height: 46px;
@@ -826,7 +986,8 @@ const downloads = [
     left: 19px;
   }
   .go:focus-visible,
-  .switch:focus-visible {
+  .switch:focus-visible,
+  .mic:focus-visible {
     outline: 2px solid var(--blume-accent);
     outline-offset: 2px;
   }

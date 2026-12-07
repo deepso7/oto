@@ -11,6 +11,11 @@ const FFT_SIZE = 2048;
 
 export type LiveErrorCode = "mic-denied" | "no-mic" | "unsupported" | "assets" | "sample-rate" | "worklet" | "aborted";
 
+export interface AudioInputDevice {
+  readonly deviceId: string;
+  readonly label: string;
+}
+
 export class LiveError extends Error {
   constructor(
     readonly code: LiveErrorCode,
@@ -23,7 +28,12 @@ export class LiveError extends Error {
 export interface LiveSession {
   readonly sampleRate: number;
   readonly bins: number;
+  readonly deviceId: string;
+  readonly deviceLabel: string;
+  readonly trackEnded: boolean;
   setOn(on: boolean): void;
+  /** Switch to another microphone without restarting Oto-1. Pass `""` for the system default. */
+  setDevice(deviceId?: string): Promise<void>;
   /** dB per FFT bin (0 … sampleRate / 2) of what the visitor hears: Oto's output, or the delayed raw mic. */
   spectrum(out: Float32Array<ArrayBuffer>): void;
   /** The latest `fftSize` time-domain samples of the same signal, for the header's scope. */
@@ -32,6 +42,62 @@ export interface LiveSession {
   /** Called when the worklet reports an overload or a runtime error; it has switched to bypass. */
   onFault?: (message: string) => void;
   stop(): void;
+}
+
+/**
+ * List available audio input devices that have labels (browsers hide labels until microphone
+ * permission has been granted for this origin).
+ */
+export async function listMics(): Promise<AudioInputDevice[]> {
+  if (!navigator.mediaDevices?.enumerateDevices) return [];
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    return devices
+      .filter((d) => d.kind === "audioinput" && d.deviceId && d.label)
+      .map((d) => ({ deviceId: d.deviceId, label: d.label }));
+  } catch {
+    return [];
+  }
+}
+
+function micConstraints(deviceId?: string): MediaStreamConstraints {
+  return {
+    audio: {
+      ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+      channelCount: 1,
+    },
+  };
+}
+
+function trackInfo(stream: MediaStream): { deviceId: string; label: string } {
+  const track = stream.getAudioTracks()[0];
+  return {
+    deviceId: track?.getSettings?.().deviceId ?? "",
+    label: track?.label ?? "",
+  };
+}
+
+async function captureMic(deviceId: string | undefined, signal: AbortSignal): Promise<MediaStream> {
+  const open = (id?: string) => {
+    const p = navigator.mediaDevices.getUserMedia(micConstraints(id));
+    // A mic granted after an abort is released straight away.
+    p.then((s) => signal.aborted && s.getTracks().forEach((t) => t.stop())).catch(() => {});
+    return p;
+  };
+  try {
+    return await open(deviceId);
+  } catch (e) {
+    const name = (e as DOMException)?.name;
+    // A previously chosen mic may have been unplugged; fall back to the system default if we
+    // asked for a specific deviceId.
+    if (deviceId && (name === "NotFoundError" || name === "OverconstrainedError") && !signal.aborted) {
+      return open(undefined);
+    }
+    throw e;
+  }
 }
 
 async function fetchBytes(url: string, check?: (b: ArrayBuffer) => boolean): Promise<ArrayBuffer> {
@@ -63,7 +129,7 @@ export function preload() {
  * Start Oto-1 on the visitor's mic. Aborting `signal` (the page navigating away) rejects with
  * code "aborted" and releases anything acquired so far, including a mic granted afterwards.
  */
-export async function startLive(on: boolean, signal: AbortSignal): Promise<LiveSession> {
+export async function startLive(on: boolean, signal: AbortSignal, deviceId?: string): Promise<LiveSession> {
   if (!navigator.mediaDevices?.getUserMedia || typeof AudioWorkletNode === "undefined") {
     throw new LiveError("unsupported", "This browser can't run the live demo (no AudioWorklet or microphone access).");
   }
@@ -81,13 +147,8 @@ export async function startLive(on: boolean, signal: AbortSignal): Promise<LiveS
   if (signal.aborted) throw new LiveError("aborted", "Stopped before it started.");
   let stream: MediaStream;
   // Before the context: Safari may change the hardware rate when capture starts.
-  const capture = navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 },
-  });
-  // A mic granted after an abort is released straight away.
-  capture.then((s) => signal.aborted && s.getTracks().forEach((t) => t.stop())).catch(() => {});
   try {
-    stream = await until(capture);
+    stream = await until(captureMic(deviceId, signal));
   } catch (e) {
     if (e instanceof LiveError) throw e;
     const name = (e as DOMException)?.name;
@@ -102,6 +163,11 @@ export async function startLive(on: boolean, signal: AbortSignal): Promise<LiveS
     }
     await until(ctx.audioWorklet.addModule("/demo/worklet.js"));
     const node = new AudioWorkletNode(ctx, "oto-processor", {
+      numberOfInputs: 1,
+      numberOfOutputs: 1,
+      channelCount: 1,
+      channelCountMode: "explicit",
+      outputChannelCount: [1],
       processorOptions: { arch: 1, seed: 1, voicePreset: 0, isolating: false, weights, bytes, warmup: 300, forcedBypass: !on },
     });
     // The processor answers its first render with `ready` or `error`. Start counts only once the
@@ -112,11 +178,14 @@ export async function startLive(on: boolean, signal: AbortSignal): Promise<LiveS
         if (e.data?.type === "error") reject(new LiveError("worklet", "Oto-1 couldn't start in this browser."));
       };
     });
-    const src = ctx.createMediaStreamSource(stream);
+    let activeStream = stream;
+    let activeSrc = ctx.createMediaStreamSource(activeStream);
     const analyser = ctx.createAnalyser();
     analyser.fftSize = FFT_SIZE;
     analyser.smoothingTimeConstant = 0.2;
-    src.connect(node).connect(analyser).connect(ctx.destination);
+    activeSrc.connect(node);
+    node.connect(analyser);
+    node.connect(ctx.destination);
     let timer = 0;
     const deadline = new Promise<never>((_, reject) => {
       timer = window.setTimeout(() => reject(new LiveError("worklet", "Oto-1 took too long to start.")), 10000);
@@ -128,16 +197,62 @@ export async function startLive(on: boolean, signal: AbortSignal): Promise<LiveS
     }
 
     const live = ctx;
+    let info = trackInfo(activeStream);
+    let stopped = false;
+    let switchGen = 0;
     const session: LiveSession = {
       sampleRate: live.sampleRate,
       bins: analyser.frequencyBinCount,
-      setOn: (v) => node.port.postMessage({ type: "bypass", value: !v }),
+      get deviceId() {
+        return info.deviceId;
+      },
+      get deviceLabel() {
+        return info.label;
+      },
+      get trackEnded() {
+        return activeStream.getAudioTracks().every((t) => t.readyState !== "live");
+      },
+      setOn: (v) => {
+        if (live.state === "suspended") void live.resume().catch(() => {});
+        node.port.postMessage({ type: "bypass", value: !v });
+      },
+      async setDevice(nextDeviceId?: string) {
+        if (stopped) throw new LiveError("aborted", "Session is stopped.");
+        const gen = ++switchGen;
+        let nextStream: MediaStream;
+        try {
+          nextStream = await navigator.mediaDevices.getUserMedia(micConstraints(nextDeviceId));
+        } catch (e) {
+          if (stopped || gen !== switchGen) return;
+          const name = (e as DOMException)?.name;
+          if (name === "NotFoundError" || name === "OverconstrainedError") throw new LiveError("no-mic", "Selected microphone is unavailable.");
+          throw new LiveError("mic-denied", "Microphone access was blocked.");
+        }
+        if (stopped || gen !== switchGen) {
+          nextStream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        const prevSrc = activeSrc;
+        const prevStream = activeStream;
+        activeSrc = live.createMediaStreamSource(nextStream);
+        activeStream = nextStream;
+        info = trackInfo(nextStream);
+        prevSrc.disconnect();
+        prevStream.getTracks().forEach((t) => t.stop());
+        activeSrc.connect(node);
+        if (live.state === "suspended") await live.resume().catch(() => {});
+      },
       spectrum: (out) => analyser.getFloatFrequencyData(out),
       waveform: (out) => analyser.getFloatTimeDomainData(out),
       fftSize: analyser.fftSize,
       stop() {
+        stopped = true;
+        switchGen++;
         node.port.onmessage = null;
-        stream.getTracks().forEach((t) => t.stop());
+        try {
+          activeSrc.disconnect();
+        } catch {}
+        activeStream.getTracks().forEach((t) => t.stop());
         void live.close().catch(() => {});
       },
     };
