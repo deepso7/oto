@@ -4,7 +4,7 @@
   "type": "module",
   "packageManager": "pnpm@12.23.0",
   "scripts": {
-    "predev": "node scripts/sync-demo-models.mjs",
+    "predev": "node scripts/sync-demo-models.mjs --allow-missing",
     "dev": "blume dev",
     "prebuild": "node scripts/sync-demo-models.mjs",
     "build": "blume build",

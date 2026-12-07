@@ -14,12 +14,14 @@ on:
     paths:
       - Cargo.toml
       - Cargo.lock
+      - MODELS.toml
       - rust-toolchain.toml
       - crates/oto-app/**
       - crates/oto-dsp/**
       - crates/oto-engine/**
       - crates/oto-cli/**
       - crates/oto-sign/**
+      - scripts/fetch-models.sh
       - scripts/macos/**
       - packaging/macos/**
       - driver/macos/**
@@ -30,12 +32,14 @@ on:
     paths:
       - Cargo.toml
       - Cargo.lock
+      - MODELS.toml
       - rust-toolchain.toml
       - crates/oto-app/**
       - crates/oto-dsp/**
       - crates/oto-engine/**
       - crates/oto-cli/**
       - crates/oto-sign/**
+      - scripts/fetch-models.sh
       - scripts/macos/**
       - packaging/macos/**
       - driver/macos/**
@@ -134,6 +138,15 @@ jobs:
         with:
           shared-key: macos-pr-check
           save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
+
+      - name: Cache model weights
+        uses: actions/cache@v6
+        with:
+          path: crates/oto-dsp/models/*.otow
+          key: oto-models-${{ hashFiles('MODELS.toml') }}
+
+      - name: Fetch and verify model weights
+        run: scripts/fetch-models.sh
 
       - name: Run macOS driver helper and Rust tests
         run: |

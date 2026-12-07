@@ -165,6 +165,18 @@ jobs:
         with:
           shared-key: macos-release
 
+      - name: Cache model weights
+        uses: actions/cache@v6
+        with:
+          path: crates/oto-dsp/models/*.otow
+          key: oto-models-${{ hashFiles('MODELS.toml') }}
+
+      - name: Fetch and verify model weights
+        run: |
+          if [ -x scripts/fetch-models.sh ]; then
+            scripts/fetch-models.sh
+          fi
+
       - name: Set up signing and notarization
         env:
           MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
@@ -273,6 +285,18 @@ jobs:
         run: |
           scripts/linux/build-type2-runtime.sh --out "$OTO_TYPE2_RUNTIME"
           scripts/linux/build-type2-runtime.sh --check "$OTO_TYPE2_RUNTIME"
+
+      - name: Cache model weights
+        uses: actions/cache@v6
+        with:
+          path: crates/oto-dsp/models/*.otow
+          key: oto-models-${{ hashFiles('MODELS.toml') }}
+
+      - name: Fetch and verify model weights
+        run: |
+          if [ -x scripts/fetch-models.sh ]; then
+            scripts/fetch-models.sh
+          fi
 
       # Writes oto-<v>-linux-x86_64.tar.gz, oto_<v>_amd64.deb and Oto-<v>-linux-x86_64.AppImage
       # (each with a .sha256) to target/linux, from one set of checked release binaries.
