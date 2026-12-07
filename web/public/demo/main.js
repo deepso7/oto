@@ -197,21 +197,142 @@ async function benchOffline() {
 
 function makeNode(ctx, wasm, snap, w, prefer, extra = {}) {
   const base = { ...snap.opts, weights: w, warmup: 300, ...extra };
+  const nodeOpts = {
+    numberOfInputs: 1,
+    numberOfOutputs: 1,
+    channelCount: 1,
+    channelCountMode: "explicit",
+    outputChannelCount: [1],
+  };
   if (prefer === "module") {
     try {
       // bytes ride along (structured-cloned, not transferred, so the cached buffer stays usable): the
       // worklet falls back to them if the Module arrives but won't instantiate in its scope.
-      return new AudioWorkletNode(ctx, "oto-processor", { processorOptions: { ...base, module: wasm.module, bytes: wasm.bytes } });
+      return new AudioWorkletNode(ctx, "oto-processor", { ...nodeOpts, processorOptions: { ...base, module: wasm.module, bytes: wasm.bytes } });
     } catch (e) {
       log(`   Module not cloneable into the worklet (${e.name}); falling back to bytes`);
     }
   }
-  return new AudioWorkletNode(ctx, "oto-processor", { processorOptions: { ...base, bytes: wasm.bytes } });
+  return new AudioWorkletNode(ctx, "oto-processor", { ...nodeOpts, processorOptions: { ...base, bytes: wasm.bytes } });
 }
 
 let live = null;
 let pending = null;
 let liveGen = 0;
+let micSwitchGen = 0;
+let micRefreshGen = 0;
+
+function micConstraints(deviceId) {
+  return {
+    audio: {
+      ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+      channelCount: 1,
+    },
+  };
+}
+
+async function openMic(deviceId) {
+  try {
+    return await navigator.mediaDevices.getUserMedia(micConstraints(deviceId));
+  } catch (e) {
+    if (deviceId && (e?.name === "NotFoundError" || e?.name === "OverconstrainedError")) {
+      log("live: selected microphone not found, falling back to system default");
+      return navigator.mediaDevices.getUserMedia(micConstraints(""));
+    }
+    throw e;
+  }
+}
+
+const UNAVAILABLE_MIC = "__unavailable__";
+
+async function refreshMics(selectedId) {
+  const sel = $("mic");
+  if (!sel || !navigator.mediaDevices?.enumerateDevices) return;
+  const gen = pageGen;
+  const rGen = ++micRefreshGen;
+  let devices;
+  try {
+    devices = await navigator.mediaDevices.enumerateDevices();
+  } catch {
+    return;
+  }
+  if (gen !== pageGen || rGen !== micRefreshGen) return;
+  const prev = selectedId !== undefined ? selectedId : sel.value === UNAVAILABLE_MIC ? "" : sel.value;
+  const mics = devices.filter((d) => d.kind === "audioinput" && d.deviceId && d.label);
+  sel.textContent = "";
+  const def = document.createElement("option");
+  def.value = "";
+  def.textContent = "System default";
+  sel.append(def);
+  for (const m of mics) {
+    const opt = document.createElement("option");
+    opt.value = m.deviceId;
+    opt.textContent = m.label;
+    sel.append(opt);
+  }
+  const activeTrack = live?.stream?.getAudioTracks()[0];
+  const activeId = activeTrack?.getSettings?.().deviceId || "";
+  const activeLabel = activeTrack?.label || "";
+  const activeLive = !activeTrack || activeTrack.readyState === "live";
+  const activePresent =
+    !activeTrack ||
+    (activeLive &&
+      (activeId
+        ? mics.some((m) => m.deviceId === activeId)
+        : Boolean(activeLabel && mics.some((m) => m.label === activeLabel))));
+  if (!activePresent) {
+    // Active mic was unplugged or its track ended while live: show it as unavailable so remaining
+    // mics (including a reconnected mic or System default) stay selectable.
+    const gone = document.createElement("option");
+    gone.value = UNAVAILABLE_MIC;
+    gone.disabled = true;
+    gone.selected = true;
+    gone.textContent = `${activeLabel || "Previous microphone"} (${activeLive ? "unavailable" : "disconnected"})`;
+    sel.prepend(gone);
+    return;
+  }
+  sel.value = prev && mics.some((m) => m.deviceId === prev) ? prev : "";
+}
+
+async function switchLiveMic() {
+  micRefreshGen++;
+  if (!live) return;
+  const cur = live;
+  const switchGen = ++micSwitchGen;
+  const wanted = $("mic")?.value || "";
+  if (wanted === UNAVAILABLE_MIC) return;
+  let nextStream;
+  try {
+    nextStream = await navigator.mediaDevices.getUserMedia(micConstraints(wanted));
+  } catch (e) {
+    if (live === cur && switchGen === micSwitchGen) {
+      log("error: couldn't switch microphone: " + (e && e.message ? e.message : e));
+      void refreshMics(cur.wantedMic);
+    }
+    return;
+  }
+  if (live !== cur || switchGen !== micSwitchGen) {
+    nextStream.getTracks().forEach((t) => t.stop());
+    return;
+  }
+  const nextSrc = cur.ctx.createMediaStreamSource(nextStream);
+  try {
+    cur.src.disconnect();
+  } catch {}
+  cur.stream.getTracks().forEach((t) => t.stop());
+  cur.src = nextSrc;
+  cur.stream = nextStream;
+  cur.wantedMic = wanted;
+  cur.src.connect(cur.node);
+  if (cur.ctx.state === "suspended") await cur.ctx.resume().catch(() => {});
+  if (live !== cur || switchGen !== micSwitchGen) return;
+  const track = nextStream.getAudioTracks()[0];
+  log(`live: switched microphone to ${track?.label || "System default"}`);
+  void refreshMics(cur.wantedMic);
+}
 
 function cleanupSession(s) {
   if (!s) return;
@@ -219,6 +340,12 @@ function cleanupSession(s) {
     const cancel = s.cancel;
     s.cancel = null;
     cancel();
+  }
+  if (s.src) {
+    try {
+      s.src.disconnect();
+    } catch {}
+    s.src = null;
   }
   if (s.node) {
     s.node.port.onmessage = null;
@@ -238,19 +365,20 @@ function cleanupSession(s) {
 async function startLive() {
   if (live || pending) return;
   const gen = ++liveGen;
-  const session = { gen, stream: null, ctx: null, node: null, cancel: null };
+  const session = { gen, stream: null, ctx: null, node: null, src: null, cancel: null };
   pending = session;
   try {
     const name = buildName();
     const snap = snapshotModel();
     const transfer = $("transfer").value;
+    const wantedMic = $("mic")?.value === UNAVAILABLE_MIC ? "" : $("mic")?.value || "";
     const wasm = await loadWasm(name);
     if (gen !== liveGen) return;
     // getUserMedia before the context: Safari may change the hardware rate when capture starts.
-    session.stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 },
-    });
+    session.stream = await openMic(wantedMic);
     if (gen !== liveGen) return;
+    const track = session.stream.getAudioTracks()[0];
+    void refreshMics();
     session.ctx = new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
     const rateBypass = session.ctx.sampleRate !== 48000;
     if (rateBypass) log(`!! context runs at ${session.ctx.sampleRate} Hz, not 48000: Oto-1 cannot run (resampling is not implemented in the demo; Isolate outputs silence unless Bypass is checked)`);
@@ -283,6 +411,7 @@ async function startLive() {
       }
     };
     const src = session.ctx.createMediaStreamSource(session.stream);
+    session.src = src;
     src.connect(node).connect(session.ctx.destination);
     // The context may have been created suspended (no user activation left after the awaits above).
     // Race resume() against both stopLive() and a timeout: a broken audio daemon can leave it pending forever.
@@ -305,11 +434,14 @@ async function startLive() {
     // isolating models must stay silenced unless the user explicitly checks Bypass.
     node.port.postMessage({ type: "bypass", value: $("bypass").checked });
     if (voicePreset() !== preset0) node.port.postMessage({ type: "voicePreset", preset: voicePreset() });
-    log(`live: baseLatency ${f(session.ctx.baseLatency * 1000)} ms, outputLatency ${f((session.ctx.outputLatency || 0) * 1000)} ms, state ${session.ctx.state}`);
-    live = { ctx: session.ctx, stream: session.stream, node };
+    log(`live: mic "${track?.label || "System default"}", baseLatency ${f(session.ctx.baseLatency * 1000)} ms, outputLatency ${f((session.ctx.outputLatency || 0) * 1000)} ms, state ${session.ctx.state}`);
+    live = { ctx: session.ctx, stream: session.stream, node, src, wantedMic };
     session.stream = null;
     session.ctx = null;
     session.node = null;
+    session.src = null;
+    const currentMic = $("mic")?.value === UNAVAILABLE_MIC ? "" : $("mic")?.value || "";
+    if (currentMic !== wantedMic) void switchLiveMic();
   } catch (e) {
     if (gen === liveGen) log("error: " + (e && e.message ? e.message : e));
   } finally {
@@ -320,6 +452,7 @@ async function startLive() {
 
 async function stopLive(silent = false) {
   const stopGen = ++liveGen;
+  micSwitchGen++;
   const gen = pageGen;
   const pend = pending;
   pending = null;
@@ -330,7 +463,11 @@ async function stopLive(silent = false) {
   if (stats) stats.textContent = "";
   if (cur) {
     cur.node.port.onmessage = null;
+    try {
+      cur.src.disconnect();
+    } catch {}
     cur.stream.getTracks().forEach((t) => t.stop());
+    if (!silent) void refreshMics();
     try {
       await cur.ctx.close();
     } catch (e) {
@@ -346,8 +483,11 @@ const guard = (fn) => () => {
   });
 };
 
+const onDeviceChange = () => void refreshMics();
+
 function teardownPage() {
   pageGen++;
+  navigator.mediaDevices?.removeEventListener("devicechange", onDeviceChange);
   for (const stop of [...activeWorkers]) stop();
   void stopLive(true);
 }
@@ -362,14 +502,23 @@ function bindUI() {
   $("stop").onclick = guard(stopLive);
   $("bypass").onchange = (e) => live && live.node.port.postMessage({ type: "bypass", value: e.target.checked });
   $("voice").onchange = () => live && live.node.port.postMessage({ type: "voicePreset", preset: voicePreset() });
+  $("mic").onchange = guard(switchLiveMic);
   // Picking a file means using it.
   $("weights").onchange = () => {
     if ($("weights").files[0]) $("model").value = "file";
   };
+  navigator.mediaDevices?.addEventListener("devicechange", onDeviceChange);
+  void refreshMics();
   log(`WebAssembly SIMD: ${simdSupported() ? "yes" : "no"}; auto build = ${simdSupported() ? "simd" : "scalar"}; UA ${navigator.userAgent}`);
 }
 
 document.addEventListener("astro:before-swap", teardownPage);
 window.addEventListener("pagehide", teardownPage);
+window.addEventListener("pageshow", (e) => {
+  if (e.persisted && $("live")) {
+    navigator.mediaDevices?.addEventListener("devicechange", onDeviceChange);
+    void refreshMics();
+  }
+});
 document.addEventListener("astro:page-load", bindUI);
 bindUI();

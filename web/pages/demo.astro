@@ -93,6 +93,12 @@ const button =
         </select>
       </label>
       <label class={field}>
+        <span class="text-muted-foreground">Microphone</span>
+        <select id="mic" class={control}>
+          <option value="">System default</option>
+        </select>
+      </label>
+      <label class={field}>
         <span class="text-muted-foreground">Paced seconds</span>
         <input type="number" id="paced" value="10" min="1" max="120" class={control} />
       </label>
