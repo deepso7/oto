@@ -1,0 +1,10 @@
+{
+  "oto-simd.wasm": {
+    "url": "https://github.com/deepso7/oto-models/releases/download/wasm-v1/oto-simd.wasm",
+    "sha256": "2c5add8073d04b59349ad857e6853c017b9ed424f1f6d54463a693e21f1700f7"
+  },
+  "oto-scalar.wasm": {
+    "url": "https://github.com/deepso7/oto-models/releases/download/wasm-v1/oto-scalar.wasm",
+    "sha256": "d1c811f2d0118b1a6dc71eb90799cef3d4243111c41f3620a24959165be90bc3"
+  }
+}

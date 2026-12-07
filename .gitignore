@@ -3,3 +3,5 @@
 .DS_Store
 .claude/worktrees/
 .env
+crates/oto-dsp/models/*.otow
+crates/oto-dsp/models/*.part.*

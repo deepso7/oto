@@ -1,9 +1,11 @@
 # Model provenance manifest.
 #
-# One table per denoising model Oto builds, ships or is evaluating. Machine-readable: the
-# evaluation harness (tools/eval) checks every `sha256` against the file at `path`, and release
-# tooling may only ship entries with `ship_in_release = true`. Human-readable licence notices
-# live in THIRD_PARTY_NOTICES.md; the research behind each choice is in docs/models.md.
+# One table per denoising model Oto builds, ships or is evaluating. Machine-readable:
+# scripts/fetch-models.sh downloads and verifies each entry from `url` into `path` (weights live
+# as GitHub Release assets in deepso7/oto-models rather than in git history), the evaluation
+# harness (tools/eval) checks every `sha256` against the file at `path`, and release tooling may
+# only ship entries with `ship_in_release = true`. Human-readable licence notices live in
+# THIRD_PARTY_NOTICES.md; the research behind each choice is in docs/models.md.
 #
 # Units: `sample_rate`, `frame_samples` and `latency_samples` are at the engine's 48 kHz unless
 # a field says otherwise. `latency_samples` is the model's own algorithmic delay; the chain adds
@@ -29,6 +31,7 @@ format = "otow-v1-q8"
 channels = 40
 gru_hidden = 224
 path = "crates/oto-dsp/models/oto1_clean.otow"
+url = "https://github.com/deepso7/oto-models/releases/download/v1/oto1_clean.otow"
 sha256 = "077646ecfccffb9a72112924edf53169447d16ffaa3a84ac2e57ce137383a5ce"
 license_code = "MIT OR Apache-2.0"
 license_weights = "MIT OR Apache-2.0"
@@ -54,6 +57,7 @@ format = "otow-v1-q8"
 channels = 40
 gru_hidden = 224
 path = "crates/oto-dsp/models/oto1_isolate.otow"
+url = "https://github.com/deepso7/oto-models/releases/download/v1/oto1_isolate.otow"
 sha256 = "d13173ea0455cc7439f986995fe7dcf804faa88ce460afc545ad0d87243e2bfb"
 license_code = "MIT OR Apache-2.0"
 license_weights = "MIT OR Apache-2.0"
@@ -80,6 +84,7 @@ format = "otow-v1-f16"
 channels = 24
 gru_hidden = 128
 path = "crates/oto-dsp/models/oto1_lite_clean.otow"
+url = "https://github.com/deepso7/oto-models/releases/download/v1/oto1_lite_clean.otow"
 sha256 = "6fc273b85e00e44d291dcf5a7ad8e4c6b10413e2583edc8e7f8f6a1666cbb48c"
 license_code = "MIT OR Apache-2.0"
 license_weights = "MIT OR Apache-2.0"
@@ -104,6 +109,7 @@ format = "otow-v1-f16"
 channels = 24
 gru_hidden = 128
 path = "crates/oto-dsp/models/oto1_lite_isolate.otow"
+url = "https://github.com/deepso7/oto-models/releases/download/v1/oto1_lite_isolate.otow"
 sha256 = "171d1cd2f66a5d267a13979ee3996ceb6ac971c6d74b7f2d0c68aac1dd924023"
 license_code = "MIT OR Apache-2.0"
 license_weights = "MIT OR Apache-2.0"

@@ -7,6 +7,7 @@ A realtime noise-cancelling virtual microphone for macOS and Linux, written in R
 ## Try it from source (macOS)
 
 ```bash
+./scripts/fetch-models.sh
 scripts/macos/install-driver.sh
 ```
 
@@ -14,12 +15,13 @@ scripts/macos/install-driver.sh
 scripts/macos/bundle.sh && open target/bundle/Oto.app
 ```
 
-The first command builds the audio driver and installs it, which needs your password and briefly interrupts all audio. The headless alternative to the app is `cargo run --release -p oto-cli -- run`.
+`fetch-models.sh` downloads the pre-trained `.otow` weights from [deepso7/oto-models](https://github.com/deepso7/oto-models/releases) and checks their SHA-256 against `MODELS.toml`. `install-driver.sh` builds the audio driver and installs it, which needs your password and briefly interrupts all audio. The headless alternative to the app is `cargo run --release -p oto-cli -- run`.
 
 ## Try it from source (Linux)
 
 ```bash
 sudo apt install build-essential pkg-config libclang-dev libpipewire-0.3-dev libxkbcommon-dev
+./scripts/fetch-models.sh
 cargo run --release -p oto-cli -- run
 ```
 

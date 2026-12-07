@@ -17,8 +17,10 @@ on:
     paths:
       - Cargo.toml
       - Cargo.lock
+      - MODELS.toml
       - rust-toolchain.toml
       - crates/**
+      - scripts/fetch-models.sh
       - scripts/linux/**
       - packaging/linux/**
       - .github/workflows/linux-*.yml
@@ -28,8 +30,10 @@ on:
     paths:
       - Cargo.toml
       - Cargo.lock
+      - MODELS.toml
       - rust-toolchain.toml
       - crates/**
+      - scripts/fetch-models.sh
       - scripts/linux/**
       - packaging/linux/**
       - .github/workflows/linux-*.yml
@@ -83,6 +87,15 @@ jobs:
         with:
           shared-key: linux-pr-check-lint
           save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
+
+      - name: Cache model weights
+        uses: actions/cache@v6
+        with:
+          path: crates/oto-dsp/models/*.otow
+          key: oto-models-${{ hashFiles('MODELS.toml') }}
+
+      - name: Fetch and verify model weights
+        run: scripts/fetch-models.sh
 
       - name: cargo clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -138,6 +151,15 @@ jobs:
 
       - name: Check cargo-deb
         run: cargo deb --version
+
+      - name: Cache model weights
+        uses: actions/cache@v6
+        with:
+          path: crates/oto-dsp/models/*.otow
+          key: oto-models-${{ hashFiles('MODELS.toml') }}
+
+      - name: Fetch and verify model weights
+        run: scripts/fetch-models.sh
 
       # Release mode, as macos-pr-check.yml does: realtime audio-callback timing and neural
       # inference tests starve unoptimized on a 4-vCPU runner, and the packaging steps reuse the

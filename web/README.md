@@ -21,7 +21,7 @@ pnpm exec blume validate  # broken links, missing pages
 
 [blume.config.ts](./blume.config.ts) uses Blume's `cloudflare({ site: "https://tryo.to" })` adapter (`@astrojs/cloudflare`), which builds a Cloudflare Workers bundle with static assets and `Accept: text/markdown` content negotiation for AI agents. [wrangler.jsonc](./wrangler.jsonc) sets the Worker name (`oto-web`) and compatibility date; `blume build` writes the generated deploy config into `.wrangler/deploy/` (gitignored). [pnpm-workspace.yaml](./pnpm-workspace.yaml) approves `esbuild` and `workerd` install scripts for pnpm 12.
 
-Cloudflare Workers Builds (connected to the GitHub repo) builds and deploys on pushes to `main` (root directory `web`, build command `pnpm build`, deploy command `npx wrangler deploy`). Note: `/demo/wasm/*.wasm` binaries are gitignored and not yet fetched/built during Workers Builds.
+Cloudflare Workers Builds (connected to the GitHub repo) builds and deploys on pushes to `main` (root directory `web`, build command `pnpm build`, deploy command `npx wrangler deploy`). `prebuild` (`scripts/sync-demo-models.mjs`) fetches and SHA-256-verifies both the `.otow` weights (`../MODELS.toml`) and the prebuilt `/demo/wasm/oto-{simd,scalar}.wasm` binaries (`demo-wasm.json`) from [deepso7/oto-models](https://github.com/deepso7/oto-models/releases).
 
 For a manual local deploy (after building WASM and running `pnpm build`):
 
@@ -37,13 +37,13 @@ Layout:
 
 - `pages/demo.astro`: the page (controls, stats, log) inside the site chrome. It loads `/demo/main.js`.
 - `public/demo/`: the browser runtime, served as-is: `main.js`, `worklet.js`, `bench-core.js`, `bench-worker.js`. Every URL in `main.js` is absolute (`/demo/...`), because the page is served at `/demo` with no trailing slash. `public/demo/package.json` marks these files as CommonJS for Node (`web/package.json` is `"type": "module"`), so `bench-core.js` can still be `require`d by `scripts/bench-node.mjs` and `tools/train/tests/test_rust_parity.py`.
-- `public/demo/wasm/oto-{simd,scalar}.wasm` (gitignored): built by `crates/oto-wasm/build-wasm.sh`.
-- `public/demo/models/oto1_{clean,isolate}.otow` (gitignored): copied from `crates/oto-dsp/models/` by `scripts/sync-demo-models.mjs`, which runs before `pnpm dev` and `pnpm build` (or directly: `pnpm sync-models`). It skips files that are already up to date and warns about missing ones, so the weights are never duplicated in git.
+- `public/demo/wasm/oto-{simd,scalar}.wasm` (gitignored): fetched and SHA-256-verified from `demo-wasm.json` during `pnpm dev` / `pnpm build`. To test locally built binaries from `crates/oto-wasm/build-wasm.sh` without replacing them, run with `OTO_LOCAL_WASM=1`.
+- `public/demo/models/oto1_*.otow` (gitignored): synced by `scripts/sync-demo-models.mjs`, which runs before `pnpm dev` and `pnpm build` (or directly: `pnpm sync-models`). It reads `../MODELS.toml`, copies verified local weights from `crates/oto-dsp/models/` when present, or downloads and SHA-256-verifies them directly from [deepso7/oto-models](https://github.com/deepso7/oto-models/releases).
 - `scripts/bench-node.mjs` and `tests/worklet.test.mjs`: Node-only tools, kept out of `public/` so they never ship in `dist/`.
 
 ```sh
 OTO_WASM_TOOLCHAIN=stable crates/oto-wasm/build-wasm.sh   # from the repo root; → web/public/demo/wasm/oto-{simd,scalar}.wasm
-pnpm dev                                                  # in web/; then open /demo on the dev server
+OTO_LOCAL_WASM=1 pnpm dev                                 # in web/; keeps your local wasm build, then open /demo on the dev server
 pnpm bench 5                                              # in web/; V8 timing + parity without a browser
 node web/scripts/bench-node.mjs 5 --weights crates/oto-dsp/models/oto1_clean.otow --label oto1-clean --build simd   # from the repo root; time any .otow
 pnpm test                                                 # in web/; worklet hop-ring & overload unit tests
