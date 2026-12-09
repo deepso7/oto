@@ -31,9 +31,12 @@ const removes = [
 
 const metrics = [
   { value: "21.3 ms", label: "Oto-1 chain delay at 48 kHz" },
-  { value: "0%", label: "CPU when no app is recording" },
-  { value: "733 KiB", label: "Pure-Rust neural model weights" },
-  { value: "0", label: "Bytes of audio sent anywhere" },
+  // docs/status.md: Oto-1 Clean 1.7% (Apple silicon), 2.25% (i7-9750H).
+  { value: "~2%", label: "Of one CPU core, Oto-1 Clean" },
+  // docs/plans/0004: Oto-1 Isolate (isolate-b40-002) vs Krisp Voice Isolation, 265 clips: 25 vs 137 leaked words.
+  { value: "5.5×", label: "Fewer leaked words, Isolate vs Krisp" },
+  // oto1_clean.otow is 1,125,696 bytes; oto-dsp has no ML runtime.
+  { value: "1.1 MB", label: "Whole model, no ML runtime" },
 ];
 
 const modes = [

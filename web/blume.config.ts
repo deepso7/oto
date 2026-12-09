@@ -83,7 +83,22 @@ export default defineConfig({
   },
 
   seo: {
-    og: { enabled: true },
+    og: {
+      enabled: true,
+      // Match the site's dark theme (web/theme.css, :root[data-theme="dark"]).
+      logo: "/og-logo.svg",
+      palette: {
+        accent: "oklch(72.7% 0.176 41.2)",
+        background: "oklch(15.0% 0.013 300.1)",
+        foreground: "oklch(94.8% 0.011 76.6)",
+        muted: "oklch(67.4% 0.022 308.1)",
+        border: "oklch(25.8% 0.021 305.6)",
+      },
+      // The home card would otherwise be "Oto" over the long site description.
+      titles: { "/": "Your mic, minus the room.", "/demo": "Oto-1 in your browser" },
+      description:
+        "Realtime, local, open-source noise cancelling for any app's microphone on macOS and Linux.",
+    },
     sitemap: true,
     robots: true,
     structuredData: true,

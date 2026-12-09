@@ -1,0 +1,9 @@
+<!-- Oto mark for generated OG cards (dark card): explicit colors, since the card has no currentColor.
+     The "room" bars in the spectrogram's magenta (oto-heat-2 in theme.css), the clean bars in the accent. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="111" height="48" viewBox="216 384 592 256">
+  <g stroke-width="30" stroke-linecap="round" fill="none">
+    <path d="M236 476V548M278 428V596M320 488V536M362 404V620" stroke="#962464"/>
+    <circle cx="512" cy="512" r="78" stroke="#F6EFE6" stroke-width="42"/>
+    <path d="M662 458V566M704 416V608M746 458V566M788 494V530" stroke="#FF7A45"/>
+  </g>
+</svg>

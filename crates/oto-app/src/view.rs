@@ -70,7 +70,7 @@ static CHEVRON_RIGHT: Icon = Icon {
 };
 
 /// The brand colours, swappable while we try palettes. `OTO_SCHEME=ocean` picks Summer Ocean
-/// Breeze; anything else is the app icon's blue.
+/// Breeze; anything else is Ember, the app icon's orange and the website's theme.
 #[derive(Clone, Copy)]
 struct Scheme {
     /// The lit hero, top to bottom; also the logo tile.
@@ -89,14 +89,21 @@ struct Scheme {
     backdrop: Option<(&'static str, &'static str)>,
 }
 
-const ICON_BLUE: Scheme = Scheme {
-    brand: ("#4392F7", "#285CC2"),
-    accent: ("#2F6FDB", "#4A97F8"),
+/// Ember: the orange app icon (packaging/brand) and tryo.to's theme (web/theme.css), in hex.
+const EMBER: Scheme = Scheme {
+    // The icon tile's orange, deepened at the bottom so white text on the hero keeps the old
+    // blue's contrast (4.6:1 at the top of the hero on the light backdrop).
+    brand: ("#FF7A45", "#A83008"),
+    // The site's accent: oklch(57% 0.19 38) light, oklch(72.7% 0.176 41.2) dark.
+    accent: ("#CE3E00", "#FF7A45"),
     on_hero: "#FFFFFF",
-    glyph: "#285CC2",
-    hero_in: "#FFFFFF80",
-    alert: None,
-    backdrop: None,
+    glyph: "#D24011",
+    // The icon's dimmed "room" bars.
+    hero_in: "#FFCFAFB0",
+    // The spectrogram's magenta (--oto-heat-2), so a muted mic doesn't read as the orange brand.
+    alert: Some(("#941861", "#E670AB")),
+    // The site's warm paper and violet ink, at the app's own lightness.
+    backdrop: Some(("#F1EEE9", "#1A181E")),
 };
 
 /// Summer Ocean Breeze: Strawberry Red, Honeydew, Frosted Blue, Steel Blue, Deep Space Blue.
@@ -114,7 +121,7 @@ fn scheme() -> Scheme {
     static S: std::sync::OnceLock<Scheme> = std::sync::OnceLock::new();
     *S.get_or_init(|| match std::env::var("OTO_SCHEME").as_deref() {
         Ok("ocean") => OCEAN,
-        _ => ICON_BLUE,
+        _ => EMBER,
     })
 }
 
@@ -319,7 +326,7 @@ fn caption(p: &Paint, key: &str, s: impl Into<String>) -> El {
         .w_full()
 }
 
-/// The app icon in small: the mark, white, on the icon's blue.
+/// The app icon in small: the mark, white, on the icon's orange.
 fn logo(p: &Paint, size: f32) -> El {
     el().key("logo")
         .size(size, size)
@@ -1237,7 +1244,7 @@ fn main_page(s: &State, p: &Paint) -> El {
     page.child(status_line(s, p))
 }
 
-/// The on/off tile. Lit in the app icon's blue while Oto runs; live In/Out meters expand only
+/// The on/off tile. Lit in the app icon's orange while Oto runs; live In/Out meters expand only
 /// while an app is actively recording from Oto Microphone.
 fn hero(s: &State, p: &Paint, title: &str, state_line: &str) -> El {
     let on = s.prefs.enabled;
