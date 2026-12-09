@@ -2669,7 +2669,7 @@ dependencies = [
 
 [[package]]
 name = "oto-app"
-version = "0.0.11"
+version = "0.0.12"
 dependencies = [
  "auto-launch",
  "block2 0.6.2",
@@ -2695,7 +2695,7 @@ dependencies = [
 
 [[package]]
 name = "oto-cli"
-version = "0.0.11"
+version = "0.0.12"
 dependencies = [
  "lexopt",
  "oto-engine",
@@ -2703,11 +2703,11 @@ dependencies = [
 
 [[package]]
 name = "oto-dsp"
-version = "0.0.11"
+version = "0.0.12"
 
 [[package]]
 name = "oto-engine"
-version = "0.0.11"
+version = "0.0.12"
 dependencies = [
  "libc",
  "oto-dsp",
@@ -2721,7 +2721,7 @@ dependencies = [
 
 [[package]]
 name = "oto-sign"
-version = "0.0.11"
+version = "0.0.12"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -2735,7 +2735,7 @@ dependencies = [
 
 [[package]]
 name = "oto-wasm"
-version = "0.0.11"
+version = "0.0.12"
 dependencies = [
  "oto-dsp",
 ]
