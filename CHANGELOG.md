@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.12](https://github.com/deepso7/oto/compare/v0.0.11...v0.0.12) - 2026-12-09
+
+### Fixed
+
+- *(updater)* let macOS updates restart instead of failing with "The updater couldn't start" ([#50](https://github.com/deepso7/oto/pull/50))
+
 ## [0.0.11](https://github.com/deepso7/oto/compare/v0.0.10...v0.0.11) - 2026-12-09
 
 ### Added
