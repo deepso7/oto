@@ -5,8 +5,9 @@
 //!
 //! 1. [`classify_install`] decides whether this copy may replace itself.
 //! 2. [`PreparedUpdate::prepare`] (old app still running): clones the verified update next to
-//!    the app as `.Oto-update-<nonce>` and verifies it there, copies the running executable to
-//!    `update-helper-<nonce>` in the state directory, and starts it with `--finish-update` in its
+//!    the app as `.Oto-update-<nonce>` and verifies it there, copies the running executable (on
+//!    macOS the whole running bundle, see [`helper_executable`]) to `update-helper-<nonce>` in
+//!    the state directory, and starts it with `--finish-update` in its
 //!    own session (so a LaunchAgent's teardown doesn't kill it). The helper takes
 //!    `updating.lock`, writes `update-tx.json` (`prepared`) and says "ready".
 //! 3. The old app shuts its engine down (restoring the default input) and calls
@@ -1014,6 +1015,44 @@ pub(crate) fn spawn_setsid(
     cmd.spawn()
 }
 
+/// The executable to run inside the helper copy at `helper_path`. On macOS the copy is the whole
+/// bundle holding `exe` (`<bundle>/Contents/MacOS/<name>`): a release binary copied out of its
+/// bundle no longer matches the signature's bound Info.plist, and the hardened runtime kills it
+/// before it can say ready. Elsewhere the copy is the executable itself.
+fn helper_executable(helper_path: &Path, exe: &Path) -> io::Result<PathBuf> {
+    if cfg!(target_os = "macos") {
+        let rel = helper_bundle(exe)
+            .and_then(|b| exe.strip_prefix(b).ok())
+            .ok_or_else(|| io::Error::other(format!("{} isn't in an app bundle", exe.display())))?;
+        Ok(helper_path.join(rel))
+    } else {
+        Ok(helper_path.to_path_buf())
+    }
+}
+
+/// The bundle `<bundle>/Contents/MacOS/<name>` belongs to.
+fn helper_bundle(exe: &Path) -> Option<&Path> {
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    (macos.file_name()? == "MacOS" && contents.file_name()? == "Contents")
+        .then(|| contents.parent())
+        .flatten()
+}
+
+/// Copies the helper to `dst`: the bundle holding `exe` on macOS ([`helper_executable`]), the
+/// executable itself elsewhere.
+fn copy_helper(exe: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let bundle = helper_bundle(exe).ok_or_else(|| io::Error::other("not in a bundle"))?;
+        clone_tree(bundle, dst)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        fs::copy(exe, dst).map(drop)
+    }
+}
+
 /// An update staged next to the app, with its helper waiting for the commit byte. Dropping it
 /// without [`Self::commit_and_signal`] cancels: the helper sees EOF with no byte and cleans up.
 pub struct PreparedUpdate {
@@ -1029,7 +1068,7 @@ pub struct PreparedUpdate {
 
 impl PreparedUpdate {
     /// Stages `staged` next to `target` (the running bundle, [`InstallMode::SelfUpdatable`]),
-    /// copies the running executable to `update-helper-<nonce>` and starts it. Blocks for a few
+    /// copies the running executable (macOS: its bundle) to `update-helper-<nonce>` and starts it. Blocks for a few
     /// seconds: call it off the UI thread, while the engine still runs.
     pub fn prepare(
         staged: &StagedUpdate,
@@ -1131,17 +1170,17 @@ impl PreparedUpdate {
         }
         let _ = rec::remove_path(&staged.cache_dir);
 
-        // Copy to a hidden temp path first, set mode and refresh mtime (macOS fs::copy preserves
-        // the source binary's old mtime), then rename into place.
+        // Copy to a hidden temp path first, set mode and refresh mtime (the copy keeps the
+        // source's old mtime, and stale cleanup goes by it), then rename into place.
+        let helper_run = helper_executable(&helper_path, helper_exe)
+            .map_err(|e| format!("Couldn't prepare the updater: {e}"))?;
         fs::create_dir_all(&paths.dir)
             .and_then(|()| {
                 let _ = rec::remove_path(&helper_tmp);
                 let _ = rec::remove_path(&helper_path);
-                fs::copy(helper_exe, &helper_tmp)?;
+                copy_helper(helper_exe, &helper_tmp)?;
                 set_mode(&helper_tmp, 0o700)?;
-                fs::OpenOptions::new()
-                    .write(true)
-                    .open(&helper_tmp)
+                File::open(&helper_tmp)
                     .and_then(|f| f.set_modified(std::time::SystemTime::now()))?;
                 fs::rename(&helper_tmp, &helper_path)
             })
@@ -1161,7 +1200,7 @@ impl PreparedUpdate {
             old_sha256: old_sha256.map(str::to_owned),
             new_sha256: cfg!(target_os = "linux").then(|| staged.info.sha256.clone()),
         };
-        spawn(&helper_path, &args, commit_rx, ready_tx)?;
+        spawn(&helper_run, &args, commit_rx, ready_tx)?;
         let mut ready = File::from(ready_rx);
         match read_byte(&mut ready, Some(HELPER_READY_TIMEOUT)) {
             Ok(Some(b'R')) => {}
@@ -2375,7 +2414,8 @@ mod tests {
             bundle(&target, "1.0.0");
             let cache = t.0.join("cache/1.1.0-app");
             bundle(&cache.join("Oto.app"), "1.1.0");
-            let helper_exe = t.0.join("oto-app-binary");
+            // The running executable, inside the running bundle as in a release.
+            let helper_exe = target.join("Contents/MacOS/oto-app");
             fs::write(&helper_exe, "exe").unwrap();
             let staged = StagedUpdate::unowned(
                 UpdateInfo {
@@ -2534,7 +2574,8 @@ mod tests {
         );
         assert!(UpdatingLock::is_held(&w.paths));
         assert!(!w.staged.cache_dir.exists());
-        assert!(p.helper_path.is_file());
+        // The helper is a copy of the whole running bundle, run from inside it.
+        assert!(p.helper_path.join("Contents/MacOS/oto-app").is_file());
         p.commit_and_signal().unwrap();
         assert_eq!(outcome(&rx), HelperOutcome::Committed);
         assert_eq!(w.version(), "1.1.0");
@@ -2933,7 +2974,12 @@ mod tests {
                 helper.is_file(),
                 "freshly copied helper from an aged binary must survive startup cleanup"
             );
-            let age = fs::metadata(helper)
+            // Stale cleanup ages the state directory's entry: the bundle copy's root.
+            let entry = helper
+                .ancestors()
+                .find(|a| a.parent() == Some(&w.paths.dir))
+                .unwrap();
+            let age = fs::metadata(entry)
                 .unwrap()
                 .modified()
                 .unwrap()
