@@ -294,11 +294,12 @@ update:
 2. **Run the recovery directly** with the copy of the previous Oto kept for that purpose:
 
    ```sh
-   ls ~/Library/Application\ Support/oto/update-helper-*
+   ls -d ~/Library/Application\ Support/oto/update-helper-*
    ~/Library/Application\ Support/oto/update-helper-<nonce>/Contents/MacOS/oto-app --recover-update
    ```
 
-   or, with the command-line tool, `oto recover-update`. Either one finishes or rolls back the
+   taking `<nonce>` from the path `ls -d` prints, or, with the command-line tool, run
+   `oto recover-update`. Either one finishes or rolls back the
    interrupted update and relaunches Oto.
 3. The log is `~/Library/Logs/Oto/updater.log`.
 
