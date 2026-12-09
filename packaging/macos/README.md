@@ -295,7 +295,7 @@ update:
 
    ```sh
    ls ~/Library/Application\ Support/oto/update-helper-*
-   ~/Library/Application\ Support/oto/update-helper-<nonce> --recover-update
+   ~/Library/Application\ Support/oto/update-helper-<nonce>/Contents/MacOS/oto-app --recover-update
    ```
 
    or, with the command-line tool, `oto recover-update`. Either one finishes or rolls back the

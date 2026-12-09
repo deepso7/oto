@@ -1020,23 +1020,22 @@ pub(crate) fn spawn_setsid(
 /// bundle no longer matches the signature's bound Info.plist, and the hardened runtime kills it
 /// before it can say ready. Elsewhere the copy is the executable itself.
 fn helper_executable(helper_path: &Path, exe: &Path) -> io::Result<PathBuf> {
-    if cfg!(target_os = "macos") {
-        let rel = helper_bundle(exe)
-            .and_then(|b| exe.strip_prefix(b).ok())
-            .ok_or_else(|| io::Error::other(format!("{} isn't in an app bundle", exe.display())))?;
+    #[cfg(target_os = "macos")]
+    {
+        let bundle = driver::app_bundle(exe).ok_or_else(|| not_in_bundle(exe))?;
+        let rel = exe.strip_prefix(&bundle).map_err(|_| not_in_bundle(exe))?;
         Ok(helper_path.join(rel))
-    } else {
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = exe;
         Ok(helper_path.to_path_buf())
     }
 }
 
-/// The bundle `<bundle>/Contents/MacOS/<name>` belongs to.
-fn helper_bundle(exe: &Path) -> Option<&Path> {
-    let macos = exe.parent()?;
-    let contents = macos.parent()?;
-    (macos.file_name()? == "MacOS" && contents.file_name()? == "Contents")
-        .then(|| contents.parent())
-        .flatten()
+#[cfg(target_os = "macos")]
+fn not_in_bundle(exe: &Path) -> io::Error {
+    io::Error::other(format!("{} isn't in an app bundle", exe.display()))
 }
 
 /// Copies the helper to `dst`: the bundle holding `exe` on macOS ([`helper_executable`]), the
@@ -1044,8 +1043,10 @@ fn helper_bundle(exe: &Path) -> Option<&Path> {
 fn copy_helper(exe: &Path, dst: &Path) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
-        let bundle = helper_bundle(exe).ok_or_else(|| io::Error::other("not in a bundle"))?;
-        clone_tree(bundle, dst)
+        clone_tree(
+            &driver::app_bundle(exe).ok_or_else(|| not_in_bundle(exe))?,
+            dst,
+        )
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -2960,9 +2961,8 @@ mod tests {
     fn prepare_refreshes_helper_mtime_from_an_aged_source_executable() {
         let w = World::new();
         let old_time = std::time::SystemTime::now() - Duration::from_secs(3600);
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&w.helper_exe)
+        // The copy is the whole bundle: age its root, which stale cleanup goes by.
+        File::open(&w.target)
             .unwrap()
             .set_modified(old_time)
             .unwrap();
