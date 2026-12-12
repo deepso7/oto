@@ -20,7 +20,7 @@ mod updater;
 mod view;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -55,8 +55,11 @@ static HEAR_MONITOR: Mutex<Option<LiveMonitor>> = Mutex::new(None);
 static HEAR_START_LOCK: Mutex<()> = Mutex::new(());
 /// Stopped monitors waiting to fade out and drop off the UI thread under [`HEAR_START_LOCK`].
 static HEAR_DROPS: Mutex<Vec<LiveMonitor>> = Mutex::new(Vec::new());
-/// A [`refresh`] is under way.
-static REFRESHING: AtomicBool = AtomicBool::new(false);
+/// [`refresh`] slot: idle, one probe running, or a follow-up probe queued behind the running one.
+const REFRESH_IDLE: u8 = 0;
+const REFRESH_RUNNING: u8 = 1;
+const REFRESH_PENDING: u8 = 2;
+static REFRESH_STATE: AtomicU8 = AtomicU8::new(REFRESH_IDLE);
 /// This process is an update's new build (`--update-ack`) that hasn't committed yet: engines it
 /// starts are the update's candidate. Taken at commit, so a later restart is an ordinary one.
 static CANDIDATE: Mutex<Option<CandidateToken>> = Mutex::new(None);
@@ -460,20 +463,78 @@ pub(crate) fn open_setup_soon(h: &AppHandle<State>) {
     });
 }
 
+/// Claims the refresh slot; returns `true` when the caller should run the probe loop, or `false`
+/// when an active probe was marked to re-run once it finishes.
+fn begin_refresh(state: &AtomicU8) -> bool {
+    loop {
+        match state.load(Ordering::Acquire) {
+            REFRESH_IDLE => {
+                if state
+                    .compare_exchange(
+                        REFRESH_IDLE,
+                        REFRESH_RUNNING,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    return true;
+                }
+            }
+            REFRESH_RUNNING => {
+                if state
+                    .compare_exchange(
+                        REFRESH_RUNNING,
+                        REFRESH_PENDING,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Finishes one probe pass; returns `true` if another refresh arrived while probing and should
+/// run immediately, or `false` once the slot returns to idle.
+fn finish_refresh(state: &AtomicU8) -> bool {
+    match state.compare_exchange(
+        REFRESH_RUNNING,
+        REFRESH_IDLE,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => false,
+        Err(_) => {
+            state.store(REFRESH_RUNNING, Ordering::Release);
+            true
+        }
+    }
+}
+
 /// Re-reads the driver and permission status off the UI thread. One at a time: if Core Audio
-/// is stuck, later calls wait for the first instead of piling up threads.
-fn refresh() {
+/// is stuck, later calls coalesce into one follow-up probe instead of piling up threads or
+/// dropping a recovery refresh.
+pub(crate) fn refresh() {
     let Some(h) = HANDLE.get().cloned() else {
         return;
     };
-    if REFRESHING.swap(true, Ordering::AcqRel) {
+    if !begin_refresh(&REFRESH_STATE) {
         return;
     }
     std::thread::spawn(move || {
-        let p = probe();
-        REFRESHING.store(false, Ordering::Release);
-        let h2 = h.clone();
-        h.update(move |s, _| apply_probe(s, p, &h2));
+        loop {
+            let p = probe();
+            let h2 = h.clone();
+            h.update(move |s, _| apply_probe(s, p, &h2));
+            if !finish_refresh(&REFRESH_STATE) {
+                break;
+            }
+        }
     });
 }
 
@@ -1416,5 +1477,25 @@ mod tests {
         drain_pending_drops(&queue);
         assert!(queue_unlocked.load(Ordering::Acquire));
         assert!(queue.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn refresh_queues_one_followup_when_called_during_active_probe() {
+        let state = AtomicU8::new(REFRESH_IDLE);
+        assert!(begin_refresh(&state), "first call claims the probe slot");
+        // Additional calls during an in-flight probe coalesce into one follow-up pass.
+        assert!(!begin_refresh(&state));
+        assert!(!begin_refresh(&state));
+        assert!(
+            finish_refresh(&state),
+            "in-flight probe must re-run for the queued request"
+        );
+        // With no newer calls during the follow-up pass, finish returns to idle.
+        assert!(!finish_refresh(&state));
+        assert!(
+            begin_refresh(&state),
+            "a later call can claim the idle slot again"
+        );
+        assert!(!finish_refresh(&state));
     }
 }

@@ -11,7 +11,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use oto_engine::{Command, Engine, EngineOptions, Event, Settings};
+use oto_engine::{Command, Engine, EngineOptions, Event, InputDevice, Settings};
 use rune::AppHandle;
 
 use crate::meter::{self, Meter};
@@ -305,15 +305,31 @@ fn run(
                 engine.resolved_input_device(settings.input_device.as_deref()),
             )
         });
-        h.update(move |s, _| {
-            for e in events {
-                s.on_event(e);
-            }
-            if let Some((d, active)) = devices {
-                s.set_devices(d);
-                s.set_active_device(active);
-            }
-        });
+        h.update(move |s, _| deliver_events(s, events, devices, crate::refresh));
+    }
+}
+
+/// Applies one drained batch of engine events to UI state and re-probes the driver off-thread if
+/// [`Event::Recovered`] arrived while the cached status still shows an incompatible driver.
+fn deliver_events(
+    s: &mut State,
+    events: Vec<Event>,
+    devices: Option<(Vec<InputDevice>, Option<String>)>,
+    refresh: impl FnOnce(),
+) {
+    let mut saw_recovered = false;
+    for e in events {
+        if matches!(e, Event::Recovered) {
+            saw_recovered = true;
+        }
+        s.on_event(e);
+    }
+    if let Some((d, active)) = devices {
+        s.set_devices(d);
+        s.set_active_device(active);
+    }
+    if saw_recovered && s.driver_status.is_loaded() && !s.driver_status.is_compatible() {
+        refresh();
     }
 }
 
@@ -487,5 +503,51 @@ mod tests {
                 voice_preset: oto_engine::VoicePreset::Broadcast,
             }
         );
+    }
+
+    #[test]
+    fn recovered_reprobes_cached_incompatible_driver_while_keeping_degraded() {
+        use crate::permission::Mic;
+        use crate::prefs::Prefs;
+        use crate::state::{DriverUiState, MACOS_CAPS, Probe};
+        use oto_engine::{BUNDLED_DRIVER_VERSION, DriverStatus};
+
+        let mut s = State::new(Prefs::default(), true);
+        s.caps = MACOS_CAPS;
+        s.on_disk_version = Some(0);
+        s.on_event(Event::DriverIncompatible {
+            loaded: 0,
+            min_required: 1,
+        });
+        assert_eq!(s.driver_ui(), DriverUiState::Incompatible);
+
+        // Recovered alongside Degraded (Voice Isolation load failure after driver recovery)
+        // triggers a driver probe; applying that probe clears the driver banner while keeping
+        // the Voice Isolation degradation banner.
+        let probed = Cell::new(false);
+        deliver_events(
+            &mut s,
+            vec![
+                Event::Degraded("Voice Isolation could not load".into()),
+                Event::Recovered,
+            ],
+            None,
+            || probed.set(true),
+        );
+        assert!(probed.get(), "should trigger driver probe on recovery");
+        assert!(s.degraded.is_some());
+
+        s.probed(Probe::new(
+            DriverStatus::Loaded(BUNDLED_DRIVER_VERSION),
+            Some(BUNDLED_DRIVER_VERSION),
+            Mic::Authorized,
+        ));
+        assert_eq!(s.driver_ui(), DriverUiState::UpToDate);
+        assert!(s.degraded.is_some());
+
+        // Once compatible, a later Recovered does not re-probe.
+        probed.set(false);
+        deliver_events(&mut s, vec![Event::Recovered], None, || probed.set(true));
+        assert!(!probed.get());
     }
 }

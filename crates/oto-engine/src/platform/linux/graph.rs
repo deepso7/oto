@@ -208,8 +208,13 @@ impl Graph {
                     src.serial
                 ));
             }
-            if !ports.contains(&l.in_port) && ports.len() == channels as usize {
-                return Verdict::Rejected(format!("link {} into unknown port {}", l.id, l.in_port));
+            if !ports.contains(&l.in_port)
+                && (ports.len() == channels as usize || self.ports.contains_key(&l.in_port))
+            {
+                return Verdict::Rejected(format!(
+                    "link {} into port {} (not a capture input)",
+                    l.id, l.in_port
+                ));
             }
             let n = covered.entry(l.in_port).or_default();
             *n += 1;
@@ -617,5 +622,24 @@ pub(crate) mod tests {
         g.nodes.get_mut(&20).unwrap().info = true;
         g.links.get_mut(&40).unwrap().info = false;
         assert!(!g.complete());
+    }
+
+    #[test]
+    fn verify_peer_rejects_known_non_input_port_even_before_all_ports_arrive() {
+        let mut g = graph();
+        // Replace capture port 111 with a known output port so only 1 of 2 input ports exists.
+        g.ports.insert(
+            111,
+            PortG {
+                id: 111,
+                node: 11,
+                input: false,
+            },
+        );
+        g.links.insert(1, link(1, 20, 11, 111));
+        assert!(
+            matches!(g.verify_peer(11, 200, 2, GROUP), Verdict::Rejected(_)),
+            "link into a known non-input port must reject immediately"
+        );
     }
 }
