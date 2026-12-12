@@ -375,6 +375,15 @@ fn validate_timestamp(s: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn is_numeric_host_label(label: &str) -> bool {
+    !label.is_empty()
+        && (label.bytes().all(|b| b.is_ascii_digit())
+            || label
+                .strip_prefix("0x")
+                .or_else(|| label.strip_prefix("0X"))
+                .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit())))
+}
+
 /// Validates one URL the updater may fetch, initial or after a redirect: `https://` only,
 /// port 443 (or none), no userinfo, a plain DNS host, and no whitespace, control characters
 /// or backslashes anywhere.
@@ -404,8 +413,10 @@ pub fn validate_redirect_url(url: &str) -> Result<(), String> {
         Some(_) => return Err(format!("URL '{url}' uses a port other than 443")),
         None => authority,
     };
+    let last_label = host.rsplit('.').next().unwrap_or("");
     let host_ok = !host.is_empty()
         && host.len() <= 253
+        && !is_numeric_host_label(last_label)
         && host.split('.').all(|label| {
             !label.is_empty()
                 && label.len() <= 63
@@ -426,8 +437,12 @@ pub fn validate_redirect_url(url: &str) -> Result<(), String> {
 pub fn validate_manifest_url(url: &str) -> Result<(), String> {
     validate_redirect_url(url)?;
     let rest = &url["https://".len()..];
-    match rest.find('/') {
-        Some(i) if rest.len() > i + 1 => Ok(()),
+    let before_query_or_frag = match rest.find(['?', '#']) {
+        Some(end) => &rest[..end],
+        None => rest,
+    };
+    match before_query_or_frag.find('/') {
+        Some(i) if before_query_or_frag.len() > i + 1 => Ok(()),
         _ => Err(format!("manifest URL '{url}' has no path")),
     }
 }
@@ -797,6 +812,7 @@ pub(crate) mod tests {
             "https://objects.githubusercontent.com:443/a/b",
             "https://example.com",
             "https://example.com?x=1",
+            "https://123.example.com/x",
         ] {
             validate_redirect_url(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
         }
@@ -811,6 +827,13 @@ pub(crate) mod tests {
             "https://github.com:443:443/x",
             "https:///x",
             "https://[::1]/x",
+            "https://127.0.0.1/x",
+            "https://127.1/x",
+            "https://2130706433/x",
+            "https://0177.0.0.1/x",
+            "https://0x7f000001/x",
+            "https://127.0.0.0x1/x",
+            "https://example.123/x",
             "https://git hub.com/x",
             "https://github.com/x y",
             "https://github.com/x\n",
@@ -829,15 +852,33 @@ pub(crate) mod tests {
 
     #[test]
     fn manifest_urls() {
-        validate_manifest_url(MANIFEST_URL).unwrap();
-        assert!(validate_manifest_url("https://github.com").is_err());
-        assert!(validate_manifest_url("https://github.com/").is_err());
-        assert!(
-            validate_manifest_url(
-                "http://github.com/deepso7/oto/releases/latest/download/update.json"
-            )
-            .is_err()
-        );
+        for ok in [
+            MANIFEST_URL,
+            "https://github.com/a",
+            "https://github.com/a?x=1",
+            "https://github.com/a#frag",
+            "https://github.com:443/a?x=/y#z/w",
+        ] {
+            validate_manifest_url(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+        }
+        for bad in [
+            "https://github.com",
+            "https://github.com/",
+            "https://github.com/?x=1",
+            "https://github.com/#frag",
+            "https://github.com/?a=/b",
+            "https://github.com/#a/b",
+            "https://github.com?a=/b",
+            "https://github.com#a/b",
+            "https://github.com:443/?x=1",
+            "https://127.0.0.1/update.json",
+            "http://github.com/deepso7/oto/releases/latest/download/update.json",
+        ] {
+            assert!(
+                validate_manifest_url(bad).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
     }
 
     #[test]

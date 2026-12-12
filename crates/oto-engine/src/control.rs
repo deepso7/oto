@@ -341,7 +341,7 @@ impl<P: Platform> Control<P> {
             .is_some_and(|k| k.model.is_isolating())
         {
             // Fail-closed inference error is silence, not a leak, so tell the user.
-            if self.shared.inference_degraded.load(Relaxed) {
+            if self.settings.enabled && self.shared.inference_degraded.load(Relaxed) {
                 self.degrade(
                     Degraded::Inference,
                     "Voice Isolation hit an inference error; Oto Microphone is silent until it \
@@ -489,6 +489,9 @@ impl<P: Platform> Control<P> {
                     self.ran_bypassed = true;
                     self.shared.denoise.store(false, Relaxed);
                     self.shared.mute_output.store(false, Release);
+                    if self.degraded == Some(Degraded::Inference) {
+                        self.undegrade();
+                    }
                 } else if requested.is_isolating()
                     && (!running.model.is_isolating() || self.ran_bypassed)
                 {
@@ -509,13 +512,20 @@ impl<P: Platform> Control<P> {
                         loaded: rev,
                         min_required: self.min_driver,
                     });
+                    self.last_error = None;
                     self.fault = true;
                 }
                 Some(_) => {
-                    self.emit(Event::Error(crate::mic_unavailable_message().into()));
+                    let msg = crate::mic_unavailable_message().to_owned();
+                    self.emit(Event::Error(msg.clone()));
+                    self.last_error = Some(msg);
                     self.fault = true;
                 }
-                None => {}
+                None => {
+                    // Driver is back: clear any remembered error so a still-present non-driver
+                    // error (e.g. "no microphone found") is reported instead of deduplicated away.
+                    self.last_error = None;
+                }
             }
             self.driver_problem = problem;
         }
@@ -533,12 +543,13 @@ impl<P: Platform> Control<P> {
             mode = Mode::Idle;
         }
         let requested = (self.tier_model)(self.settings.tier);
-        if self.degraded == Some(Degraded::Load)
-            && (self.failed != Some(requested) || !self.settings.enabled)
+        if (self.degraded == Some(Degraded::Load)
+            && (self.failed != Some(requested) || !self.settings.enabled))
+            || (self.degraded == Some(Degraded::Inference) && !self.settings.enabled)
         {
-            // Another mode was picked, or processing was turned off (even while idle):
-            // the mic is no longer muted by the load failure. `self.failed` stays cached so
-            // turning Voice Isolation back on fails closed again.
+            // Another mode was picked, or processing was turned off (even while idle/bypassed):
+            // the mic is no longer muted by the failure. `self.failed` stays cached so turning
+            // Voice Isolation back on fails closed again.
             self.undegrade();
         }
         self.shared.denoise.store(mode == Mode::Denoise, Relaxed);
@@ -590,8 +601,10 @@ impl<P: Platform> Control<P> {
         }
         if key.model.is_isolating() && self.failed == Some(key.model) {
             // Failed to load before: stay silent until the tier changes (no retry timer).
-            // Re-emit Degraded if a prior bypass cleared the banner.
+            // Driver and mic are present, so clear any stale driver/mic error before reporting
+            // Degraded (or re-emitting it after a prior bypass).
             self.stop();
+            self.recovered();
             self.degrade(
                 Degraded::Load,
                 format!(
@@ -612,8 +625,10 @@ impl<P: Platform> Control<P> {
         let chain = match self.load_chain(&mut key) {
             Ok(c) => c,
             Err(_) if key.model.is_isolating() => {
-                // Fail closed: no fallback model, no raw mic. Degraded is reported.
+                // Fail closed: no fallback model, no raw mic. Degraded is reported; driver and
+                // mic are healthy, so clear any stale driver/mic error.
                 self.stop();
+                self.recovered();
                 return;
             }
             Err(e) => {
@@ -2048,5 +2063,132 @@ mod tests {
             // The tone moves < 0.019 per sample; a cut would step by up to 0.3.
             assert!(step < 0.03, "switch {i}: click, step {step}");
         }
+    }
+
+    #[test]
+    fn bypass_clears_inference_degraded_and_tick_does_not_reemit() {
+        let (mut c, rx) = ctl(
+            Fake {
+                clients: true,
+                ..fake()
+            },
+            true,
+        );
+        c.tier_model = isolate_tiers;
+        c.loader = Box::new(loads_anything);
+        c.handle(Msg::Cmd(Command::SetTier(Tier::Isolate)));
+        c.reconcile();
+        assert_eq!(running_model(&c), Some(Model::Oto1Isolate));
+        let _ = rx.try_iter().count();
+
+        // Simulate a fail-closed inference error reported on tick.
+        c.shared.inference_degraded.store(true, Relaxed);
+        c.shared.in_cycles.fetch_add(1, Relaxed);
+        c.shared.out_cycles.fetch_add(1, Relaxed);
+        c.tick(Instant::now());
+        let evs: Vec<_> = rx.try_iter().collect();
+        assert!(
+            evs.iter().any(|e| matches!(e, Event::Degraded(_))),
+            "expected Degraded, got {evs:?}"
+        );
+
+        // Turning processing off (bypass) clears the banner immediately, and subsequent ticks
+        // while bypassed do not re-emit it.
+        c.handle(Msg::Cmd(Command::SetEnabled(false)));
+        c.reconcile();
+        let evs: Vec<_> = rx.try_iter().collect();
+        assert!(
+            evs.iter().any(|e| matches!(e, Event::DegradedCleared)),
+            "expected DegradedCleared on bypass, got {evs:?}"
+        );
+        c.shared.in_cycles.fetch_add(1, Relaxed);
+        c.shared.out_cycles.fetch_add(1, Relaxed);
+        c.tick(Instant::now());
+        let evs: Vec<_> = rx.try_iter().collect();
+        assert!(
+            !evs.iter().any(|e| matches!(e, Event::Degraded(_))),
+            "bypass tick must not re-emit Degraded: {evs:?}"
+        );
+    }
+
+    #[test]
+    fn driver_recovery_reemits_persisting_no_microphone_error() {
+        let (mut c, rx) = ctl(
+            Fake {
+                clients: true,
+                inputs: vec![],
+                default: None,
+                ..fake()
+            },
+            true,
+        );
+        c.reconcile();
+        let evs: Vec<_> = rx.try_iter().collect();
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, Event::Error(m) if m == "no microphone found")),
+            "expected initial no-mic error, got {evs:?}"
+        );
+
+        // Driver turns incompatible, then recovers while still no mic exists.
+        c.p.status = Some(DriverStatus::Loaded(0));
+        c.reconcile();
+        let evs: Vec<_> = rx.try_iter().collect();
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, Event::DriverIncompatible { .. })),
+            "expected DriverIncompatible, got {evs:?}"
+        );
+
+        c.p.status = Some(DriverStatus::Loaded(crate::BUNDLED_DRIVER_VERSION));
+        c.reconcile();
+        let evs: Vec<_> = rx.try_iter().collect();
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, Event::Error(m) if m == "no microphone found")),
+            "driver recovery must report persisting no-mic error instead of suppressing it: {evs:?}"
+        );
+    }
+
+    #[test]
+    fn driver_recovery_clears_stale_driver_fault_on_isolate_load_failure() {
+        let (mut c, rx) = ctl(
+            Fake {
+                clients: true,
+                status: Some(DriverStatus::Loaded(0)),
+                ..fake()
+            },
+            true,
+        );
+        c.tier_model = isolate_tiers;
+        c.loader = Box::new(|m| {
+            if m.is_isolating() {
+                Err("missing weights".into())
+            } else {
+                loads_anything(m)
+            }
+        });
+        c.handle(Msg::Cmd(Command::SetTier(Tier::Isolate)));
+        c.reconcile();
+        let evs: Vec<_> = rx.try_iter().collect();
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, Event::DriverIncompatible { .. })),
+            "expected DriverIncompatible, got {evs:?}"
+        );
+
+        // Driver recovers, but Voice Isolation fails closed: the stale driver fault must clear
+        // via Event::Recovered alongside Event::Degraded.
+        c.p.status = Some(DriverStatus::Loaded(crate::BUNDLED_DRIVER_VERSION));
+        c.reconcile();
+        let evs: Vec<_> = rx.try_iter().collect();
+        assert!(
+            evs.iter().any(|e| matches!(e, Event::Recovered)),
+            "expected Recovered to clear stale driver error, got {evs:?}"
+        );
+        assert!(
+            evs.iter().any(|e| matches!(e, Event::Degraded(_))),
+            "expected Degraded for Isolate load failure, got {evs:?}"
+        );
     }
 }
