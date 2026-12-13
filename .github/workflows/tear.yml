@@ -1,0 +1,107 @@
+# Model-based tests for oto-engine (Linux update recovery, Control state machine, and PipeWire
+# graph invariants) driven by Tear (@anomaly/tear) against the standalone crate in tests/tear/.
+# Runs on Ubuntu 24.04 with read-only permissions (fork PRs included).
+# Pushes to main run too so PRs start with a warm Rust cache.
+name: Tear model tests
+
+on:
+  pull_request:
+    paths:
+      - Cargo.toml
+      - MODELS.toml
+      - rust-toolchain.toml
+      - crates/oto-dsp/**
+      - crates/oto-engine/**
+      - tests/tear/**
+      - scripts/fetch-models.sh
+      - .github/workflows/tear.yml
+  push:
+    branches: [main]
+    paths:
+      - Cargo.toml
+      - MODELS.toml
+      - rust-toolchain.toml
+      - crates/oto-dsp/**
+      - crates/oto-engine/**
+      - tests/tear/**
+      - scripts/fetch-models.sh
+      - .github/workflows/tear.yml
+  schedule:
+    # Weekly deeper run (Sunday 06:00 UTC).
+    - cron: '0 6 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tear-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  tear:
+    name: Model-based tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # Toolchain and fmt first: a formatting error fails in seconds, before apt and the cache.
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install   # the one pinned in rust-toolchain.toml
+          rustc --version
+
+      - name: cargo fmt
+        run: cargo fmt --manifest-path tests/tear/Cargo.toml --check
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends libpipewire-0.3-dev libclang-dev pkg-config
+
+      # Saved on main and on same-repo PRs (so a PR's later pushes start warm); fork PRs only read.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "tests/tear -> target"
+          shared-key: tear-mbt
+          save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
+
+      - name: Cache model weights
+        uses: actions/cache@v6
+        with:
+          path: crates/oto-dsp/models/*.otow
+          key: oto-models-${{ hashFiles('MODELS.toml') }}
+
+      - name: Fetch and verify model weights
+        run: scripts/fetch-models.sh
+
+      # Omit --locked here: tests/tear/Cargo.lock pins external crates, while release-plz bumps the
+      # root workspace version of oto-engine/oto-dsp without touching this standalone lockfile.
+      - name: cargo clippy
+        run: cargo clippy --manifest-path tests/tear/Cargo.toml --all-targets -- -D warnings
+
+      - name: cargo build
+        run: cargo build --manifest-path tests/tear/Cargo.toml
+
+      # CARGO_TARGET_DIR points Tear at tests/tear/target (otherwise @anomaly/tear walks up to the
+      # root workspace's target/ directory when passed tests/tear/Cargo.toml).
+      - name: Run Tear model tests
+        env:
+          CARGO_TARGET_DIR: tests/tear/target
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          case "$EVENT_NAME" in
+            workflow_dispatch|schedule) RUNS="500" ;;
+            *) RUNS="100" ;;
+          esac
+          npx -y @anomaly/tear@0.3.1 test tests/tear/Cargo.toml --fixed --no-build --runs "$RUNS"

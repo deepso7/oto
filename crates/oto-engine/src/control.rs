@@ -15,7 +15,7 @@ use crate::pipeline::{STOP_FADE_DONE, STOP_FADE_REQUESTED, Shared, encode_model}
 use crate::platform::{HalEvent, Platform};
 use crate::{Command, DriverStatus, Event, Settings, Tier};
 
-pub(crate) enum Msg {
+pub enum Msg {
     Cmd(Command),
     Hal(HalEvent),
     /// Re-evaluate now (an update candidate just committed).
@@ -86,7 +86,7 @@ pub fn available_tiers() -> &'static [Tier] {
 pub(crate) type Hook = Box<dyn Fn() + Send>;
 
 /// Builds the chain for a model. [`Chain::with_model`] outside tests.
-pub(crate) type Loader = Box<dyn FnMut(Model) -> Result<Chain, String>>;
+pub type Loader = Box<dyn FnMut(Model) -> Result<Chain, String>>;
 
 /// What runs when the requested model cannot be loaded. Always compiled in. Never used in place
 /// of an isolating model ([`Model::is_isolating`]) while denoising is on: Voice Isolation that
@@ -117,7 +117,7 @@ struct RunKey {
     model: Model,
 }
 
-pub(crate) struct Control<P: Platform> {
+pub struct Control<P: Platform> {
     p: P,
     settings: Settings,
     force_clients: bool,
@@ -191,14 +191,14 @@ impl<P: Platform> Control<P> {
     }
 
     /// Replaces the tier → model map and the chain loader (fault injection, `fault_check`).
-    pub(crate) fn with_models(mut self, tier_model: fn(Tier) -> Model, loader: Loader) -> Self {
+    pub fn with_models(mut self, tier_model: fn(Tier) -> Model, loader: Loader) -> Self {
         self.tier_model = tier_model;
         self.loader = loader;
         self
     }
 
     /// Runs `f` on each poll while waiting for the output to fade before Voice Isolation loads.
-    pub(crate) fn with_mute_wait(mut self, f: Box<dyn FnMut()>) -> Self {
+    pub fn with_mute_wait(mut self, f: Box<dyn FnMut()>) -> Self {
         self.mute_wait = Some(f);
         self
     }

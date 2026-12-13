@@ -11,7 +11,7 @@ pub(crate) const KEY_CONFIGURED_SOURCE: &str = "default.configured.audio.source"
 pub(crate) const KEY_DEFAULT_SOURCE: &str = "default.audio.source";
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct NodeG {
+pub struct NodeG {
     pub id: u32,
     pub serial: Option<u64>,
     /// Registry global properties merged with the bound node's info properties.
@@ -67,7 +67,7 @@ impl NodeG {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PortG {
+pub struct PortG {
     pub id: u32,
     pub node: u32,
     pub input: bool,
@@ -75,7 +75,7 @@ pub(crate) struct PortG {
 
 /// `pw_link_state`, plus "not reported yet".
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum LinkSt {
+pub enum LinkSt {
     #[default]
     Unknown,
     Error,
@@ -104,7 +104,7 @@ impl LinkSt {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LinkG {
+pub struct LinkG {
     pub id: u32,
     pub out_node: u32,
     pub out_port: u32,
@@ -117,7 +117,7 @@ pub(crate) struct LinkG {
 
 /// The capture stream's links, judged against the pinned mic.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Verdict {
+pub enum Verdict {
     /// Not every input port is linked yet (and nothing foreign is).
     Pending,
     /// Every input port carries exactly one link, each from the pinned mic.
@@ -127,7 +127,7 @@ pub(crate) enum Verdict {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Graph {
+pub struct Graph {
     pub nodes: BTreeMap<u32, NodeG>,
     pub ports: BTreeMap<u32, PortG>,
     pub links: BTreeMap<u32, LinkG>,

@@ -10,7 +10,11 @@
 //! on a helper thread, so `oto status` works without an engine.
 
 mod ffi;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod graph;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod graph;
 #[doc(hidden)]
 pub mod rt;
 mod service;

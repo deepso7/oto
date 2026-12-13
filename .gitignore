@@ -5,3 +5,5 @@
 .env
 crates/oto-dsp/models/*.otow
 crates/oto-dsp/models/*.part.*
+.tear-failures/
+/tests/tear/target
