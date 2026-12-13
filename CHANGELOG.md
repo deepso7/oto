@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.13](https://github.com/deepso7/oto/compare/v0.0.12...v0.0.13) - 2026-12-13
+
+### Fixed
+
+- stop stale engine banners, reject invalid PipeWire ports early, and tighten updater URL checks ([#52](https://github.com/deepso7/oto/pull/52))
+
+### Other
+
+- add Tear property and model-based tests with CI workflow ([#54](https://github.com/deepso7/oto/pull/54))
+
 ## [0.0.12](https://github.com/deepso7/oto/compare/v0.0.11...v0.0.12) - 2026-12-09
 
 ### Fixed
