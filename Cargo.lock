@@ -2730,6 +2730,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tear-pbt",
  "zip",
 ]
 
@@ -3682,6 +3683,8 @@ version = "1.0.154"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
 dependencies = [
+ "foldhash 0.2.0",
+ "indexmap",
  "itoa",
  "memchr",
  "serde",
@@ -4082,6 +4085,35 @@ name = "target-lexicon"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
+
+[[package]]
+name = "tear-pbt"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?rev=0ec1fd441f5b0ab795ccaf195c20804da3d31a1a#0ec1fd441f5b0ab795ccaf195c20804da3d31a1a"
+dependencies = [
+ "serde_json",
+ "tear-pbt-core",
+ "tear-pbt-macros",
+]
+
+[[package]]
+name = "tear-pbt-core"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?rev=0ec1fd441f5b0ab795ccaf195c20804da3d31a1a#0ec1fd441f5b0ab795ccaf195c20804da3d31a1a"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "tear-pbt-macros"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?rev=0ec1fd441f5b0ab795ccaf195c20804da3d31a1a#0ec1fd441f5b0ab795ccaf195c20804da3d31a1a"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
 
 [[package]]
 name = "tempfile"

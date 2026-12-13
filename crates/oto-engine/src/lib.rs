@@ -50,6 +50,16 @@ pub use platform::linux::rt as pipewire_rt;
 #[doc(hidden)]
 pub use platform::linux::testing as pipewire_testing;
 
+/// Internal state machines exported only when `test-hooks` is enabled (for `tests/tear/`).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod test_hooks {
+    pub use crate::control::{Control, Msg};
+    #[cfg(target_os = "linux")]
+    pub use crate::platform::linux::graph;
+    pub use crate::platform::{HalEvent, Platform};
+}
+
 /// The per-user state directory (`engine.lock`, `restore-input`, update journal):
 /// `~/Library/Application Support/oto` on macOS, `$XDG_STATE_HOME/oto` (or `~/.local/state/oto`)
 /// elsewhere. `None` without a home directory.

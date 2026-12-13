@@ -20,7 +20,7 @@ use crate::{DriverStatus, InputDevice};
 
 /// OS notifications the control thread reacts to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HalEvent {
+pub enum HalEvent {
     /// Devices appeared or disappeared (includes the driver being installed or removed).
     DeviceList,
     DefaultInput,
@@ -31,7 +31,7 @@ pub(crate) enum HalEvent {
 }
 
 /// Device-level operations, owned by the control thread. Not `Send`: create it on that thread.
-pub(crate) trait Platform {
+pub trait Platform {
     /// Whether the Oto HAL driver is loaded, and which revision ([`DriverStatus`]).
     fn driver_status(&self) -> DriverStatus;
     /// Whether any app records from Oto Microphone.
