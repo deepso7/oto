@@ -13,58 +13,32 @@ import {
   REPO,
   VERSION,
 } from "../lib/release.ts";
-import { freqPos } from "../lib/spectrogram.ts";
+import Studio from "../components/Studio.astro";
 
 const { config } = data;
 
-const axis = [100, 300, 1000, 3000, 10000].map((f) => ({
-  label: f >= 1000 ? `${f / 1000}k` : String(f),
-  top: `${(freqPos(f) * 100).toFixed(2)}%`,
-}));
-
-const removes = [
-  { tag: "removes", name: "Fans & hum", body: "The steady noise under everything.", gone: true },
-  { tag: "removes", name: "Keyboards", body: "Clicks and clacks between your words.", gone: true },
-  { tag: "isolate mode", name: "Other voices", body: "People talking near you, or silence. Never raw audio.", gone: true },
-  { tag: "keeps", name: "You", body: "Your natural voice, with optional Warm or Broadcast shaping.", gone: false },
-];
-
-const metrics = [
-  { value: "21.3 ms", label: "Oto-1 chain delay at 48 kHz" },
-  // docs/status.md: Oto-1 Clean 1.7% (Apple silicon), 2.25% (i7-9750H).
-  { value: "~2%", label: "Of one CPU core, Oto-1 Clean" },
-  // docs/plans/0004: Oto-1 Isolate (isolate-b40-002) vs Krisp Voice Isolation, 265 clips: 25 vs 137 leaked words.
-  { value: "5.5×", label: "Fewer leaked words, Isolate vs Krisp" },
-  // oto1_clean.otow is 1,125,696 bytes; oto-dsp has no ML runtime.
-  { value: "1.1 MB", label: "Whole model, no ML runtime" },
-];
-
-const modes = [
-  {
-    name: "Oto-1 Clean",
-    badge: "Noise Cancellation",
-    body: "Removes fans, keyboards, traffic and room hum while keeping your voice's natural timbre. Light, Balanced or Strong.",
-  },
-  {
-    name: "Oto-1 Isolate",
-    badge: "Voice Isolation",
-    body: "Removes background noise and other people talking near you. On any load or inference fault it outputs silence, never your raw mic.",
-  },
-];
-
-const models = [
-  { model: "Oto-1 Clean", role: "Noise Cancellation (default)", placement: "Inline Rust" },
-  { model: "Oto-1 Isolate", role: "Voice Isolation", placement: "Inline · fail-closed" },
-  { model: "Oto-1 Lite Clean", role: "Lighter Noise Cancellation", placement: "Inline Rust" },
-  { model: "Oto-1 Lite Isolate", role: "Lighter Voice Isolation", placement: "Inline · fail-closed" },
-];
-
 // Each preset carries a sketch of its tonal shape (x: 0..120, y: 0..40, 20 = flat).
 const presets = [
-  { name: "Off", body: "No EQ, auto-gain or compression. Only the denoiser and a −1 dBFS limiter.", curve: "M0 20 L120 20" },
-  { name: "Natural", body: "Subtle clarity and steady levels for everyday calls.", curve: "M0 22 C20 22 34 21 48 20 S72 14 82 15 S104 19 120 20" },
-  { name: "Warm", body: "More body, less harshness on thin laptop and headset mics.", curve: "M0 13 C14 13 24 15 38 19 S70 21 80 21 S104 25 120 27" },
-  { name: "Broadcast", body: "Tighter compression and presence for podcasts and streams.", curve: "M0 26 C14 25 26 22 40 18 S66 9 80 9 S104 15 120 18" },
+  {
+    name: "Off",
+    body: "No EQ, auto-gain or compression. Only the denoiser and a −1 dBFS limiter.",
+    curve: "M0 20 L120 20",
+  },
+  {
+    name: "Natural",
+    body: "Subtle clarity and steady levels for everyday calls.",
+    curve: "M0 22 C20 22 34 21 48 20 S72 14 82 15 S104 19 120 20",
+  },
+  {
+    name: "Warm",
+    body: "More body, less harshness on thin laptop and headset mics.",
+    curve: "M0 13 C14 13 24 15 38 19 S70 21 80 21 S104 25 120 27",
+  },
+  {
+    name: "Broadcast",
+    body: "Tighter compression and presence for podcasts and streams.",
+    curve: "M0 26 C14 25 26 22 40 18 S66 9 80 9 S104 15 120 18",
+  },
 ];
 
 const cli = [
@@ -73,14 +47,16 @@ const cli = [
   "oto latency --stimulus speech",
 ];
 
-// Every download, per OS. The hero and closing buttons show the visitor's OS (see the script at
+// Every download, per OS. The hero buttons show the visitor's OS (see the script at
 // the bottom); this list always shows everything.
 const downloads = [
   {
     os: "mac",
     name: "macOS",
     floor: "macOS 12+ · Apple silicon & Intel",
-    items: [{ label: "Disk image", file: MAC_DMG.file, href: MAC_DMG.href, note: "Signed and notarized. Updates itself." }],
+    items: [
+      { label: "Disk image", file: MAC_DMG.file, href: MAC_DMG.href, note: "Signed and notarized. Updates itself." },
+    ],
     command: BREW_INSTALL,
   },
   {
@@ -88,9 +64,24 @@ const downloads = [
     name: "Linux",
     floor: "x86_64 · PipeWire 1.0+ · Ubuntu 24.04+, Fedora 40+, Debian 13+",
     items: [
-      { label: "Debian / Ubuntu", file: LINUX_DEB.file, href: LINUX_DEB.href, note: "Install with apt. Updates through your package manager." },
-      { label: "AppImage", file: LINUX_APPIMAGE.file, href: LINUX_APPIMAGE.href, note: "Any distro. Needs FUSE 3. Updates itself." },
-      { label: "Tarball", file: LINUX_TARBALL.file, href: LINUX_TARBALL.href, note: "Manual installs, AUR and Nix packagers." },
+      {
+        label: "Debian / Ubuntu",
+        file: LINUX_DEB.file,
+        href: LINUX_DEB.href,
+        note: "Install with apt. Updates through your package manager.",
+      },
+      {
+        label: "AppImage",
+        file: LINUX_APPIMAGE.file,
+        href: LINUX_APPIMAGE.href,
+        note: "Any distro. Needs FUSE 3. Updates itself.",
+      },
+      {
+        label: "Tarball",
+        file: LINUX_TARBALL.file,
+        href: LINUX_TARBALL.href,
+        note: "Manual installs, AUR and Nix packagers.",
+      },
     ],
     command: `sudo apt install ./${LINUX_DEB.file}`,
   },
@@ -120,162 +111,139 @@ const downloads = [
 >
   <OtoHeader inPage route="/" searchEnabled={config.search.enabled} />
   <div class="oto">
-    {/* ───────────── Hero: headline + live spectrogram ───────────── */}
-    <section class="hero" aria-labelledby="hero-heading">
-      <div class="wrap head">
-        <div>
-          <p class="kicker mono">v{VERSION} · macOS &amp; Linux · free and open source</p>
-          <h1 id="hero-heading">Your mic,<br />minus <span class="room">the room</span>.</h1>
-        </div>
-        <div class="head-side">
-          <p>
-            This is a live picture of sound. <strong>Start it, talk, then switch Oto on.</strong> The static is your room;
-            the bright stripes are you.
-          </p>
-          <p class="head-links">
-            <a href={MAC_DMG.href} data-os="mac">Download for macOS ↓</a>
-            <a href="#download" data-os="linux" hidden>Download for Linux ↓</a>
-            <a href="/docs">Read the docs →</a>
-          </p>
-        </div>
-      </div>
-
-      <div class="spec" id="spec">
-        <canvas id="spec-canvas" role="img" aria-label="Spectrogram: a voice in a noisy room with Oto off, then the same voice with only the voice left when Oto is on."></canvas>
-        <div class="axis mono" aria-hidden="true">
-          {axis.map((a) => <span style={`top:${a.top}`}>{a.label}</span>)}
-        </div>
-        <p class="spec-status mono" aria-live="polite"><i id="spec-dot"></i><span id="spec-status">Example · not your mic yet</span></p>
-        <div class="dock">
-          <button class="go" id="spec-go" type="button"><span class="rec" aria-hidden="true"></span><span id="spec-go-label">Start with my mic</span></button>
-          <button class="switch" id="spec-switch" type="button" role="switch" aria-checked="false" disabled>
-            <span class="track" aria-hidden="true"></span>Oto
-          </button>
-          <div class="mic-wrap" id="spec-mic-wrap" hidden>
-            <svg class="mic-icon" viewBox="0 0 24 24" aria-hidden="true">
-              <rect x="9" y="3" width="6" height="11" rx="3" />
-              <path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8" />
-            </svg>
-            <select class="mic" id="spec-mic" aria-label="Input microphone"></select>
-            <svg class="mic-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10l5 5 5-5" /></svg>
-          </div>
-        </div>
-      </div>
-      <div class="wrap hint mono">
-        <span>🎧 Headphones on, or you'll hear yourself twice</span>
-        <span>Same <b>21 ms</b> delay with Oto on and off · nothing leaves this tab</span>
-      </div>
-    </section>
-
-    {/* ───────────── What it removes ───────────── */}
-    <section class="removes" aria-label="What Oto removes">
-      {
-        removes.map((r) => (
-          <div>
-            <small class="mono">{r.tag}</small>
-            <h3 class:list={{ gone: r.gone }}>{r.name}</h3>
-            <p>{r.body}</p>
-          </div>
-        ))
-      }
-    </section>
-
-    {/* ───────────── How it works ───────────── */}
-    <section class="wrap block how" aria-labelledby="how-heading">
-      <h2 id="how-heading">One microphone,<br />every app.</h2>
+    <section class="wrap hero" aria-labelledby="hero-heading">
       <div>
-        <div class="flow mono" aria-label="Signal flow">
-          <span>Your mic</span><em aria-hidden="true">→</em><span class="hot">Oto-1 · Rust · your CPU</span><em aria-hidden="true">→</em><span
-            >“Oto Microphone”</span
-          ><em aria-hidden="true">→</em><span>Zoom · Meet · Discord · OBS · DAWs</span>
-        </div>
-        <p class="lede">
-          Pick “Oto Microphone” once and every app gets the clean signal, including the ones that never had noise
-          suppression: Firefox, Audacity, OBS and your DAW. No cloud, no account, no telemetry.
+        <small class="kicker mono">OTO–1 &nbsp; / &nbsp; VIRTUAL MICROPHONE</small>
+        <h1 id="hero-heading">
+          Your mic,
+          <br />
+          minus the room<span>.</span>
+        </h1>
+        <p class="intro">
+          Oto filters out fan hum and keyboard clicks as you speak. It works in your calls, streams and recordings,
+          right on your computer.
         </p>
+        <div class="links">
+          <a class="btn" href={MAC_DMG.href} data-os="mac" hidden>
+            ↓ Download for macOS
+          </a>
+          <a class="btn" href={LINUX_APPIMAGE.href} data-os="linux" hidden>
+            ↓ Download for Linux
+          </a>
+          <a class="btn" href="#download" data-os="other">
+            Download Oto
+          </a>
+          <a class="other" href="#download" hidden>
+            All downloads ↓
+          </a>
+        </div>
+        <p class="privacy">Free, open source and offline. For macOS and Linux.</p>
       </div>
+      <Studio />
     </section>
-    <dl class="metrics">
-      {
-        metrics.map((m) => (
-          <div>
-            <dt>{m.label}</dt>
-            <dd class="mono">{m.value}</dd>
-          </div>
-        ))
-      }
-    </dl>
 
-    {/* ───────────── Oto-1 ───────────── */}
-    <section class="wrap block" aria-labelledby="engine-heading">
-      <p class="eyebrow mono">Oto-1 engine</p>
-      <h2 id="engine-heading">Our own neural denoiser, in pure Rust.</h2>
-      <p class="lede">
-        Oto-1 runs inside the realtime audio callback with no heap allocations and no ML runtime: 21.33 ms chain delay,
-        trained on permissively licensed audio, MIT / Apache-2.0.
-      </p>
+    <div class="wrap specs">
+      <div>
+        <b>21.3 ms</b>Added delay at 48 kHz
+      </div>
+      <div>
+        <b>~2%</b>Of one CPU core with Oto-1 Clean
+      </div>
+      <div>
+        <b>1.1 MB</b>Oto-1 Clean model size
+      </div>
+      <div>
+        <b>100%</b>Local audio processing
+      </div>
+    </div>
+    <div class="wrap details">
+      <div>
+        <small>01 &nbsp;/&nbsp; SETUP</small>
+        <h2>
+          One mic for
+          <br />
+          every app.
+        </h2>
+        <p>
+          Choose your usual mic in Oto. Then select <b>Oto Microphone</b> as the audio input in Zoom, Discord, OBS or
+          any app that lets you pick a mic.
+        </p>
+        <a href="/docs/installation">Setup guide →</a>
+      </div>
+      <div class="channels">
+        <div>
+          <small>INPUT</small>
+          <b>Your mic</b>
+          <div class="meter"></div>
+        </div>
+        <div>
+          <small>PROCESSOR</small>
+          <b>Oto-1</b>
+          <div class="meter"></div>
+        </div>
+        <div>
+          <small>OUTPUT</small>
+          <b>Oto Microphone</b>
+          <div class="meter"></div>
+        </div>
+      </div>
+    </div>
+    <div class="wrap details">
+      <div>
+        <small>02 &nbsp;/&nbsp; MODES</small>
+        <h2>
+          Choose what
+          <br />
+          gets through.
+        </h2>
+        <p>
+          Noise Cancellation cuts background noise while keeping voices clear. If someone nearby starts talking, switch
+          to Voice Isolation to filter out their voice too.
+        </p>
+        <a href="/docs/modes-and-models">Compare the models →</a>
+      </div>
       <div class="modes">
-        {
-          modes.map((m) => (
-            <article class="card">
-              <div class="card-top">
-                <h3>{m.name}</h3>
-                <span class="badge mono">{m.badge}</span>
-              </div>
-              <p>{m.body}</p>
-            </article>
-          ))
-        }
+        <div>
+          <b>Noise Cancellation</b>
+          <s>Room noise</s>
+          <span>Voices</span>
+        </div>
+        <div>
+          <b>Voice Isolation</b>
+          <s>Other voices</s>
+          <span>Your voice</span>
+        </div>
       </div>
-      <div class="models card">
-        <table>
-          <thead>
-            <tr><th scope="col">Model</th><th scope="col">Role</th><th scope="col">Chain delay</th><th scope="col">Placement</th></tr>
-          </thead>
-          <tbody>
-            {
-              models.map((row) => (
-                <tr>
-                  <th scope="row">{row.model}</th>
-                  <td>{row.role}</td>
-                  <td class="mono">21.33 ms</td>
-                  <td>{row.placement}</td>
-                </tr>
-              ))
-            }
-          </tbody>
-        </table>
-      </div>
-      <p><a class="more" href="/docs/modes-and-models">Compare the models →</a></p>
-    </section>
-
+    </div>
     {/* ───────────── Voice Enhancer ───────────── */}
     <section class="wrap block" aria-labelledby="enhancer-heading">
       <p class="eyebrow mono">Voice Enhancer</p>
-      <h2 id="enhancer-heading">Sound closer to the mic, with no added delay.</h2>
+      <h2 id="enhancer-heading">Shape your voice without adding delay.</h2>
       <p class="lede">
-        EQ, auto-gain, compression and a limiter run in the same hop as Oto-1. Loudness tracking only follows your voice,
-        so pauses stay quiet. Presets switch live without clicks.
+        Choose a preset for calls, podcasts or streams. Oto adjusts the level while you speak and leaves pauses quiet.
       </p>
       <div class="presets">
-        {
-          presets.map((p) => (
-            <article class="card">
-              <svg viewBox="0 0 120 40" fill="none" aria-hidden="true" preserveAspectRatio="none">
-                <path d="M0 20H120" stroke="var(--blume-border)" stroke-dasharray="2 3" vector-effect="non-scaling-stroke" />
-                <path
-                  d={p.curve}
-                  stroke={p.name === "Off" ? "var(--blume-muted-foreground)" : "url(#heat)"}
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  vector-effect="non-scaling-stroke"
-                />
-              </svg>
-              <h3>{p.name}</h3>
-              <p>{p.body}</p>
-            </article>
-          ))
-        }
+        {presets.map((p) => (
+          <article class="card">
+            <svg viewBox="0 0 120 40" fill="none" aria-hidden="true" preserveAspectRatio="none">
+              <path
+                d="M0 20H120"
+                stroke="var(--blume-border)"
+                stroke-dasharray="2 3"
+                vector-effect="non-scaling-stroke"
+              />
+              <path
+                d={p.curve}
+                stroke={p.name === "Off" ? "var(--blume-muted-foreground)" : "url(#heat)"}
+                stroke-width="2"
+                stroke-linecap="round"
+                vector-effect="non-scaling-stroke"
+              />
+            </svg>
+            <h3>{p.name}</h3>
+            <p>{p.body}</p>
+          </article>
+        ))}
       </div>
       <svg width="0" height="0" aria-hidden="true" style="position:absolute">
         <defs>
@@ -294,15 +262,22 @@ const downloads = [
         <p class="eyebrow mono">Script it</p>
         <h2 id="cli-heading">Or skip the app.</h2>
         <p class="lede">
-          <code>oto</code> runs the engine headless, cleans recordings offline, measures real hardware latency and audits
-          fail-closed isolation from scripts.
+          <code>oto</code> runs the engine headless, cleans recordings offline, measures real hardware latency and
+          audits fail-closed isolation from scripts.
         </p>
         <p class="links">
-          <a class="more" href="/docs/cli">CLI reference →</a>
-          <a class="more" href="/demo">Benchmark Oto-1 in your browser →</a>
+          <a class="more" href="/docs/cli">
+            CLI reference →
+          </a>
+          <a class="more" href="/demo">
+            Benchmark Oto-1 in your browser →
+          </a>
         </p>
       </div>
-      <pre class="term mono" aria-label="Example oto commands">{cli.map((line) => <span><b aria-hidden="true">$ </b>{line}{"\n"}</span>)}</pre>
+      <pre
+        class="term mono"
+        aria-label="Example oto commands"
+      >{cli.map((line) => <span><b aria-hidden="true">$ </b>{line}{"\n"}</span>)}</pre>
     </section>
 
     {/* ───────────── Download ───────────── */}
@@ -314,37 +289,39 @@ const downloads = [
         from its own process: no driver, no root, no config files.
       </p>
       <div class="downloads">
-        {
-          downloads.map((platform) => (
-            <article class="card" data-platform={platform.os}>
-              <div class="card-top">
-                <h3>{platform.name}</h3>
-                <span class="badge mono is-yours" hidden>
-                  Your system
-                </span>
-              </div>
-              <p class="mono floor">{platform.floor}</p>
-              <ul>
-                {platform.items.map((item) => (
-                  <li>
-                    <div>
-                      <p class="item">{item.label}</p>
-                      <p class="note">{item.note}</p>
-                    </div>
-                    <a class="mono file" href={item.href}>
-                      {item.file}
-                    </a>
-                  </li>
-                ))}
-              </ul>
-              <pre class="term mono"><b aria-hidden="true">$ </b>{platform.command}</pre>
-            </article>
-          ))
-        }
+        {downloads.map((platform) => (
+          <article class="card" data-platform={platform.os}>
+            <div class="card-top">
+              <h3>{platform.name}</h3>
+              <span class="badge mono is-yours" hidden>
+                Your system
+              </span>
+            </div>
+            <p class="mono floor">{platform.floor}</p>
+            <ul>
+              {platform.items.map((item) => (
+                <li>
+                  <div>
+                    <p class="item">{item.label}</p>
+                    <p class="note">{item.note}</p>
+                  </div>
+                  <a class="mono file" href={item.href}>
+                    {item.file}
+                  </a>
+                </li>
+              ))}
+            </ul>
+            <pre class="term mono"><b aria-hidden="true">$ </b>{platform.command}</pre>
+          </article>
+        ))}
       </div>
       <p class="links">
-        <a class="more" href="/docs/installation">Installation guide →</a>
-        <a class="more" href={RELEASES}>All release files and checksums →</a>
+        <a class="more" href="/docs/installation">
+          Installation guide →
+        </a>
+        <a class="more" href={RELEASES}>
+          All release files and checksums →
+        </a>
       </p>
     </section>
 
@@ -352,13 +329,18 @@ const downloads = [
     <section class="closing" aria-labelledby="closing-heading">
       <div class="wrap closing-in">
         <div>
-          <h2 id="closing-heading">Free, local, <span class="heat">yours</span>.</h2>
+          <h2 id="closing-heading">
+            Free, local, <span class="heat">yours</span>.
+          </h2>
           <p class="mono">No account · no subscription · no cloud · MIT / Apache-2.0</p>
         </div>
         <div class="closing-ctas">
-          <a class="btn" href={MAC_DMG.href} data-os="mac">Download for macOS</a>
-          <a class="btn" href="#download" data-os="linux" hidden>Download for Linux</a>
-          <a class="btn ghost" href={REPO}>★ Star on GitHub</a>
+          <a class="btn" href="#download">
+            Download Oto
+          </a>
+          <a class="btn ghost" href={REPO}>
+            ★ Star on GitHub
+          </a>
         </div>
       </div>
     </section>
@@ -367,6 +349,7 @@ const downloads = [
 
 <script>
   import { LiveError, listMics, preload, startLive, type LiveSession } from "../lib/oto-live.ts";
+  import { playSample, type Sample } from "../lib/sample.ts";
   import { setScopeSource } from "../lib/scope.ts";
   import { Spectrogram } from "../lib/spectrogram.ts";
 
@@ -387,19 +370,16 @@ const downloads = [
     const canvas = document.getElementById("spec-canvas") as HTMLCanvasElement | null;
     if (!canvas) return null;
 
-    // Show the download links for the visitor's OS. Without JavaScript (or on any other OS) the
-    // macOS links stay and the Download section lists everything.
-    type UAData = { platform?: string };
-    const ua = navigator as Navigator & { userAgentData?: UAData };
-    const platform = `${ua.userAgentData?.platform ?? ""} ${navigator.platform} ${navigator.userAgent}`;
-    const isLinux = /linux/i.test(platform) && !/android|cros/i.test(platform);
-    const isMac = /mac/i.test(platform) && !/iphone|ipad/i.test(platform);
-    if (isLinux) {
-      document.querySelectorAll<HTMLElement>('a[data-os="mac"]').forEach((el) => (el.hidden = true));
-      document.querySelectorAll<HTMLElement>('a[data-os="linux"]').forEach((el) => (el.hidden = false));
+    // Only link directly to binaries on supported desktop platforms.
+    const platform = navigator.platform;
+    const mac = /Mac/.test(platform) && navigator.maxTouchPoints < 2;
+    const linux = /Linux x86_64/.test(platform) && !/Android|CrOS/.test(navigator.userAgent);
+    const yours = linux ? "linux" : mac ? "mac" : null;
+    if (yours) {
+      document.querySelectorAll<HTMLElement>("a[data-os]").forEach((el) => (el.hidden = el.dataset.os !== yours));
+      document.querySelector<HTMLElement>(".hero .other")?.removeAttribute("hidden");
+      document.querySelector<HTMLElement>(`[data-platform="${yours}"] .is-yours`)?.removeAttribute("hidden");
     }
-    const yours = isLinux ? "linux" : isMac ? "mac" : null;
-    if (yours) document.querySelector<HTMLElement>(`[data-platform="${yours}"] .is-yours`)?.removeAttribute("hidden");
 
     // ── Live spectrogram ──
     const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -409,7 +389,11 @@ const downloads = [
     const micWrap = $("spec-mic-wrap");
     const micSelect = $<HTMLSelectElement>("spec-mic");
     const status = $("spec-status");
-    const dot = $("spec-dot");
+    const play = $<HTMLButtonElement>("spec-play");
+    const playLabel = $("spec-play-label");
+    const source = $("spec-source");
+    const hint = status.textContent;
+    let sample: Sample | null = null;
     const mono = getComputedStyle(document.documentElement).getPropertyValue("--blume-font-mono").trim() || "monospace";
     const spec = new Spectrogram(canvas, `500 11px ${mono}`);
 
@@ -485,48 +469,88 @@ const downloads = [
     function setOn(v: boolean) {
       on = v;
       sw.setAttribute("aria-checked", String(v));
-      session?.setOn(v);
-      if (session) spec.mark(v ? "Oto on" : "Oto off");
+      $("spec-state").textContent = v ? "Oto on" : "Oto off";
+      const audio = sample ?? session;
+      audio?.setOn(v);
+      if (audio) spec.mark(v ? "Oto on" : "Oto off");
     }
 
     function frame() {
-      if (!session) return;
-      session.spectrum(bins);
-      spec.pushSpectrum(bins, session.sampleRate);
+      const audio = sample ?? session;
+      if (!audio) return;
+      audio.spectrum(bins);
+      spec.pushSpectrum(bins, audio.sampleRate);
       raf = requestAnimationFrame(frame);
     }
 
-    function stop(message = "Stopped · start again any time") {
+    function showAudio(audio: Sample) {
+      spec.resize();
+      bins = new Float32Array(audio.bins);
+      setScopeSource({ read: audio.waveform, size: audio.fftSize, on: () => on });
+      frame();
+    }
+
+    function stop() {
       switchSeq++;
       pendingMic = null;
       faultMessage = null;
       cancelAnimationFrame(raf);
-      if (session) setScopeSource(null);
+      setScopeSource(null);
       session?.stop();
       session = null;
-      go.classList.remove("live");
-      goLabel.textContent = "Start with my mic";
-      sw.disabled = true;
-      dot.classList.remove("on");
-      status.textContent = message;
-      void refreshMics();
+      sample?.stop();
+      sample = null;
+      goLabel.textContent = "Try mic";
+      playLabel.textContent = "Play sample";
+      play.firstElementChild!.textContent = "▶";
+      sw.disabled = false;
+      source.textContent = "Example";
+      status.textContent = hint;
+      if (!leaving.signal.aborted) {
+        spec.paintExample();
+        void refreshMics();
+      }
     }
+
+    play.addEventListener("click", async () => {
+      if (sample) return stop();
+      if (session) stop();
+      play.disabled = go.disabled = sw.disabled = true;
+      status.textContent = "Loading sample…";
+      try {
+        const clip = await playSample(on, leaving.signal, stop);
+        if (leaving.signal.aborted) return clip.stop();
+        sample = clip;
+        source.textContent = "Sample";
+        playLabel.textContent = "Stop";
+        play.firstElementChild!.textContent = "■";
+        status.textContent = "Switch Oto on and off to compare the noisy and cleaned sample.";
+        showAudio(clip);
+      } catch {
+        status.textContent = "Couldn’t play the sample. Try again or use your mic.";
+      } finally {
+        play.disabled = go.disabled = sw.disabled = false;
+      }
+    });
 
     async function start() {
       if (starting) return;
+      if (sample) stop();
+      play.disabled = sw.disabled = true;
       starting = true;
       micSelect.disabled = true;
       goLabel.textContent = "Starting…";
       status.textContent = "Loading Oto-1 and asking for your mic…";
       let s: LiveSession;
       try {
-        s = await startLive(false, leaving.signal, selectedMic || undefined);
+        s = await startLive(on, leaving.signal, selectedMic || undefined);
       } catch (e) {
         starting = false;
         micSelect.disabled = false;
         if (leaving.signal.aborted) return;
-        goLabel.textContent = "Start with my mic";
+        goLabel.textContent = "Try mic";
         status.textContent = e instanceof LiveError ? ERRORS[e.code] : ERRORS.worklet;
+        play.disabled = sw.disabled = false;
         void refreshMics();
         return;
       }
@@ -543,18 +567,13 @@ const downloads = [
         status.textContent = message;
         sw.disabled = true;
       };
-      bins = new Float32Array(session.bins);
-      // No clear: the example scrolls off to the left as the visitor's own audio comes in.
-      setOn(false);
-      go.classList.add("live");
+      play.disabled = false;
       goLabel.textContent = "Stop";
       sw.disabled = false;
-      dot.classList.add("on");
-      status.textContent = "Live · your mic, Oto off · talk, then switch Oto on (or press Space)";
-      const live = session;
-      setScopeSource({ read: live.waveform, size: live.fftSize, on: () => on });
-      void refreshMics(live.deviceId, live.deviceLabel);
-      frame();
+      source.textContent = "Mic live";
+      status.textContent = "Speak and toggle Oto. Your audio stays in this tab.";
+      void refreshMics(s.deviceId, s.deviceLabel);
+      showAudio(s);
     }
 
     const warm = () => void preload().catch(() => {});
@@ -563,7 +582,7 @@ const downloads = [
     go.addEventListener("click", () => (session ? stop() : void start()));
     sw.addEventListener("click", () => {
       setOn(!on);
-      status.textContent = on ? "Live · Oto on · that's what your calls would hear" : "Live · Oto off · your raw mic";
+      if (session) status.textContent = on ? "Oto on · background noise reduced" : "Oto off · your raw mic";
     });
     micSelect.addEventListener("change", async () => {
       refreshSeq++;
@@ -579,7 +598,8 @@ const downloads = [
         if (leaving.signal.aborted || session !== cur || seq !== switchSeq) return;
         pendingMic = null;
         void refreshMics(cur.deviceId, cur.deviceLabel);
-        status.textContent = faultMessage ?? (on ? "Live · Oto on · that's what your calls would hear" : "Live · Oto off · your raw mic");
+        status.textContent =
+          faultMessage ?? (on ? "Live · Oto on · that's what your calls would hear" : "Live · Oto off · your raw mic");
       } catch (e) {
         if (leaving.signal.aborted || session !== cur || seq !== switchSeq) return;
         pendingMic = null;
@@ -592,14 +612,21 @@ const downloads = [
     void refreshMics();
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement | null;
-      if (e.code !== "Space" || e.repeat || !session || sw.disabled || t?.closest("input, textarea, select, button, a, [contenteditable]")) return;
+      if (
+        e.code !== "Space" ||
+        e.repeat ||
+        !(session || sample) ||
+        sw.disabled ||
+        t?.closest("input, textarea, select, button, a, [contenteditable]")
+      )
+        return;
       e.preventDefault();
       sw.click();
     };
     addEventListener("keydown", onKey);
     // Stop the mic when the page is hidden (tab switch, bfcache) so the browser's recording
     // indicator never outlives the demo.
-    const onHide = () => session && stop();
+    const onHide = () => (session || sample) && stop();
     addEventListener("pagehide", onHide);
 
     // Paint once layout has settled (fonts and the header can move the canvas box).
@@ -609,7 +636,7 @@ const downloads = [
       const w = canvas.getBoundingClientRect().width;
       if (Math.abs(w - width) < 2) return;
       width = w;
-      if (session) spec.resize();
+      if (session || sample) spec.resize();
       else spec.paintExample();
     });
     resize.observe(canvas);
@@ -617,7 +644,7 @@ const downloads = [
     return () => {
       leaving.abort();
       cancelAnimationFrame(paint);
-      if (session) stop();
+      if (session || sample) stop();
       navigator.mediaDevices?.removeEventListener("devicechange", onDevices);
       removeEventListener("keydown", onKey);
       removeEventListener("pagehide", onHide);
@@ -640,9 +667,9 @@ const downloads = [
     font-family: var(--blume-font-mono);
   }
   .wrap {
-    max-width: 72rem;
+    width: 88%;
+    max-width: 80rem;
     margin-inline: auto;
-    padding-inline: 1.5rem;
   }
   h1,
   h2,
@@ -653,7 +680,7 @@ const downloads = [
   h2 {
     font-size: clamp(2rem, 4.6vw, 3rem);
     font-weight: 800;
-    line-height: 0.95;
+    line-height: 1.06;
     letter-spacing: -0.05em;
     text-wrap: balance;
   }
@@ -694,7 +721,8 @@ const downloads = [
     margin-top: 1.5rem;
   }
   .block {
-    padding-block: 5.5rem 0;
+    padding-block: 4.5rem;
+    border-top: 1px solid var(--line);
   }
   .card {
     border: 1px solid var(--line);
@@ -733,438 +761,196 @@ const downloads = [
     user-select: none;
   }
 
-  /* ── Hero ── */
-  .head {
+  .hero,
+  .details {
     display: grid;
-    grid-template-columns: 1fr minmax(0, 22rem);
-    gap: 2rem;
-    align-items: end;
-    padding-block: 3.5rem 2.25rem;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: center;
+    gap: 4%;
   }
-  .kicker {
-    font-size: 0.75rem;
-    color: var(--dim);
-    margin: 0 0 1.25rem;
+  .hero {
+    min-height: clamp(610px, 73vh, 800px);
+    padding-block: 44px 56px;
+  }
+  .kicker,
+  .details small {
+    font: 500 0.75rem var(--blume-font-mono);
+    letter-spacing: 0.07em;
+  }
+  .kicker:before {
+    content: "";
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #ff591e;
+    margin-right: 10px;
   }
   h1 {
+    font-size: min(5.45vw, 79px);
+    letter-spacing: -0.075em;
+    line-height: 1.02;
+    margin: 24px 0;
     font-weight: 800;
-    font-size: clamp(3rem, 8.5vw, 6.25rem);
-    line-height: 0.86;
-    letter-spacing: -0.06em;
   }
-  .room {
-    color: transparent;
-    -webkit-text-stroke: 1.5px var(--oto-faint);
+  h1 span {
+    color: #ff591e;
   }
-  .head-side p {
-    margin: 0;
-    color: var(--dim);
-    line-height: 1.55;
-    font-size: 1rem;
+  .intro,
+  .details p {
+    font-size: clamp(16px, 1.34vw, 20px);
+    line-height: 1.58;
+    opacity: 0.8;
+    font-weight: 500;
+    max-width: 455px;
+    margin: 0 0 32px;
   }
-  .head-side strong {
-    color: var(--blume-foreground);
+  .hero .links {
+    align-items: center;
+  }
+  .hero .btn {
+    height: 54px;
+    font-size: 15px;
+    padding-inline: 24px;
+    font-weight: 700;
+  }
+  .other {
+    font-size: 14px;
     font-weight: 600;
   }
-  .head-links {
-    display: flex;
-    gap: 1.25rem;
-    margin-top: 1rem !important;
-    font-size: 0.9rem;
-  }
-  .head-links a {
-    color: var(--blume-foreground);
-    text-decoration: none;
-    font-weight: 500;
-  }
-  .head-links a:hover {
-    color: var(--blume-accent);
-  }
-  @media (max-width: 760px) {
-    .head {
-      grid-template-columns: 1fr;
-      padding-top: 2.5rem;
-    }
-  }
-
-  .spec {
-    position: relative;
-    height: clamp(260px, 34vw, 340px);
-    border-block: 1px solid var(--line);
-    background: oklch(15.0% 0.013 300.1);
-    /* An instrument screen: dark in both themes, so its controls keep the dark tokens. */
-    --blume-foreground: oklch(94.8% 0.011 76.6);
-    --blume-accent: oklch(72.7% 0.176 41.2);
-    color-scheme: dark;
-  }
-  .spec canvas {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-  }
-  .axis {
-    position: absolute;
-    inset: 0 auto 0 0.6rem;
-    pointer-events: none;
-    font-size: 10px;
-    color: oklch(100.0% 0 0 / 0.5);
-  }
-  .axis span {
-    position: absolute;
-    left: 0;
-    transform: translateY(-50%);
-  }
-  .spec-status {
-    position: absolute;
-    right: 0.9rem;
-    bottom: 5.5rem;
-    margin: 0;
-    max-width: calc(100% - 4rem);
-    text-align: right;
-    font-size: 11px;
-    color: oklch(100.0% 0 0 / 0.7);
-    text-shadow: 0 1px 2px oklch(0.0% 0 0);
-  }
-  @media (max-width: 640px) {
-    .spec-status {
-      bottom: auto;
-      top: 2.4rem;
-    }
-  }
-  .spec-status i {
-    display: inline-block;
-    width: 7px;
-    height: 7px;
-    border-radius: 9px;
-    background: oklch(45.0% 0 0);
-    margin-right: 6px;
-  }
-  .spec-status i:global(.on) {
-    background: oklch(66.9% 0.218 28.5);
-    box-shadow: 0 0 8px oklch(66.9% 0.218 28.5);
-  }
-  .dock {
-    position: absolute;
-    left: 50%;
-    bottom: 1rem;
-    transform: translateX(-50%);
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    max-width: calc(100% - 1.5rem);
-    padding: 6px;
-    border-radius: 16px;
-    background: oklch(15.0% 0.013 300.1 / 0.85);
-    border: 1px solid oklch(100.0% 0 0 / 0.1);
-    backdrop-filter: blur(10px);
-    white-space: nowrap;
-  }
-  .mic-wrap {
-    position: relative;
-    display: flex;
-    align-items: center;
-    height: 46px;
-    min-width: 0;
-    border-radius: 11px;
-    border: 1px solid oklch(100.0% 0 0 / 0.1);
-    color: var(--blume-foreground);
-  }
-  .mic-wrap svg {
-    position: absolute;
-    width: 15px;
-    height: 15px;
-    fill: none;
-    stroke: currentColor;
-    stroke-width: 1.8;
-    stroke-linecap: round;
-    stroke-linejoin: round;
-    pointer-events: none;
-    opacity: 0.7;
-  }
-  .mic-icon {
-    left: 0.75rem;
-  }
-  .mic-chev {
-    right: 0.65rem;
-  }
-  .mic {
-    appearance: none;
-    height: 100%;
-    max-width: 13.5rem;
-    padding: 0 1.9rem 0 2.15rem;
-    border: 0;
-    border-radius: 11px;
-    background: transparent;
-    color: inherit;
-    font: 500 13px var(--blume-font-display);
-    cursor: pointer;
-    text-overflow: ellipsis;
-    overflow: hidden;
-    white-space: nowrap;
-  }
-  .mic option {
-    background: oklch(17.5% 0.015 304.4);
-    color: oklch(94.8% 0.011 76.6);
-  }
-  @media (max-width: 640px) {
-    .dock {
-      flex-wrap: wrap;
-      justify-content: center;
-    }
-    .mic-wrap {
-      max-width: 100%;
-    }
-    .mic {
-      max-width: min(16rem, calc(100vw - 4rem));
-    }
-  }
-  .go {
-    height: 46px;
-    padding: 0 1.25rem;
-    border: 0;
-    border-radius: 11px;
-    background: var(--blume-foreground);
-    color: oklch(17.5% 0.015 304.4);
-    font: 600 15px var(--blume-font-display);
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    gap: 9px;
-  }
-  .go .rec {
-    width: 9px;
-    height: 9px;
-    border-radius: 9px;
-    background: oklch(66.9% 0.218 28.5);
-  }
-  .go:global(.live) {
-    background: oklch(24.3% 0.018 305.3);
-    color: var(--blume-foreground);
-  }
-  .go:global(.live) .rec {
-    border-radius: 2px;
-    background: var(--blume-foreground);
-  }
-  .switch {
-    height: 46px;
-    padding: 0 0.9rem 0 1rem;
-    border-radius: 11px;
-    border: 1px solid oklch(100.0% 0 0 / 0.1);
-    background: none;
-    color: var(--blume-foreground);
-    font: 500 14px var(--blume-font-display);
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    gap: 0.75rem;
-  }
-  .switch:disabled {
-    opacity: 0.35;
-    cursor: default;
-  }
-  .track {
-    width: 40px;
-    height: 24px;
-    border-radius: 99px;
-    background: oklch(33.6% 0.022 307.7);
-    position: relative;
-    transition: background 0.2s;
-  }
-  .track::after {
-    content: "";
-    position: absolute;
-    left: 3px;
-    top: 3px;
-    width: 18px;
-    height: 18px;
-    border-radius: 99px;
-    background: var(--blume-foreground);
-    transition: left 0.2s;
-  }
-  .switch[aria-checked="true"] .track {
-    background: linear-gradient(in oklch 90deg, oklch(66.3% 0.190 34.8), oklch(82.1% 0.149 72.1));
-  }
-  .switch[aria-checked="true"] .track::after {
-    left: 19px;
-  }
-  .go:focus-visible,
-  .switch:focus-visible,
-  .mic:focus-visible {
-    outline: 2px solid var(--blume-accent);
-    outline-offset: 2px;
-  }
-  .hint {
-    display: flex;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 0.5rem 1rem;
-    padding-block: 0.75rem;
-    font-size: 11px;
+  .privacy {
+    font-size: 13px;
+    margin: 12px 0 0;
     color: var(--dim);
   }
-  .hint b {
-    color: var(--blume-foreground);
-    font-weight: 500;
-  }
-
-  /* ── Removes ── */
-  .removes {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(13rem, 100%), 1fr));
-    border-block: 1px solid var(--line);
-  }
-  .removes > div {
-    padding: 1.5rem;
-    border-right: 1px solid var(--line);
-  }
-  .removes > div:last-child {
-    border-right: 0;
-  }
-  .removes small {
-    font-size: 11px;
-    color: var(--dim);
-  }
-  .removes h3 {
-    margin: 0.4rem 0 0.3rem;
-    font-size: 1.35rem;
-    font-weight: 700;
-    letter-spacing: -0.04em;
-  }
-  .removes h3.gone {
-    text-decoration: line-through;
-    text-decoration-color: var(--blume-accent);
-    text-decoration-thickness: 2px;
-  }
-  .removes p {
-    margin: 0;
-    color: var(--dim);
-    font-size: 0.875rem;
-    line-height: 1.45;
-  }
-
-  /* ── How ── */
-  .how {
-    display: grid;
-    grid-template-columns: 1fr 1.25fr;
-    gap: 2.5rem;
-    align-items: start;
-  }
-  @media (max-width: 760px) {
-    .how {
-      grid-template-columns: 1fr;
-    }
-  }
-  .flow {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    flex-wrap: wrap;
-    font-size: 0.78rem;
-  }
-  .flow span {
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    padding: 0.5rem 0.65rem;
-    color: var(--dim);
-  }
-  .flow span.hot {
-    border-color: var(--blume-accent);
-    color: var(--blume-foreground);
-    background: color-mix(in oklch, var(--blume-accent) 8%, transparent);
-  }
-  .flow em {
-    font-style: normal;
-    color: var(--oto-faint);
-  }
-  .metrics {
-    max-width: 72rem;
-    margin: 3rem auto 0;
-    padding: 0 1.5rem;
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(12rem, 100%), 1fr));
-    gap: 0;
-  }
-  .metrics > div {
-    display: flex;
-    flex-direction: column-reverse;
-    gap: 0.35rem;
-    padding: 1.25rem 0;
+  .specs,
+  .details {
     border-top: 1px solid var(--line);
   }
-  .metrics dd {
-    margin: 0;
-    font-size: 2rem;
-    letter-spacing: -0.04em;
-    background: var(--oto-heat);
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
-    width: fit-content;
-  }
-  .metrics dt {
-    font-size: 0.85rem;
-    color: var(--dim);
-  }
-
-  /* ── Modes, models ── */
-  .modes {
+  .specs {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(18rem, 100%), 1fr));
-    gap: 1rem;
-    margin-top: 2.5rem;
+    grid-template-columns: repeat(4, 1fr);
+    padding-block: 34px 46px;
+    font-size: 14px;
   }
-  .modes .card {
-    padding: 1.5rem;
+  .specs div + div {
+    padding-left: 12%;
+    border-left: 1px solid var(--line);
   }
-  .modes h3 {
-    font-size: 1.3rem;
-    font-weight: 700;
-    letter-spacing: -0.03em;
+  .specs b {
+    display: block;
+    font-size: clamp(26px, 2.6vw, 40px);
+    letter-spacing: -0.06em;
+    margin-bottom: 4px;
+    font-weight: 800;
   }
-  .modes p {
-    margin: 0.75rem 0 0;
-    color: var(--dim);
-    line-height: 1.55;
-    font-size: 0.95rem;
+  .details {
+    padding-block: 5rem;
   }
-  /* Not ".table": Tailwind's utility of that name would make it display: table. */
-  .models {
-    margin: 1rem 0 1.25rem;
-    overflow-x: auto;
+  .details small,
+  .details a,
+  .modes span {
+    color: var(--blume-accent);
   }
-  table {
-    width: 100%;
-    min-width: 36rem;
-    border-collapse: collapse;
-    font-size: 0.9rem;
+  .details h2 {
+    font-size: clamp(36px, 4vw, 60px);
+    line-height: 1.04;
+    letter-spacing: -0.065em;
+    margin: 18px 0;
   }
-  thead th {
-    font-family: var(--blume-font-mono);
-    font-size: 0.7rem;
-    font-weight: 400;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    color: var(--dim);
-    text-align: left;
-    padding: 0.75rem 1.25rem;
-    border-bottom: 1px solid var(--line);
+  .channels,
+  .modes {
+    border-block: 1px solid var(--line);
   }
-  tbody th,
-  tbody td {
-    text-align: left;
-    padding: 0.8rem 1.25rem;
-    border-bottom: 1px solid var(--line);
-    white-space: nowrap;
+  .channels > div,
+  .modes > div {
+    display: flex;
+    align-items: center;
+    padding: 25px 0;
+    gap: 16px;
   }
-  tbody th {
-    font-weight: 500;
+  .channels > div + div,
+  .modes > div + div {
+    border-top: 1px solid var(--line);
   }
-  tbody td {
-    color: var(--dim);
+  .channels small {
+    width: 20%;
   }
-  tbody tr:last-child > * {
-    border-bottom: 0;
+  .meter {
+    width: 33%;
+    margin-left: auto;
+    height: 20px;
+    background:
+      repeating-linear-gradient(90deg, transparent 0 5px, var(--blume-background) 5px 8px),
+      linear-gradient(90deg, #ff591e 78%, var(--line) 78%);
+  }
+  .channels div:last-child .meter {
+    background-size:
+      100%,
+      80% 100%;
+    background-repeat: no-repeat;
+  }
+  .modes b {
+    margin-right: auto;
+  }
+  s {
+    opacity: 0.72;
+  }
+  @media (max-width: 850px) {
+    .hero,
+    .details {
+      grid-template-columns: 1fr;
+      gap: 32px;
+      padding-block: 40px;
+      min-height: 0;
+    }
+    .hero {
+      max-width: 580px;
+    }
+    h1 {
+      font-size: min(11vw, 70px);
+      margin: 16px 0;
+    }
+    .specs {
+      grid-template-columns: 1fr 1fr;
+      gap: 25px 0;
+    }
+    .specs div:nth-child(odd) {
+      padding: 0;
+      border: 0;
+    }
+    .details p,
+    .intro {
+      margin-bottom: 16px;
+    }
+  }
+  @media (max-width: 600px) {
+    .other,
+    .specs,
+    .kicker,
+    .privacy {
+      font-size: 12px;
+    }
+    .hero .links {
+      gap: 12px;
+    }
+    .hero .btn {
+      padding-inline: 14px;
+      font-size: 14px;
+      height: 48px;
+    }
+    .channels > div,
+    .modes > div {
+      font-size: 13px;
+      gap: 12px;
+    }
+    .channels small {
+      width: 25%;
+      font-size: 10px;
+    }
+    .meter {
+      width: 25%;
+    }
   }
 
   /* ── Presets ── */
@@ -1202,8 +988,7 @@ const downloads = [
     gap: 2.5rem;
     align-items: center;
   }
-  .split > *,
-  .how > * {
+  .split > * {
     min-width: 0;
   }
   @media (max-width: 860px) {
@@ -1279,9 +1064,12 @@ const downloads = [
 
   /* ── Closing ── */
   .closing {
-    margin-top: 6rem;
     border-top: 1px solid var(--line);
-    background: linear-gradient(in oklch 90deg, color-mix(in oklch, var(--blume-accent) 7%, transparent), transparent 60%);
+    background: linear-gradient(
+      in oklch 90deg,
+      color-mix(in oklch, var(--blume-accent) 7%, transparent),
+      transparent 60%
+    );
   }
   .closing-in {
     display: flex;

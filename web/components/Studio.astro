@@ -1,0 +1,314 @@
+<div class="instrument">
+  <div class="rack">
+    <div class="plate">
+      <b>OTO–1</b>
+      <div class="vents"></div>
+      <small>NC / 01</small>
+    </div>
+    <div class="screen" id="spec">
+      <small>
+        ● &nbsp;<span id="spec-source">Example</span>
+        <span class="rate">48 kHz</span>
+      </small>
+      <canvas
+        id="spec-canvas"
+        role="img"
+        aria-label="Spectrogram of the audio before and after noise cancellation"
+      ></canvas>
+      <div class="scale"></div>
+    </div>
+    <div class="player">
+      <button id="spec-play" class="key" type="button">
+        <span aria-hidden="true">▶</span>
+        <span id="spec-play-label">Play sample</span>
+      </button>
+      <button id="spec-go" class="key" type="button">
+        <svg width="16" viewBox="0 0 20 24" stroke="currentColor" stroke-width="2" fill="none" aria-hidden="true">
+          <rect x="6" y="2" width="8" height="13" rx="4"></rect>
+          <path d="M3 11a7 7 0 0 0 14 0M10 18v5"></path>
+        </svg>
+        <span id="spec-go-label">Try mic</span>
+      </button>
+      <button id="spec-switch" type="button" role="switch" aria-checked="false" aria-label="Noise cancellation">
+        <span id="spec-state">Oto off</span>
+        <i></i>
+      </button>
+    </div>
+    <label id="spec-mic-wrap" hidden>
+      Input <select id="spec-mic" aria-label="Input microphone"></select>
+    </label>
+  </div>
+  <p id="spec-status" role="status">
+    Play the sample, or put on headphones and try your mic.
+  </p>
+</div>
+
+<style>
+  .instrument {
+    min-width: 0;
+    container-type: inline-size;
+    padding-top: 2.75rem;
+  }
+  .rack {
+    position: relative;
+    background: linear-gradient(140deg, #f7f7f5, #d4d4cf 65%, #e2e1dc);
+    border: 1px solid #bbbcb6;
+    border-radius: 24px;
+    padding: 5% 5% 7%;
+    box-shadow:
+      inset 0 3px 3px white,
+      inset 0 -2px 2px #0002,
+      0 5px #adada7,
+      0 7px 5px #0003,
+      0 28px 32px -10px #32322c4d,
+      0 50px 65px -30px #332e2340;
+  }
+  .rack:before,
+  .rack:after {
+    content: "";
+    position: absolute;
+    bottom: 4%;
+    left: 3%;
+    width: 9px;
+    height: 9px;
+    background: linear-gradient(45deg, #aaa 43%, #555 43% 55%, #aaa 55%);
+    border-radius: 50%;
+    box-shadow:
+      0 1px white,
+      inset 0 1px 2px #0005;
+  }
+  .rack:after {
+    left: auto;
+    right: 3%;
+  }
+  .plate,
+  .player,
+  button {
+    display: flex;
+    align-items: center;
+  }
+  .plate {
+    gap: 18px;
+    margin-bottom: 4%;
+  }
+  .plate b {
+    font-size: 21px;
+    letter-spacing: -0.05em;
+    font-weight: 800;
+  }
+  small {
+    font: 12px var(--blume-font-mono);
+    letter-spacing: 0.07em;
+  }
+  .vents {
+    margin-left: auto;
+    height: 18px;
+    width: 28%;
+    background: repeating-linear-gradient(90deg, #555651 0 3px, #fff9 3px 4px, transparent 4px 7px);
+  }
+  .screen {
+    background: #0e0b10;
+    border: 4px solid #32312e;
+    overflow: hidden;
+    border-radius: 14px;
+    box-shadow:
+      0 1px 1px #fff9,
+      0 -1px 2px #0009;
+  }
+  .screen small {
+    display: block;
+    padding: 13px 16px;
+    color: #ffa65f;
+  }
+  #spec-source {
+    text-transform: uppercase;
+  }
+  .rate {
+    float: right;
+    color: #ffe1b9;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: clamp(175px, 14.3vw, 220px);
+    filter: sepia(0.76) saturate(2.9) hue-rotate(342deg) brightness(1.35);
+    border-block: 1px solid #ef873733;
+  }
+  .scale {
+    margin: 10px 14px;
+    height: 6px;
+    background: repeating-linear-gradient(90deg, #976437 0 1px, transparent 1px 2.5%);
+  }
+  .player {
+    margin-top: 5%;
+    gap: 12px;
+    font-size: 14px;
+  }
+  button {
+    gap: 8px;
+    justify-content: center;
+    min-height: 44px;
+    font-weight: 700;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .key {
+    min-width: 25%;
+    padding: 0 14px;
+    border-radius: 8px;
+    border: 1px solid #aaa9a2;
+    box-shadow:
+      0 3px #a5a49d,
+      0 5px 6px #0003;
+    background: linear-gradient(#fdfdfa, #dddcd6);
+  }
+  button:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+  button:enabled:active {
+    transform: translateY(2px);
+  }
+  button:enabled:hover {
+    filter: brightness(1.06);
+  }
+  #spec-play span:first-child {
+    color: var(--blume-accent);
+  }
+  #spec-switch {
+    margin-left: auto;
+  }
+  i {
+    background: #888;
+    width: 48px;
+    padding: 4px;
+    border-radius: 24px;
+    box-shadow:
+      inset 0 2px 5px #0005,
+      0 1px 1px #fff8;
+  }
+  i:after {
+    content: "";
+    display: block;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: white;
+    box-shadow: 0 1px 4px #0004;
+    transition: transform 0.16s;
+  }
+  [aria-checked="true"] i {
+    background: #ff591e;
+    box-shadow:
+      inset 0 2px 4px #0004,
+      0 0 12px #ff6f274a;
+  }
+  [aria-checked="true"] i:after {
+    transform: translateX(18px);
+  }
+  label:not([hidden]) {
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+    margin-top: 1.25rem;
+    font-size: 0.85rem;
+  }
+  select {
+    min-width: 0;
+    flex: 1;
+    background: var(--oto-chip);
+    border-radius: 6px;
+    padding: 0.45rem;
+  }
+  #spec-status {
+    margin: 29px 0 0;
+    font-size: 13px;
+    opacity: 0.8;
+    text-align: center;
+    min-height: 1.5em;
+  }
+  :root[data-theme="dark"] .rack {
+    background: linear-gradient(145deg, #535452, #333432 70%, #3a3a39);
+    border-color: #151515;
+    box-shadow:
+      inset 0 2px 2px #fff5,
+      inset 0 -2px 3px #0003,
+      0 6px #222,
+      0 9px 5px #0006,
+      0 40px 55px -16px #0009;
+  }
+  :root[data-theme="dark"] .screen {
+    border-color: #212121;
+    box-shadow:
+      0 1px 1px #fff4,
+      0 -2px 2px #0009;
+  }
+  :root[data-theme="dark"] .vents {
+    filter: brightness(0.42);
+  }
+  :root[data-theme="dark"] .key {
+    border-color: #191919;
+    box-shadow:
+      0 3px #191919,
+      0 6px 6px #0005,
+      inset 0 1px #fff4;
+    background: linear-gradient(#575856, #363735);
+  }
+  @media (max-width: 850px) {
+    .instrument {
+      padding-top: 0;
+    }
+  }
+  @container (max-width:465px) {
+    .player {
+      font-size: 12px;
+      gap: 7px;
+    }
+    .key {
+      padding: 0 8px;
+      min-width: 0;
+    }
+    button {
+      gap: 5px;
+    }
+    i {
+      width: 44px;
+    }
+    i:after {
+      width: 18px;
+      height: 18px;
+    }
+    canvas {
+      height: 144px;
+    }
+    .screen small {
+      padding: 9px 12px;
+    }
+    .plate b {
+      font-size: 18px;
+    }
+    .rack {
+      padding: 4% 4% 8%;
+    }
+    #spec-status {
+      font-size: 12px;
+    }
+  }
+  @container (max-width:350px) {
+    .key svg,
+    #spec-play span:first-child {
+      display: none;
+    }
+    .key {
+      padding: 0 6px;
+    }
+  }
+  @container (max-width:290px) {
+    .player {
+      flex-wrap: wrap;
+    }
+    #spec-switch {
+      margin: auto;
+    }
+  }
+</style>

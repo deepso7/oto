@@ -10,7 +10,7 @@
     "build": "blume build",
     "doctor": "blume doctor",
     "sync-models": "node scripts/sync-demo-models.mjs",
-    "test": "node --test tests/worklet.test.mjs",
+    "test": "node --experimental-strip-types --test tests/*.test.mjs",
     "bench": "node scripts/bench-node.mjs"
   },
   "dependencies": {

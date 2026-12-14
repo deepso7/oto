@@ -53,8 +53,6 @@ const LUT = Array.from({ length: 256 }, (_, i) => {
 
 /** The frequency at row `y` of a spectrogram `rows` tall (row 0 is the top, F_MAX). */
 export const rowFreq = (y: number, rows: number) => F_MIN * Math.pow(F_MAX / F_MIN, (rows - 1 - y) / (rows - 1));
-/** Vertical position (0 at the top, 1 at the bottom) of frequency `f`. */
-export const freqPos = (f: number) => 1 - Math.log(f / F_MIN) / Math.log(F_MAX / F_MIN);
 
 export class Spectrogram {
   private g: CanvasRenderingContext2D;
@@ -163,6 +161,6 @@ export class Spectrogram {
       this.push(vals);
     }
     this.mark("Oto on", sw);
-    this.mark("Oto off", 44, "ghost");
+    this.mark("Oto off", 8, "ghost");
   }
 }

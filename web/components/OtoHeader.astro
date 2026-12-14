@@ -93,7 +93,6 @@ const clickScript = `(()=>{const dr=()=>{const h=document.querySelector("[data-b
   <div class="oh-scope" aria-hidden="true">
     <canvas data-oto-scope></canvas>
     <i class="oh-dot"></i>
-    <span data-oto-scope-label>In 48k · Out +21 ms</span>
   </div>
   <nav class="oh-nav" aria-label="Site">
     {
@@ -159,10 +158,8 @@ const clickScript = `(()=>{const dr=()=>{const h=document.querySelector("[data-b
 
   function bindScope(): (() => void) | null {
     const canvas = document.querySelector<HTMLCanvasElement>("[data-oto-scope]");
-    const label = document.querySelector<HTMLElement>("[data-oto-scope-label]");
-    if (!canvas || !label) return null;
+    if (!canvas) return null;
     const g = canvas.getContext("2d")!;
-    const idleText = label.textContent ?? "";
     let source: ScopeSource | null = null;
     let samples = new Float32Array(0);
     let raf = 0;
@@ -224,8 +221,6 @@ const clickScript = `(()=>{const dr=()=>{const h=document.querySelector("[data-b
       const on = source.on();
       if (on !== shownOn) {
         shownOn = on;
-        label.textContent = on ? "Live · Oto on" : "Live · Oto off";
-        label.classList.toggle("oh-live-on", on);
         canvas.parentElement?.toggleAttribute("data-on", on);
       }
       raf = requestAnimationFrame(frame);
@@ -250,8 +245,6 @@ const clickScript = `(()=>{const dr=()=>{const h=document.querySelector("[data-b
         samples = new Float32Array(s.size);
         frame();
       } else {
-        label.textContent = idleText;
-        label.classList.remove("oh-live-on");
         canvas.parentElement?.removeAttribute("data-on");
         drawIdle();
       }
@@ -277,20 +270,31 @@ const clickScript = `(()=>{const dr=()=>{const h=document.querySelector("[data-b
     background: color-mix(in oklch, var(--blume-background) 92%, transparent);
     backdrop-filter: blur(10px);
     border-bottom: 1px solid var(--blume-border);
-    font: 500 0.75rem/1 var(--blume-font-mono);
-    letter-spacing: 0.07em;
-    text-transform: uppercase;
-    color: var(--blume-muted-foreground);
+    font: 600 0.9rem/1 var(--blume-font-body);
+    color: var(--blume-foreground);
   }
-  /* Cells, ruled like the landing page's grids. */
   .oh > *,
   .oh-nav > * {
     display: flex;
     align-items: center;
-    border-left: 1px solid var(--blume-border);
   }
-  .oh > :first-child {
-    border-left: 0;
+  @media (min-width: 64rem) {
+    .oh:not(:has(.oh-menu)) {
+      height: 5rem;
+      padding-inline: max(6%, (100% - 80rem) / 2);
+    }
+    .oh:not(:has(.oh-menu)) .oh-brand {
+      font-size: 1.8rem;
+      letter-spacing: -0.07em;
+      padding-left: 0;
+    }
+    .oh:not(:has(.oh-menu)) .oh-mark {
+      width: 54px;
+      height: auto;
+    }
+    .oh:not(:has(.oh-menu)) .oh-brand small {
+      display: none;
+    }
   }
   .oh a {
     color: inherit;
@@ -342,6 +346,7 @@ const clickScript = `(()=>{const dr=()=>{const h=document.querySelector("[data-b
     text-transform: none;
   }
   .oh-mark {
+    color: #ff591e;
     width: 30px;
     height: 13px;
     stroke-width: 34 !important;
@@ -358,6 +363,9 @@ const clickScript = `(()=>{const dr=()=>{const h=document.querySelector("[data-b
   .oh-scope {
     flex: 1;
     min-width: 0;
+    max-width: 18rem;
+    margin-right: auto;
+    font: 500 0.7rem/1 var(--blume-font-mono);
     overflow: hidden;
     gap: 1rem;
     padding: 0 1.1rem;
@@ -367,19 +375,6 @@ const clickScript = `(()=>{const dr=()=>{const h=document.querySelector("[data-b
     flex: 1;
     min-width: 0;
     height: 1.5rem;
-  }
-  .oh-scope span {
-    flex-shrink: 0;
-  }
-  /* The scope cell sizes its own label: hidden whenever the cell is too narrow for it (the
-     hero's status line, just below, says the same), never clipped. */
-  .oh-scope {
-    container-type: inline-size;
-  }
-  @container (max-width: 20rem) {
-    .oh-scope span {
-      display: none;
-    }
   }
   /* Live: an on/off dot beside the trace, at every width. */
   /* Off: a ring; on: a filled dot. Shape as well as colour, so forced-colors mode tells them apart. */
@@ -408,9 +403,6 @@ const clickScript = `(()=>{const dr=()=>{const h=document.querySelector("[data-b
     border-color: var(--blume-accent);
     background: var(--blume-accent);
     box-shadow: 0 0 8px var(--blume-accent);
-  }
-  .oh-scope .oh-live-on {
-    color: var(--blume-accent);
   }
 
   .oh-nav {
@@ -456,8 +448,10 @@ const clickScript = `(()=>{const dr=()=>{const h=document.querySelector("[data-b
     letter-spacing: normal;
   }
   .oh-theme {
-    border-left: 1px solid var(--blume-border);
-    height: 100%;
+    border: 1px solid var(--blume-border);
+    border-radius: 50%;
+    width: 2.5rem;
+    height: 2.5rem;
   }
   :root[data-theme="dark"] .oh-sun,
   :root:not([data-theme="dark"]) .oh-moon {
@@ -466,10 +460,13 @@ const clickScript = `(()=>{const dr=()=>{const h=document.querySelector("[data-b
 
   .oh-dl {
     gap: 0.6rem;
-    padding: 0 1.35rem;
-    background: var(--blume-accent);
-    color: var(--blume-accent-foreground) !important;
-    border-left-color: var(--blume-accent) !important;
+    margin-inline: 0.6rem;
+    align-self: center;
+    height: 2.5rem;
+    border-radius: 8px;
+    padding: 0 1rem;
+    background: var(--blume-action);
+    color: var(--blume-action-foreground) !important;
   }
   .oh-dl svg {
     width: 15px;
