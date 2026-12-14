@@ -4,11 +4,11 @@
 //! Contract with `.github/workflows/linux-pr-check.yml` (every test here has `packaged_appimage`
 //! in its name; CI runs `cargo test --release -p oto-app -- packaged_appimage --test-threads=1`):
 //!
-//! - `OTO_TYPE2_RUNTIME`: the verified pinned `runtime-x86_64` to pack test AppImages with. If
+//! - `OTO_TYPE2_RUNTIME`: the verified pinned `runtime-<arch>` to pack test AppImages with. If
 //!   unset and `OTO_REQUIRE_APPIMAGE_TESTS=1`, `scripts/linux/build-type2-runtime.sh` builds (or
 //!   reuses) one under `target/linux/` when Docker is there; otherwise (a plain
 //!   `cargo test --workspace`) the tests skip cleanly.
-//! - `OTO_TEST_APPIMAGE`: the real `Oto-<version>-linux-x86_64.AppImage` (read-only input; tests
+//! - `OTO_TEST_APPIMAGE`: the real `Oto-<version>-linux-<arch>.AppImage` (read-only input; tests
 //!   copy it into their own folder before swapping it).
 //! - `OTO_REQUIRE_APPIMAGE_TESTS`: set, a missing prerequisite (runtime, `mksquashfs`,
 //!   `/dev/fuse`, `fusermount3`, the real AppImage) fails the test instead of skipping it.
@@ -81,8 +81,10 @@ fn runtime() -> Option<PathBuf> {
             if !required() || !which("docker") {
                 return None;
             }
-            let out =
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/linux/runtime-x86_64");
+            let out = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+                "../../target/linux/runtime-{}",
+                std::env::consts::ARCH
+            ));
             let ok = Command::new(&script)
                 .arg("--out")
                 .arg(&out)

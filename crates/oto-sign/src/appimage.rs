@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The single-file verifier for Linux AppImage update assets (`Oto-<version>-x86_64.AppImage`).
+//! The single-file verifier for Linux AppImage update assets (`Oto-<version>-linux-<arch>.AppImage`).
 //!
 //! An AppImage is installed as one file, so unlike the macOS `.zip` there is nothing to unpack:
 //! the signed manifest's `sha256` binds the exact AppImage bytes to `manifest.version`. This

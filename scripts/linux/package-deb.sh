@@ -1,8 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
-# Builds target/linux/oto_<version>_amd64.deb (+ .sha256) with cargo-deb from oto-app's
-# [package.metadata.deb], then checks the package's metadata and contents. See
-# packaging/linux/README.md.
+# Builds target/linux/oto_<version>_<amd64|arm64>.deb (+ .sha256) for the host's architecture
+# with cargo-deb from oto-app's [package.metadata.deb], then checks the package's metadata and
+# contents. See packaging/linux/README.md.
 #
 #   scripts/linux/package-deb.sh                          build the binaries, then the .deb
 #   OTO_OFFICIAL_BUILD=1 scripts/linux/package-deb.sh     release CI build
@@ -30,7 +30,7 @@ verify_deb() {
     field() { dpkg-deb -f "$deb" "$1"; }
 
     [ "$(field Package)" = oto ] || die "Package is '$(field Package)', want 'oto'."
-    [ "$(field Architecture)" = amd64 ] || die "Architecture is '$(field Architecture)', want 'amd64'."
+    [ "$(field Architecture)" = "$DEB_ARCH" ] || die "Architecture is '$(field Architecture)', want '$DEB_ARCH'."
     [[ "$(field Version)" == "$VERSION" || "$(field Version)" == "$VERSION"-* ]] ||
         die "Version is '$(field Version)', want '$VERSION'."
     # Depends is a comma-separated list; the PipeWire alternative must be one whole entry.
@@ -83,7 +83,7 @@ grep -q '^\[package\.metadata\.deb\]' "$ROOT/crates/oto-app/Cargo.toml" ||
 build_binaries
 check_binaries "$BIN_DIR/oto-app" "$BIN_DIR/oto"
 
-DEB="$OUT_DIR/oto_${VERSION}_amd64.deb"
+DEB="$OUT_DIR/oto_${VERSION}_${DEB_ARCH}.deb"
 mkdir -p "$OUT_DIR"
 rm -f "$DEB"
 echo "==> cargo deb"

@@ -1,15 +1,15 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
-# Builds target/linux/Oto-<version>-linux-x86_64.AppImage (+ .sha256): an AppDir with the release
-# oto-app and oto binaries and no bundled libraries, packed as a zstd squashfs behind the pinned,
-# patched type2-runtime (scripts/linux/build-type2-runtime.sh). See packaging/linux/README.md.
+# Builds target/linux/Oto-<version>-linux-<arch>.AppImage (+ .sha256) for the host's architecture
+# (x86_64 or aarch64): an AppDir with the release oto-app and oto binaries and no bundled
+# libraries, packed as a zstd squashfs behind the pinned, patched type2-runtime (scripts/linux/build-type2-runtime.sh). See packaging/linux/README.md.
 #
 #   scripts/linux/appimage.sh                          build the binaries, then the AppImage
 #   OTO_OFFICIAL_BUILD=1 scripts/linux/appimage.sh     release CI build
 #   SKIP_BUILD=1 scripts/linux/appimage.sh             use binaries already in target/release
-#   OTO_TYPE2_RUNTIME=<path> scripts/linux/appimage.sh reuse a runtime-x86_64 (checked by SHA-256)
+#   OTO_TYPE2_RUNTIME=<path> scripts/linux/appimage.sh reuse a runtime-<arch> (checked by SHA-256)
 #
-# Without OTO_TYPE2_RUNTIME the runtime is cached at target/linux/runtime-x86_64 and only built
+# Without OTO_TYPE2_RUNTIME the runtime is cached at target/linux/runtime-<arch> and only built
 # (with Docker) when that file is missing or wrong. Needs mksquashfs (squashfs-tools) with zstd.
 #
 #   AppDir/
@@ -29,15 +29,15 @@ done
 grep -qw zstd <<< "$({ mksquashfs -help; mksquashfs -help-section compression; } 2>&1 || true)" || die "this mksquashfs has no zstd support."
 
 RUNTIME_SCRIPT="$ROOT/scripts/linux/build-type2-runtime.sh"
-RUNTIME_SHA256="$("$RUNTIME_SCRIPT" --print-sha256)"
+RUNTIME_SHA256="$("$RUNTIME_SCRIPT" --arch "$ARCH" --print-sha256)"
 
 # 1. The runtime: reuse OTO_TYPE2_RUNTIME if it matches the pin, else build/cache our own.
-if [ -n "${OTO_TYPE2_RUNTIME:-}" ] && "$RUNTIME_SCRIPT" --check "$OTO_TYPE2_RUNTIME"; then
+if [ -n "${OTO_TYPE2_RUNTIME:-}" ] && "$RUNTIME_SCRIPT" --arch "$ARCH" --check "$OTO_TYPE2_RUNTIME"; then
     RUNTIME="$OTO_TYPE2_RUNTIME"
 else
     [ -z "${OTO_TYPE2_RUNTIME:-}" ] || warn "OTO_TYPE2_RUNTIME=$OTO_TYPE2_RUNTIME is unusable; building the runtime."
-    RUNTIME="$OUT_DIR/runtime-x86_64"
-    "$RUNTIME_SCRIPT" --out "$RUNTIME"
+    RUNTIME="$OUT_DIR/runtime-$ARCH"
+    "$RUNTIME_SCRIPT" --arch "$ARCH" --out "$RUNTIME"
 fi
 [ "$(sha256sum "$RUNTIME" | cut -d' ' -f1)" = "$RUNTIME_SHA256" ] || die "$RUNTIME changed under us."
 
