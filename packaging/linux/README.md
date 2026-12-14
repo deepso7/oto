@@ -10,8 +10,8 @@ for its architecture (`<arch>` is `x86_64` or `aarch64`; the `.deb` uses Debian'
 | `Oto-<version>-linux-<arch>.AppImage` | `scripts/linux/appimage.sh` | Any distro on the floor below; updates itself |
 | `oto-<version>-linux-<arch>.tar.gz` | `scripts/linux/build.sh` | Manual installs, AUR `-bin`, Nix |
 
-Releases up to v0.0.12 are `x86_64` only. Each file comes with a `.sha256`. All three contain the same two binaries: `oto-app` (the desktop
-app) and `oto` (the command-line tool).
+Releases up to v0.0.13 are `x86_64` only. Each file comes with a `.sha256`. All three contain
+the same two binaries: `oto-app` (the desktop app) and `oto` (the command-line tool).
 
 ## System floor
 

@@ -14,7 +14,7 @@ Take Linux releases from "three x86_64 files on GitHub Releases" to the places L
 
 ## Background
 
-As of `v0.0.12`, every release carries `oto_<v>_amd64.deb`, `Oto-<v>-linux-x86_64.AppImage` and `oto-<v>-linux-x86_64.tar.gz`, built by the `linux` job of `release.yml` on `ubuntu-24.04` ([plan 0005](0005-linux-support.md)). Wave 2 was left out of plan 0005 on purpose; what it found already in place:
+As of `v0.0.13`, every release carries `oto_<v>_amd64.deb`, `Oto-<v>-linux-x86_64.AppImage` and `oto-<v>-linux-x86_64.tar.gz`, built by the `linux` job of `release.yml` on `ubuntu-24.04` ([plan 0005](0005-linux-support.md)). Wave 2 was left out of plan 0005 on purpose; what it found already in place:
 
 - `oto-sign` defines `linux-aarch64-appimage`, `merge-payload` takes any number of fragments, and the AppImage verifier is architecture-neutral (the platform key in the signed manifest decides which AppImage a client takes).
 - `oto-app`'s updater selects `linux-aarch64-appimage` when built for `aarch64`.
@@ -27,7 +27,7 @@ As of `v0.0.12`, every release carries `oto_<v>_amd64.deb`, `Oto-<v>-linux-x86_6
 
 1. **Native builds, not cross-compilation.** Each architecture builds on its own Ubuntu 24.04 runner. That keeps the glibc floor (2.39), `ldd`-based linkage checks, and the packaged-AppImage and PipeWire tests meaningful on both, and avoids a cross sysroot for `libpipewire`.
 2. **One pinned runtime per architecture.** `build-type2-runtime.sh` keeps one recipe and a SHA-256 per architecture (`EXPECTED_SHA256_X86_64`, `EXPECTED_SHA256_AARCH64`). The aarch64 hash is pinned only after two independent builds agree.
-3. **The tag decides its architectures.** `scripts/linux/common.sh` holds `LINUX_ARCHES="x86_64 aarch64"`; `release.yml` reads that line from the tag's tree to build its matrix, and tags without it (v0.0.11, v0.0.12) stay x86_64-only when re-verified. `publish-release.sh` requires `update.json` to list exactly the Linux platforms the release carries.
+3. **The tag decides its architectures.** `scripts/linux/common.sh` holds `LINUX_ARCHES="x86_64 aarch64"`; `release.yml` reads that line from the tag's tree to build its matrix, and tags without it (v0.0.11 to v0.0.13) stay x86_64-only when re-verified or rebuilt, and get the update fragment under the name their own `publish-release.sh` expects. `publish-release.sh` requires `update.json` to list exactly the Linux platforms the release carries.
 4. **The apt repository lives on tryo.to, the packages on GitHub Releases.** The `publish` job builds and GPG-signs `dists/stable/{Release,InRelease}` and `Packages` for `amd64` and `arm64`, and uploads them as release assets. The `web/` Worker serves `/apt/dists/...` from the latest release's assets (cached) and redirects `/apt/pool/...` to the `.deb` on GitHub Releases; the public key is a static `/apt/oto.gpg`. Nothing is committed per release, the repository changes only when `publish` has verified a release, and it offers the latest version only. The signing key is new and only for apt (`OTO_APT_SIGNING_KEY`, `release` environment).
 5. **Recipes live in `packaging/linux/`, CI pushes them out.** The PKGBUILD, Nix flake and RPM `.spec` are templates rendered by `publish` with the release's version and checksums and pushed to the AUR and COPR, the way the Homebrew tap is updated. `web/` serves only the apt repository and install docs.
 6. **Distro and Flatpak builds never self-update.** They are already `NotifyOnly(PackageManaged)` (`/usr`, `/nix/store`, `FLATPAK_ID`); packagers may build without the `updater` feature.

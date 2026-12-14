@@ -43,7 +43,6 @@ case "$ARCH" in
         ;;
     *) die "unsupported architecture '$ARCH' (Oto ships for: $LINUX_ARCHES)." ;;
 esac
-[[ " $LINUX_ARCHES " == *" $ARCH "* ]] || die "'$ARCH' is not in LINUX_ARCHES ($LINUX_ARCHES)."
 
 VERSION="$(awk '/^\[workspace\.package\]/ { in_pkg = 1; next } /^\[/ { in_pkg = 0 }
     in_pkg && $1 == "version" { gsub(/"/, "", $3); print $3; exit }' "$ROOT/Cargo.toml")"
@@ -130,7 +129,7 @@ check_binary_links() {
     if grep -Eq '\((RPATH|RUNPATH)\)' <<< "$(readelf -d "$bin")"; then
         die "$bin has an RPATH/RUNPATH; release binaries must use the system library path only."
     fi
-    grep -qF "[Requesting program interpreter: $ELF_INTERP]" <<< "$(readelf -l "$bin")" ||
+    grep -qF "[Requesting program interpreter: $ELF_INTERP]" <<< "$(LC_ALL=C readelf -l "$bin")" ||
         die "$bin does not use the standard $ELF_INTERP interpreter."
     needed="$(readelf -d "$bin" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | tr '\n' ' ')"
     echo "    $(basename "$bin") NEEDED: $needed"

@@ -56,6 +56,7 @@ jobs:
       has_linux: ${{ steps.resolve.outputs.has_linux }}
       linux_arches: ${{ steps.resolve.outputs.linux_arches }}
       linux_matrix: ${{ steps.resolve.outputs.linux_matrix }}
+      linux_fragment: ${{ steps.resolve.outputs.linux_fragment }}
     env:
       TAG: ${{ inputs.tag }}
     steps:
@@ -103,11 +104,14 @@ jobs:
           # Linux packages exist from the commit that added scripts/linux/ on; older tags are
           # built, published and re-verified as macOS-only releases.
           if git cat-file -e "$TAG_SHA:scripts/linux" 2>/dev/null; then has_linux=true; else has_linux=false; fi
-          # Tags from before LINUX_ARCHES (v0.0.11, v0.0.12) are x86_64-only, and stay so when
-          # re-verified.
+          # Tags from before LINUX_ARCHES (v0.0.11 to v0.0.13) are x86_64-only, and stay so when
+          # re-verified. `publish` runs the tag's own publish-release.sh, and theirs reads the
+          # Linux update fragment as update-payload-linux.json, not update-payload-linux-<arch>.json.
           linux_arches=x86_64
+          linux_fragment='update-payload-linux-{arch}.json'
           if [ "$has_linux" = true ]; then
             listed="$(git show "$TAG_SHA:scripts/linux/common.sh" | sed -nE 's/^LINUX_ARCHES="([^"]*)"$/\1/p')"
+            if [ -z "$listed" ]; then linux_fragment=update-payload-linux.json; fi
             linux_arches="${listed:-x86_64}"
           fi
           # One native build per architecture. Always valid JSON, even when has_linux is false.
@@ -128,6 +132,7 @@ jobs:
             echo "has_linux=$has_linux"
             echo "linux_arches=$linux_arches"
             echo "linux_matrix=$matrix"
+            echo "linux_fragment=$linux_fragment"
           } >> "$GITHUB_OUTPUT"
           echo "$TAG → $TAG_SHA (on main at $MAIN_SHA), version $version, Linux: $has_linux ($linux_arches)"
 
@@ -267,6 +272,7 @@ jobs:
       VERSION: ${{ needs.validate-tag.outputs.version }}
       ARCH: ${{ matrix.arch }}
       DEB_ARCH: ${{ matrix.deb_arch }}
+      LINUX_FRAGMENT: ${{ needs.validate-tag.outputs.linux_fragment }}
       # Self-update enabled; glibc <= 2.39 enforced by scripts/linux/common.sh.
       OTO_OFFICIAL_BUILD: 1
       OTO_TYPE2_RUNTIME: ${{ github.workspace }}/.cache/type2-runtime/runtime-${{ matrix.arch }}
@@ -363,7 +369,7 @@ jobs:
           max_glibc="$(sed -nE 's/^MAX_GLIBC="\$\{MAX_GLIBC:-([0-9.]+)\}"$/\1/p' scripts/linux/common.sh)"
           [[ "$max_glibc" =~ ^[0-9]+\.[0-9]+$ ]] || { echo "::error::couldn't read MAX_GLIBC from scripts/linux/common.sh (got '$max_glibc')"; exit 1; }
           platform="linux-$ARCH-appimage"
-          fragment="$out/update-payload-linux-$ARCH.json"
+          fragment="$out/${LINUX_FRAGMENT//\{arch\}/$ARCH}"
           target/release/oto-sign make-payload --platform "$platform" --version "$VERSION" \
             --asset "$appimage" --min-os "$max_glibc" --repo "$GITHUB_REPOSITORY" \
             --out "$fragment" > /dev/null
@@ -405,7 +411,7 @@ jobs:
             target/linux/Oto-${{ env.VERSION }}-linux-${{ matrix.arch }}.AppImage.sha256
             target/linux/oto-${{ env.VERSION }}-linux-${{ matrix.arch }}.tar.gz
             target/linux/oto-${{ env.VERSION }}-linux-${{ matrix.arch }}.tar.gz.sha256
-            target/linux/update-payload-linux-${{ matrix.arch }}.json
+            target/linux/update-payload-linux*.json
           if-no-files-found: error
           retention-days: 7
           overwrite: true

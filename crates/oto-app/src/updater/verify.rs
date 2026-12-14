@@ -1479,7 +1479,10 @@ pub(crate) mod tests {
         b
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[test]
     fn linux_offers_the_appimage_and_checks_glibc() {
         let t = FakeTransport::default();
