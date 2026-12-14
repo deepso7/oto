@@ -1,5 +1,5 @@
-# Checks Linux support on a clean Ubuntu 24.04 (the Linux build and glibc floor), with no
-# secrets and read-only access (fork PRs included):
+# Checks Linux support on a clean Ubuntu 24.04 (the Linux build and glibc floor), on x86_64 and
+# aarch64 (lint on x86_64 only), with no secrets and read-only access (fork PRs included):
 # - the build dependencies are exactly libpipewire-0.3-dev, libclang-dev, libxkbcommon-dev and pkg-config;
 # - cargo fmt, clippy (warnings are errors) and the workspace tests, including oto-sign and the
 #   counting-allocator no-alloc tests;
@@ -101,13 +101,22 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
   build:
-    name: Test, package and run
-    runs-on: ubuntu-24.04
+    name: Test, package and run (${{ matrix.arch }})
+    strategy:
+      # Each architecture's result is useful on its own.
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, deb_arch: amd64, runner: ubuntu-24.04 }
+          - { arch: aarch64, deb_arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     env:
+      ARCH: ${{ matrix.arch }}
+      DEB_ARCH: ${{ matrix.deb_arch }}
       # The pinned runtime, cached outside target/ and passed to appimage.sh and to the
       # packaged-AppImage tests.
-      OTO_TYPE2_RUNTIME: ${{ github.workspace }}/.cache/type2-runtime/runtime-x86_64
+      OTO_TYPE2_RUNTIME: ${{ github.workspace }}/.cache/type2-runtime/runtime-${{ matrix.arch }}
       # PR-only overrides of Cargo.toml's [profile.release] (release.yml ships with the real
       # one): no LTO and parallel codegen build faster, and panic=unwind lets `cargo test` and
       # `cargo build` share every compiled dependency instead of building each twice.
@@ -115,7 +124,7 @@ jobs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       CARGO_PROFILE_RELEASE_PANIC: "unwind"
       # mold (from APT_PACKAGES) links far faster than GNU ld; the binaries still pass
-      # check_binary_links (no RPATH/RUNPATH, /lib64/ld-linux-x86-64.so.2).
+      # check_binary_links (no RPATH/RUNPATH, the architecture's standard interpreter).
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@v7
@@ -132,6 +141,7 @@ jobs:
           ldd --version | head -n 1
           ls -l /dev/fuse || true
           command -v fusermount3
+          [ "$(uname -m)" = "$ARCH" ] || { echo "::error::this runner is $(uname -m), not $ARCH"; exit 1; }
 
       - name: Install the Rust toolchain
         run: |
@@ -140,7 +150,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: linux-pr-check
+          shared-key: linux-pr-check-${{ matrix.arch }}
           # Saved on main and on same-repo PRs (so a PR's later pushes start warm); fork PRs only read.
           save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
 
@@ -184,7 +194,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: .cache/type2-runtime
-          key: type2-runtime-${{ hashFiles('packaging/linux/type2-runtime-oto-appimage-fd.patch', 'scripts/linux/build-type2-runtime.sh') }}
+          key: type2-runtime-${{ matrix.arch }}-${{ hashFiles('packaging/linux/type2-runtime-oto-appimage-fd.patch', 'scripts/linux/build-type2-runtime.sh') }}
 
       # A no-op on a cache hit (the script checks the pinned SHA-256 first); otherwise a
       # reproducible Docker build that must hit the pin.
@@ -203,9 +213,9 @@ jobs:
           out="$PWD/target/linux"
           {
             echo "OTO_VERSION=$version"
-            echo "OTO_DEB=$out/oto_${version}_amd64.deb"
-            echo "OTO_TEST_APPIMAGE=$out/Oto-$version-linux-x86_64.AppImage"
-            echo "OTO_TARBALL=$out/oto-$version-linux-x86_64.tar.gz"
+            echo "OTO_DEB=$out/oto_${version}_${DEB_ARCH}.deb"
+            echo "OTO_TEST_APPIMAGE=$out/Oto-$version-linux-$ARCH.AppImage"
+            echo "OTO_TARBALL=$out/oto-$version-linux-$ARCH.tar.gz"
           } >> "$GITHUB_ENV"
           ls -l "$out"
 
@@ -224,7 +234,7 @@ jobs:
           # The update fragment release.yml makes, from this AppImage (not uploaded anywhere).
           max_glibc="$(sed -nE 's/^MAX_GLIBC="\$\{MAX_GLIBC:-([0-9.]+)\}"$/\1/p' scripts/linux/common.sh)"
           [ -n "$max_glibc" ] || { echo "::error::couldn't read MAX_GLIBC from scripts/linux/common.sh"; exit 1; }
-          target/release/oto-sign make-payload --platform linux-x86_64-appimage \
+          target/release/oto-sign make-payload --platform "linux-$ARCH-appimage" \
             --version "$OTO_VERSION" --asset "$OTO_TEST_APPIMAGE" --min-os "$max_glibc" \
             --out "$RUNNER_TEMP/update-payload-linux.json" > /dev/null
           jq . "$RUNNER_TEMP/update-payload-linux.json"
@@ -247,7 +257,7 @@ jobs:
           dir="$RUNNER_TEMP/tarball"
           mkdir -p "$dir"
           tar -xzf "$OTO_TARBALL" -C "$dir"
-          root="$dir/oto-$OTO_VERSION-linux-x86_64"
+          root="$dir/oto-$OTO_VERSION-linux-$ARCH"
           got="$("$root/bin/oto" --version)"
           [ "$got" = "oto $OTO_VERSION" ] || { echo "::error::oto --version printed '$got'"; exit 1; }
           [ -n "$(timeout 60 "$root/bin/oto-app" --list-scenes)" ] || { echo "::error::oto-app --list-scenes printed nothing"; exit 1; }
@@ -277,7 +287,7 @@ jobs:
       # recovery against a real AppImage. The contract with those tests:
       #   OTO_TEST_APPIMAGE           absolute path of the AppImage built above (read-only input:
       #                               a test copies it into its own temp dir before swapping it)
-      #   OTO_TYPE2_RUNTIME           the verified pinned runtime-x86_64, to pack test AppImages
+      #   OTO_TYPE2_RUNTIME           the verified pinned runtime-<arch>, to pack test AppImages
       #                               (e.g. a "new version" candidate) without Docker
       #   OTO_REQUIRE_APPIMAGE_TESTS  set: a test must fail rather than skip when the above, FUSE,
       #                               or anything else it needs is missing

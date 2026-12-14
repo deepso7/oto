@@ -20,10 +20,10 @@ pub const RELEASES_URL: &str = "https://github.com/deepso7/oto/releases";
 pub const SCHEMA: u32 = 1;
 /// The macOS platform key.
 pub const PLATFORM_MACOS: &str = "macos-universal";
-/// The Linux x86_64 AppImage platform key (first wave). Sits next to [`PLATFORM_MACOS`] in the
-/// same schema-1 manifest; macOS clients ignore it.
+/// The Linux x86_64 AppImage platform key. Sits next to [`PLATFORM_MACOS`] in the same
+/// schema-1 manifest; other clients ignore it.
 pub const PLATFORM_LINUX_X86_64_APPIMAGE: &str = "linux-x86_64-appimage";
-/// Reserved for the second wave (Linux aarch64 AppImage); not published yet.
+/// The Linux aarch64 AppImage platform key, like [`PLATFORM_LINUX_X86_64_APPIMAGE`].
 pub const PLATFORM_LINUX_AARCH64_APPIMAGE: &str = "linux-aarch64-appimage";
 
 /// How an asset is verified and installed, by platform key.

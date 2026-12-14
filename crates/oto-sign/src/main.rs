@@ -33,7 +33,7 @@ commands:
                [--driver-version <n> --min-driver-version <n>] [--repo <owner/name>]
                [--platform <key>] [--published-at <ts>] --out <path>
       Writes the unsigned manifest for one release asset (default platform macos-universal,
-      which requires the driver revisions). For other platforms (linux-x86_64-appimage) the
+      which requires the driver revisions). For other platforms (linux-<arch>-appimage) the
       driver revisions may be omitted, giving a fragment for merge-payload; AppImage assets
       must carry the ELF + type-2 AppImage magic and end in .AppImage.
   merge-payload --fragment <path>... --out <path> [--repo <owner/name>] [--published-at <ts>]

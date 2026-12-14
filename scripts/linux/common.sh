@@ -8,7 +8,11 @@
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PKG="$ROOT/packaging/linux"
 APP_ID="dev.oto.app"
-ARCH="x86_64"
+# Every architecture Linux releases ship for. release.yml reads this line from the tag's tree to
+# pick its build matrix, so keep it a single quoted, space-separated list.
+LINUX_ARCHES="x86_64 aarch64"
+# Packages are built natively: the host's architecture is the one being packaged.
+ARCH="$(uname -m)"
 # Newest glibc symbol version the release binaries may need (Ubuntu 24.04 ships 2.39). Enforced for
 # OTO_OFFICIAL_BUILD=1, warned about otherwise (a local build on a newer distro needs more).
 MAX_GLIBC="${MAX_GLIBC:-2.39}"
@@ -26,6 +30,19 @@ warn() {
 
 [ "$(id -u)" -ne 0 ] || die "run this as yourself, not as root."
 [ "$(uname -s)" = Linux ] || die "Linux packaging scripts must run on Linux."
+
+# The Debian architecture name and the standard glibc dynamic loader for ARCH.
+case "$ARCH" in
+    x86_64)
+        DEB_ARCH=amd64
+        ELF_INTERP=/lib64/ld-linux-x86-64.so.2
+        ;;
+    aarch64)
+        DEB_ARCH=arm64
+        ELF_INTERP=/lib/ld-linux-aarch64.so.1
+        ;;
+    *) die "unsupported architecture '$ARCH' (Oto ships for: $LINUX_ARCHES)." ;;
+esac
 
 VERSION="$(awk '/^\[workspace\.package\]/ { in_pkg = 1; next } /^\[/ { in_pkg = 0 }
     in_pkg && $1 == "version" { gsub(/"/, "", $3); print $3; exit }' "$ROOT/Cargo.toml")"
@@ -103,17 +120,17 @@ check_no_bundled_libs() {
     echo "==> No bundled libraries in ${dir#"$ROOT"/}"
 }
 
-# Checks a release binary links only against system libraries: no RPATH/RUNPATH, the standard
-# x86_64 interpreter, every NEEDED library resolved by ldd to a system path, and no glibc symbol
-# version above MAX_GLIBC (fatal when <strict> is 1).
+# Checks a release binary links only against system libraries: no RPATH/RUNPATH, ARCH's standard
+# interpreter (ELF_INTERP), every NEEDED library resolved by ldd to a system path, and no glibc
+# symbol version above MAX_GLIBC (fatal when <strict> is 1).
 check_binary_links() {
     local bin="$1" strict="$2" needed newest line lib path
     is_elf "$bin" || die "$bin is not an ELF file."
     if grep -Eq '\((RPATH|RUNPATH)\)' <<< "$(readelf -d "$bin")"; then
         die "$bin has an RPATH/RUNPATH; release binaries must use the system library path only."
     fi
-    grep -q '/lib64/ld-linux-x86-64.so.2' <<< "$(readelf -l "$bin")" ||
-        die "$bin does not use the standard /lib64/ld-linux-x86-64.so.2 interpreter."
+    grep -qF "[Requesting program interpreter: $ELF_INTERP]" <<< "$(LC_ALL=C readelf -l "$bin")" ||
+        die "$bin does not use the standard $ELF_INTERP interpreter."
     needed="$(readelf -d "$bin" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | tr '\n' ' ')"
     echo "    $(basename "$bin") NEEDED: $needed"
     while IFS= read -r line; do

@@ -1,8 +1,9 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
-# Builds the release oto-app and oto binaries for Linux x86_64, checks that they link only against
-# system libraries (PipeWire, glibc, the GPU and windowing stacks come from the user's distro), and
-# writes target/linux/oto-<version>-linux-x86_64.tar.gz (+ .sha256). See packaging/linux/README.md.
+# Builds the release oto-app and oto binaries for Linux on the host's architecture (x86_64 or
+# aarch64), checks that they link only against system libraries (PipeWire, glibc, the GPU and
+# windowing stacks come from the user's distro), and writes
+# target/linux/oto-<version>-linux-<arch>.tar.gz (+ .sha256). See packaging/linux/README.md.
 #
 #   scripts/linux/build.sh                        local build
 #   OTO_OFFICIAL_BUILD=1 scripts/linux/build.sh   release CI build (self-update enabled, glibc <= 2.39 enforced)
@@ -11,7 +12,7 @@
 # Build on Ubuntu 24.04 for release: the binaries then need glibc <= 2.39 (MAX_GLIBC). Build deps:
 # libpipewire-0.3-dev libclang-dev pkg-config. The tarball layout:
 #
-#   oto-<version>-linux-x86_64/
+#   oto-<version>-linux-<arch>/
 #     bin/oto-app  bin/oto
 #     share/applications/dev.oto.app.desktop
 #     share/metainfo/dev.oto.app.metainfo.xml
@@ -39,7 +40,7 @@ mkdir -p "$STAGE/$NAME"
 echo "==> Staging $NAME"
 install_tree "$STAGE/$NAME"
 cat > "$STAGE/$NAME/README.md" << EOF
-# Oto $VERSION for Linux (x86_64)
+# Oto $VERSION for Linux ($ARCH)
 
 Needs PipeWire >= 1.0 and glibc >= 2.39 (Ubuntu 24.04, Fedora 40 or newer) and a Vulkan driver
 (Ubuntu/Debian: mesa-vulkan-drivers). Install for your user:

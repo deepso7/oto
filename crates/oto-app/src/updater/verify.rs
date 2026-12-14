@@ -22,15 +22,25 @@ use super::http::Transport;
 use super::keys;
 use crate::driver;
 
-/// The manifest platform this build installs: the universal macOS `.zip`, or the x86_64 AppImage.
+/// The manifest platform this build installs: the universal macOS `.zip`, or this architecture's
+/// AppImage.
 #[cfg(not(target_os = "linux"))]
 pub const PLATFORM: &str = oto_sign::manifest::PLATFORM_MACOS;
-/// The manifest platform this build installs: the universal macOS `.zip`, or the x86_64 AppImage.
+/// The manifest platform this build installs: the universal macOS `.zip`, or this architecture's
+/// AppImage.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub const PLATFORM: &str = oto_sign::manifest::PLATFORM_LINUX_X86_64_APPIMAGE;
-/// The manifest platform this build installs (reserved for the wave-2 aarch64 AppImage).
-#[cfg(all(target_os = "linux", not(target_arch = "x86_64")))]
+/// The manifest platform this build installs: the universal macOS `.zip`, or this architecture's
+/// AppImage.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub const PLATFORM: &str = oto_sign::manifest::PLATFORM_LINUX_AARCH64_APPIMAGE;
+/// No release is built for other Linux architectures (e.g. a distro's riscv64 build): no manifest
+/// lists this key, so the updater only ever reports that there's no download for this system.
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+pub const PLATFORM: &str = "linux-unsupported";
 
 /// The app's bundle identifier and executable, which an update must keep.
 pub const APP_BUNDLE_ID: &str = "dev.oto.app";
@@ -711,7 +721,7 @@ pub(crate) mod tests {
     /// This platform's asset file name.
     pub(crate) fn asset_name(version: &str) -> String {
         if cfg!(target_os = "linux") {
-            format!("Oto-{version}-linux-x86_64.AppImage")
+            format!("Oto-{version}-linux-{}.AppImage", std::env::consts::ARCH)
         } else {
             format!("Oto-{version}-macos.zip")
         }
@@ -1469,12 +1479,19 @@ pub(crate) mod tests {
         b
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[test]
     fn linux_offers_the_appimage_and_checks_glibc() {
         let t = FakeTransport::default();
         let m = manifest("0.9.0", &"ab".repeat(32), 1000, "2.39");
-        assert!(m.platforms.contains_key("linux-x86_64-appimage"));
+        assert!(m.platforms.contains_key(PLATFORM));
+        assert_eq!(
+            PLATFORM,
+            format!("linux-{}-appimage", std::env::consts::ARCH)
+        );
         serve(&t, signed(&m, &[("a", &KEY_A)]));
         let k = [trusted("a", &KEY_A)];
         assert_eq!(
@@ -1487,7 +1504,10 @@ pub(crate) mod tests {
         let CheckOutcome::Available(info) = check(&t, "0.8.0", "2.39", &k).unwrap() else {
             panic!()
         };
-        assert!(info.asset_url.ends_with("-linux-x86_64.AppImage"));
+        assert!(
+            info.asset_url
+                .ends_with(&format!("-linux-{}.AppImage", std::env::consts::ARCH))
+        );
         assert_eq!((info.driver_version, info.min_driver_version), (0, 0));
         // A mixed macOS + Linux manifest (one schema-1 file for every client) still offers ours.
         let mut mixed = m.clone();

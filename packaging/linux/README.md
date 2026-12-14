@@ -1,15 +1,17 @@
 # Packaging Oto for Linux
 
-Oto for Linux is `x86_64` only for now, and ships in three forms, all built on Ubuntu 24.04:
+Oto for Linux ships for `x86_64` and `aarch64` in three forms, each built natively on Ubuntu 24.04
+for its architecture (`<arch>` is `x86_64` or `aarch64`; the `.deb` uses Debian's `amd64` and
+`arm64`):
 
 | Artifact | Built by | For |
 |---|---|---|
-| `oto_<version>_amd64.deb` | `scripts/linux/package-deb.sh` | Ubuntu 24.04+, Debian 13+ |
-| `Oto-<version>-linux-x86_64.AppImage` | `scripts/linux/appimage.sh` | Any distro on the floor below; updates itself |
-| `oto-<version>-linux-x86_64.tar.gz` | `scripts/linux/build.sh` | Manual installs, AUR `-bin`, Nix |
+| `oto_<version>_<amd64\|arm64>.deb` | `scripts/linux/package-deb.sh` | Ubuntu 24.04+, Debian 13+ |
+| `Oto-<version>-linux-<arch>.AppImage` | `scripts/linux/appimage.sh` | Any distro on the floor below; updates itself |
+| `oto-<version>-linux-<arch>.tar.gz` | `scripts/linux/build.sh` | Manual installs, AUR `-bin`, Nix |
 
-Each comes with a `.sha256`. All three contain the same two binaries: `oto-app` (the desktop
-app) and `oto` (the command-line tool).
+Releases up to v0.0.13 are `x86_64` only. Each file comes with a `.sha256`. All three contain
+the same two binaries: `oto-app` (the desktop app) and `oto` (the command-line tool).
 
 ## System floor
 
@@ -38,7 +40,7 @@ for release builds; set `MAX_GLIBC` to change it).
 ### `.deb`
 
 ```sh
-sudo apt install ./oto_<version>_amd64.deb
+sudo apt install ./oto_<version>_amd64.deb      # or _arm64.deb
 ```
 
 It installs `/usr/bin/oto-app`, `/usr/bin/oto`, the desktop entry
@@ -51,7 +53,7 @@ manager or by installing the new `.deb`.
 ### AppImage
 
 ```sh
-chmod +x Oto-<version>-linux-x86_64.AppImage
+chmod +x Oto-<version>-linux-x86_64.AppImage    # or -aarch64
 ./Oto-<version>-linux-x86_64.AppImage
 ```
 
@@ -145,16 +147,16 @@ marks release CI builds and enables self-update.
 ## Building
 
 On Ubuntu 24.04 (use it for anything you distribute; newer distros produce binaries that need
-a newer glibc):
+a newer glibc). The scripts package the host's architecture; there is no cross-compiling:
 
 ```sh
 sudo apt install build-essential pkg-config libclang-dev libpipewire-0.3-dev libxkbcommon-dev \
     squashfs-tools dpkg-dev docker.io
 cargo install cargo-deb --locked
 
-scripts/linux/build.sh          # target/linux/oto-<v>-linux-x86_64.tar.gz
-scripts/linux/package-deb.sh    # target/linux/oto_<v>_amd64.deb
-scripts/linux/appimage.sh       # target/linux/Oto-<v>-linux-x86_64.AppImage
+scripts/linux/build.sh          # target/linux/oto-<v>-linux-<arch>.tar.gz
+scripts/linux/package-deb.sh    # target/linux/oto_<v>_<amd64|arm64>.deb
+scripts/linux/appimage.sh       # target/linux/Oto-<v>-linux-<arch>.AppImage
 ```
 
 `target/` here is cargo's target directory (`CARGO_TARGET_DIR`, or wherever `cargo metadata`
@@ -202,15 +204,17 @@ with one small patch, and the build is reproducible bit for bit:
 | Version string (`src/runtime/version`) | `https://github.com/AppImage/type2-runtime/commit/fedfad5-oto1` |
 | Patch | `type2-runtime-oto-appimage-fd.patch` |
 | SHA-256 of `runtime-x86_64` | `55e46503341d279b233dc202010c640bf901437d6b18b01a4cd4a01c1d5fc3eb` |
+| SHA-256 of `runtime-aarch64` | `88068fc2ac2a350fa19db3c729ccb0886a2cf74b470a80624810c60d33ccaf05` |
 
 `scripts/linux/build-type2-runtime.sh` fetches that commit, applies the patch, writes the
-version string, pins upstream's Dockerfile to the digest above, runs upstream's own
-`scripts/build-runtime.sh` in that container as your user, and refuses the result unless its
-SHA-256 matches. It skips the build when the output file already matches, so CI can cache it:
+version string, pins upstream's Dockerfile to the digest above (a multi-architecture index), runs
+upstream's own `scripts/build-runtime.sh` in that container as your user, and refuses the result
+unless its SHA-256 matches the pin for the architecture (`--arch`, default the host's). Building
+another architecture needs QEMU binfmt emulation and is slow; CI builds each natively. It skips the build when the output file already matches, so CI can cache it:
 
 ```sh
-scripts/linux/build-type2-runtime.sh --out ~/.cache/oto/runtime-x86_64
-scripts/linux/build-type2-runtime.sh --check ~/.cache/oto/runtime-x86_64
+scripts/linux/build-type2-runtime.sh --out ~/.cache/oto/runtime-$(uname -m)
+scripts/linux/build-type2-runtime.sh --check ~/.cache/oto/runtime-$(uname -m)
 ```
 
 Scratch files go under `$TMPDIR` (default `/tmp`) and are always removed. Upstream's build
