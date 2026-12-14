@@ -31,8 +31,7 @@ BASE_IMAGE="alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b6177
 VERSION_STRING="https://github.com/AppImage/type2-runtime/commit/fedfad5-oto1"
 # The pinned runtime per architecture.
 EXPECTED_SHA256_X86_64="55e46503341d279b233dc202010c640bf901437d6b18b01a4cd4a01c1d5fc3eb"
-# Not pinned yet: a build prints its SHA-256 and fails until it is recorded here.
-EXPECTED_SHA256_AARCH64=""
+EXPECTED_SHA256_AARCH64="88068fc2ac2a350fa19db3c729ccb0886a2cf74b470a80624810c60d33ccaf05"
 
 die() {
     echo "error: $*" >&2

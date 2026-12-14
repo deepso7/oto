@@ -204,7 +204,7 @@ with one small patch, and the build is reproducible bit for bit:
 | Version string (`src/runtime/version`) | `https://github.com/AppImage/type2-runtime/commit/fedfad5-oto1` |
 | Patch | `type2-runtime-oto-appimage-fd.patch` |
 | SHA-256 of `runtime-x86_64` | `55e46503341d279b233dc202010c640bf901437d6b18b01a4cd4a01c1d5fc3eb` |
-| SHA-256 of `runtime-aarch64` | Not pinned yet ([plan 0006](../../docs/plans/0006-linux-wave-2.md)) |
+| SHA-256 of `runtime-aarch64` | `88068fc2ac2a350fa19db3c729ccb0886a2cf74b470a80624810c60d33ccaf05` |
 
 `scripts/linux/build-type2-runtime.sh` fetches that commit, applies the patch, writes the
 version string, pins upstream's Dockerfile to the digest above (a multi-architecture index), runs

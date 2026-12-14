@@ -38,7 +38,7 @@ As of `v0.0.13`, every release carries `oto_<v>_amd64.deb`, `Oto-<v>-linux-x86_6
 
 - `scripts/linux/common.sh`: `ARCH` from `uname -m`, `DEB_ARCH`, the per-architecture ELF interpreter, `LINUX_ARCHES`.
 - `build.sh`, `package-deb.sh`, `appimage.sh`: architecture-specific names (`oto_<v>_arm64.deb`, `Oto-<v>-linux-aarch64.AppImage`, `oto-<v>-linux-aarch64.tar.gz`).
-- `build-type2-runtime.sh`: `--arch`, a pin per architecture; pin `runtime-aarch64`.
+- `build-type2-runtime.sh`: `--arch`, a pin per architecture; `runtime-aarch64` pinned at `88068fc2…` after two from-scratch builds on separate `ubuntu-24.04-arm` runners matched.
 - `linux-pr-check.yml`: the `build` job on `ubuntu-24.04` and `ubuntu-24.04-arm`.
 - `release.yml`: a `linux` matrix from the tag's `LINUX_ARCHES`, one artifact and `update-payload-linux-<arch>.json` per architecture; `publish` merges them all.
 - `oto-app` tests: asset names and platform keys from `std::env::consts::ARCH`.
