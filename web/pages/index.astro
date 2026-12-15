@@ -4,10 +4,10 @@ import OtoHeader from "../components/OtoHeader.astro";
 import data from "blume:data";
 import { withCustomPageActions } from "../lib/navigation.ts";
 import {
+  APT_INSTALL,
   BREW_INSTALL,
-  LINUX_APPIMAGE,
-  LINUX_DEB,
-  LINUX_TARBALL,
+  LINUX_AARCH64,
+  LINUX_X86_64,
   MAC_DMG,
   RELEASES,
   REPO,
@@ -48,42 +48,42 @@ const cli = [
 ];
 
 // Every download, per OS. The hero buttons show the visitor's OS (see the script at
-// the bottom); this list always shows everything.
+// the bottom); this list always shows everything. Linux items link one file per architecture.
 const downloads = [
   {
     os: "mac",
     name: "macOS",
     floor: "macOS 12+ · Apple silicon & Intel",
-    items: [
-      { label: "Disk image", file: MAC_DMG.file, href: MAC_DMG.href, note: "Signed and notarized. Updates itself." },
-    ],
-    command: BREW_INSTALL,
+    items: [{ label: "Disk image", files: [MAC_DMG], note: "Signed and notarized. Updates itself." }],
+    commands: [BREW_INSTALL],
   },
   {
     os: "linux",
     name: "Linux",
-    floor: "x86_64 · PipeWire 1.0+ · Ubuntu 24.04+, Fedora 40+, Debian 13+",
+    floor: "x86_64 & ARM64 · PipeWire 1.0+ · Ubuntu 24.04+, Fedora 40+, Debian 13+",
     items: [
       {
         label: "Debian / Ubuntu",
-        file: LINUX_DEB.file,
-        href: LINUX_DEB.href,
-        note: "Install with apt. Updates through your package manager.",
+        files: [{ file: "tryo.to/apt", href: "/docs/installation#debian-and-ubuntu-apt-repository-recommended" }],
+        note: "The apt repository, below. Updates with apt upgrade.",
+      },
+      {
+        label: ".deb file",
+        files: [LINUX_X86_64.deb, LINUX_AARCH64.deb],
+        note: "Install with apt. Doesn't update itself.",
       },
       {
         label: "AppImage",
-        file: LINUX_APPIMAGE.file,
-        href: LINUX_APPIMAGE.href,
+        files: [LINUX_X86_64.appimage, LINUX_AARCH64.appimage],
         note: "Any distro. Needs FUSE 3. Updates itself.",
       },
       {
         label: "Tarball",
-        file: LINUX_TARBALL.file,
-        href: LINUX_TARBALL.href,
+        files: [LINUX_X86_64.tarball, LINUX_AARCH64.tarball],
         note: "Manual installs, AUR and Nix packagers.",
       },
     ],
-    command: `sudo apt install ./${LINUX_DEB.file}`,
+    commands: APT_INSTALL,
   },
 ];
 ---
@@ -127,7 +127,7 @@ const downloads = [
           <a class="btn" href={MAC_DMG.href} data-os="mac" hidden>
             ↓ Download for macOS
           </a>
-          <a class="btn" href={LINUX_APPIMAGE.href} data-os="linux" hidden>
+          <a class="btn" href={LINUX_X86_64.appimage.href} data-aarch64-href={LINUX_AARCH64.appimage.href} data-os="linux" hidden>
             ↓ Download for Linux
           </a>
           <a class="btn" href="#download" data-os="other">
@@ -305,13 +305,17 @@ const downloads = [
                     <p class="item">{item.label}</p>
                     <p class="note">{item.note}</p>
                   </div>
-                  <a class="mono file" href={item.href}>
-                    {item.file}
-                  </a>
+                  <span class="files">
+                    {item.files.map((f) => (
+                      <a class="mono file" href={f.href}>
+                        {f.file}
+                      </a>
+                    ))}
+                  </span>
                 </li>
               ))}
             </ul>
-            <pre class="term mono"><b aria-hidden="true">$ </b>{platform.command}</pre>
+            <pre class="term mono">{platform.commands.map((c, i) => (<>{i > 0 && "\n"}<b aria-hidden="true">$ </b>{c}</>))}</pre>
           </article>
         ))}
       </div>
@@ -373,8 +377,12 @@ const downloads = [
     // Only link directly to binaries on supported desktop platforms.
     const platform = navigator.platform;
     const mac = /Mac/.test(platform) && navigator.maxTouchPoints < 2;
-    const linux = /Linux x86_64/.test(platform) && !/Android|CrOS/.test(navigator.userAgent);
+    const linux = /Linux (x86_64|aarch64)/.test(platform) && !/Android|CrOS/.test(navigator.userAgent);
     const yours = linux ? "linux" : mac ? "mac" : null;
+    if (linux && /aarch64/.test(platform)) {
+      const button = document.querySelector<HTMLAnchorElement>('a[data-os="linux"]');
+      if (button?.dataset.aarch64Href) button.href = button.dataset.aarch64Href;
+    }
     if (yours) {
       document.querySelectorAll<HTMLElement>("a[data-os]").forEach((el) => (el.hidden = el.dataset.os !== yours));
       document.querySelector<HTMLElement>(".hero .other")?.removeAttribute("hidden");
@@ -1057,6 +1065,11 @@ const downloads = [
   }
   .file:hover {
     text-decoration: underline;
+  }
+  .files {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
   }
   .downloads .term {
     margin-top: auto;
