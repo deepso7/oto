@@ -923,7 +923,9 @@ const downloads = [
       grid-template-columns: 1fr 1fr;
       gap: 25px 0;
     }
-    .specs div:nth-child(odd) {
+    /* Two per row: the third spec starts a row, so it drops the divider. Written like the
+       `div + div` rule it undoes, so Astro's scoping gives both the same specificity. */
+    .specs div + div:nth-child(odd) {
       padding: 0;
       border: 0;
     }
