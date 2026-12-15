@@ -82,7 +82,8 @@ pub enum NotifyReason {
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     NoInstanceLock,
     /// Installed by a package manager (Linux: Flatpak, Snap, Nix, or root-owned in `/usr` or
-    /// `/opt`): *"Update Oto with your package manager."*
+    /// `/opt`): *"Update Oto with your package manager."* A `.deb` from the apt repository at
+    /// https://tryo.to/apt then updates with `apt upgrade`.
     PackageManaged,
     /// Translocated or on a read-only volume (a mounted DMG): *"Move Oto to Applications for
     /// automatic updates."*
