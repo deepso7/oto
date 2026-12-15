@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.14](https://github.com/deepso7/oto/compare/v0.0.13...v0.0.14) - 2026-12-14
+
+### Added
+
+- *(linux)* ship Oto for ARM Linux (aarch64 .deb, AppImage and tarball) ([#56](https://github.com/deepso7/oto/pull/56))
+
 ## [0.0.13](https://github.com/deepso7/oto/compare/v0.0.12...v0.0.13) - 2026-12-13
 
 ### Fixed
