@@ -2,7 +2,7 @@
 
 A realtime noise-cancelling virtual microphone for macOS and Linux, written in Rust. Any app that can pick a microphone picks "Oto Microphone" and gets a clean voice. Open source and free.
 
-**Status:** signed, notarized macOS releases (12+, Apple silicon and Intel) on [GitHub Releases](https://github.com/deepso7/oto/releases/latest). Linux (`x86_64`, PipeWire ≥ 1.0) is in progress: `.deb`, AppImage and `.tar.gz` packages, no driver and no root ([plan 0005](docs/plans/0005-linux-support.md), [packaging/linux](packaging/linux/README.md)). See [docs/status.md](docs/status.md) and [tryo.to](https://tryo.to).
+**Status:** signed, notarized macOS releases (12+, Apple silicon and Intel) on [GitHub Releases](https://github.com/deepso7/oto/releases/latest). Linux (`x86_64` and `aarch64`, PipeWire ≥ 1.0): an apt repository at `https://tryo.to/apt`, plus `.deb`, AppImage and `.tar.gz` packages, no driver and no root ([plan 0005](docs/plans/0005-linux-support.md), [packaging/linux](packaging/linux/README.md)). See [docs/status.md](docs/status.md) and [tryo.to](https://tryo.to).
 
 ## Try it from source (macOS)
 
