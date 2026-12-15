@@ -19,6 +19,8 @@
 #   OTO_UPDATE_SIGNING_KEY    <key_id>:<base64 seed>[,...] (required for drafts; optional on re-runs)
 #   OTO_UPDATE_VERIFY_PUBKEYS <key_id>:<base64 pub>[,...] (optional; used to verify published releases,
 #                             including historical releases signed by retired keys, without private seeds)
+#   OTO_APT_SIGNING_KEY       ASCII-armored GPG secret key for the apt repository index (required for
+#                             drafts with HAS_LINUX=true; its public key is web/public/apt/oto.gpg)
 #   HOMEBREW_TAP_TOKEN        token that can push to $HOMEBREW_TAP (optional; no tap update without)
 #   HOMEBREW_TAP            owner/name of the tap (default deepso7/homebrew-oto)
 #   GITHUB_REPOSITORY, GH_TOKEN  as set by Actions
@@ -27,7 +29,10 @@
 # and the .tar.gz (each with a .sha256), and update.json lists each AppImage as
 # linux-<arch>-appimage next to macos-universal: the macOS manifest and the per-architecture
 # Linux fragments (update-payload-linux-<arch>.json) are merged with `oto-sign merge-payload`
-# before signing.
+# before signing. It also carries the signed index of the apt repository at https://tryo.to/apt
+# (apt-Release, apt-InRelease, apt-Release.gpg, apt-Packages-<amd64|arm64>), written by
+# scripts/linux/apt-repo.sh from the .debs; tryo.to serves the latest release's copy. Published
+# releases from before the apt repository have none, and are re-verified without it.
 #
 # If the release is still a draft: signs update-payload.json into update.json, uploads all
 # assets, verifies them through the API, publishes (marked latest only if it is the newest
@@ -85,6 +90,7 @@ case "$HAS_LINUX" in
 esac
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
+LOCAL_DIR="$WORK/assets"
 
 sha256() { sha256sum "$1" | cut -d ' ' -f 1; }
 size() { stat -c %s "$1"; }
@@ -108,8 +114,28 @@ IS_DRAFT="$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq .isDraft)"
     die "there is no GitHub release for $TAG"
 echo "$TAG → $SHA, draft: $IS_DRAFT"
 
+# The apt index: built for every draft with Linux packages (a latest release without it would
+# break `apt update` for everyone on tryo.to/apt); re-verified on a published release that has it.
+APT=false
+APT_FILES=(apt-Release apt-InRelease apt-Release.gpg)
+for arch in "${ARCHES[@]}"; do APT_FILES+=("apt-Packages-$(deb_arch "$arch")"); done
+DEBS=()
+for arch in "${ARCHES[@]}"; do DEBS+=("$LOCAL_DIR/$(deb_of "$arch")"); done
+if [ "$HAS_LINUX" = true ]; then
+    if [ "$IS_DRAFT" = true ]; then
+        [ -n "${OTO_APT_SIGNING_KEY:-}" ] || die "OTO_APT_SIGNING_KEY is not set in the release environment"
+        APT=true
+    else
+        NAMES="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name')" ||
+            die "couldn't list the assets of $TAG"
+        # Any index file means the whole index must be there and verify.
+        if grep -q '^apt-' <<< "$NAMES"; then APT=true; fi
+    fi
+fi
+[ "$APT" != true ] || ASSETS+=("${APT_FILES[@]}")
+
 # --- The asset set to check: local files (draft) or freshly downloaded ones (published). ---
-LOCAL="$WORK/assets"
+LOCAL="$LOCAL_DIR"
 mkdir -p "$LOCAL"
 if [ "$IS_DRAFT" = true ]; then
     [ -n "${OTO_UPDATE_SIGNING_KEY:-}" ] ||
@@ -143,6 +169,8 @@ if [ "$IS_DRAFT" = true ]; then
         "$OTO_SIGN" merge-payload "${FRAGMENTS[@]}" --repo "$REPO" \
             --out "$WORK/update-payload-merged.json" > /dev/null
         PAYLOAD="$WORK/update-payload-merged.json"
+        "$ROOT/scripts/linux/apt-repo.sh" build --tag "$TAG" --out "$LOCAL" "${DEBS[@]}" ||
+            die "couldn't build the apt repository index"
     fi
     "$OTO_SIGN" sign --payload "$PAYLOAD" --out "$LOCAL/update.json"
     rm "$LOCAL/update-payload.json"
@@ -204,6 +232,10 @@ if [ "$HAS_LINUX" = true ]; then
             '.platforms[$p].sha256 == $sha and .platforms[$p].size == $size and .platforms[$p].url == $url' \
             "$WORK/manifest.json" > /dev/null || die "update.json's manifest does not describe $APPIMAGE for $TAG"
     done
+fi
+if [ "$APT" = true ]; then
+    "$ROOT/scripts/linux/apt-repo.sh" verify --tag "$TAG" --dir "$LOCAL" "${DEBS[@]}" ||
+        die "the apt repository index does not match the release"
 fi
 # update.json must advertise exactly the Linux updates the release carries (none if macOS-only).
 WANT_LINUX="$(printf '%s\n' "${LINUX_PLATFORMS[@]}" | jq -R . | jq -sc 'map(select(. != "")) | sort')"

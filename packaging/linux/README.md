@@ -50,6 +50,46 @@ It installs `/usr/bin/oto-app`, `/usr/bin/oto`, the desktop entry
 updates itself: Oto tells you when a release is out and you update through your package
 manager or by installing the new `.deb`.
 
+### apt repository (`https://tryo.to/apt`)
+
+From the first release after v0.0.14, `apt` can install and update Oto on Ubuntu 24.04+ and
+Debian 13+ (`amd64` and `arm64`):
+
+```sh
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://tryo.to/apt/oto.gpg | sudo tee /etc/apt/keyrings/oto.gpg > /dev/null
+echo "deb [signed-by=/etc/apt/keyrings/oto.gpg] https://tryo.to/apt stable main" |
+    sudo tee /etc/apt/sources.list.d/oto.list
+sudo apt update && sudo apt install oto
+```
+
+The repository is signed with an Ed25519 key used for nothing else:
+
+| | |
+|---|---|
+| Key | `Oto apt repository (https://tryo.to/apt)` |
+| Fingerprint | `77B3 2592 6328 C902 CADC  313A 18DE AD92 0D2A 3DA0` |
+| Public key | [`web/public/apt/oto.gpg`](../../web/public/apt/oto.gpg), served at `https://tryo.to/apt/oto.gpg` |
+| Secret key | Only in the `release` environment secret `OTO_APT_SIGNING_KEY` (no other copy) |
+
+How it works: every release carries its own signed index as assets (`apt-InRelease`,
+`apt-Release`, `apt-Release.gpg`, `apt-Packages-amd64`, `apt-Packages-arm64`), written by
+`scripts/linux/apt-repo.sh` in the `publish` job of `release.yml`, which refuses to publish a
+release with Linux packages without them. The tryo.to Worker (`web/lib/apt.ts`) serves
+`dists/stable/...` from the assets of the release GitHub calls latest, and redirects
+`pool/vX.Y.Z/oto_X.Y.Z_<arch>.deb` to the `.deb` on GitHub Releases. apt checks every file
+against the key, so neither the Worker nor GitHub is trusted with integrity. Only the latest
+version is offered, and nothing is committed or deployed per release: `apt update` sees a new
+release within about five minutes of it being published. A client that updates in the moment
+the latest release changes can see a `Hash Sum mismatch`; the next `apt update` fixes it.
+
+`scripts/linux/apt-repo.sh verify` re-checks a release's index (signatures, hashes, the `.deb`s
+it lists), and `tree` lays it out for testing with a local HTTP server, as
+`linux-pr-check.yml` does on every PR. To rotate the key: generate a new one and replace
+`web/public/apt/oto.gpg` and the secret together (the `publish` job refuses a key that doesn't
+match the committed one). From the first release signed with it, `apt update` fails for anyone
+holding the old key until they fetch `oto.gpg` again, so say so in that release's notes.
+
 ### AppImage
 
 ```sh

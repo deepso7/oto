@@ -22,8 +22,8 @@
 #                  the three packages
 #   publish        (release environment, one at a time across all tags) re-check the tag and
 #                  draft state, merge the macOS and Linux manifests (has_linux), sign
-#                  update.json, upload and verify every asset, publish (latest only if newest),
-#                  update the Homebrew tap. For an already-published release it uploads nothing,
+#                  update.json and the apt repository index (has_linux), upload and verify
+#                  every asset, publish (latest only if newest), update the Homebrew tap. For an already-published release it uploads nothing,
 #                  re-verifies, and reconciles the tap.
 #
 # Pull requests are checked by macos-pr-check.yml and linux-pr-check.yml (no secrets). Setup
@@ -458,6 +458,15 @@ jobs:
           cargo build --release --locked -p oto-sign
           echo "OTO_SIGN=$PWD/target/release/oto-sign" >> "$GITHUB_ENV"
 
+      # apt-ftparchive and gpgv, for the apt repository index (scripts/linux/apt-repo.sh).
+      - name: Install apt-utils
+        run: |
+          if ! command -v apt-ftparchive > /dev/null || ! command -v gpgv > /dev/null; then
+            sudo apt-get update -q
+            sudo apt-get install -y -q --no-install-recommends apt-utils gpgv
+          fi
+          apt-ftparchive --version | head -n 1
+
       # Only after a build; an already-published release is checked from GitHub itself.
       - name: Download the build
         if: ${{ needs.dmg.result == 'success' }}
@@ -478,6 +487,7 @@ jobs:
       - name: Sign, upload, verify, publish and update the tap
         env:
           OTO_UPDATE_SIGNING_KEY: ${{ secrets.OTO_UPDATE_SIGNING_KEY }}
+          OTO_APT_SIGNING_KEY: ${{ secrets.OTO_APT_SIGNING_KEY }}
           OTO_UPDATE_VERIFY_PUBKEYS: ${{ vars.OTO_UPDATE_VERIFY_PUBKEYS }}
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           HOMEBREW_TAP: ${{ vars.HOMEBREW_TAP || 'deepso7/homebrew-oto' }}

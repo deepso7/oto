@@ -24,6 +24,8 @@ pnpm exec blume validate  # broken links, missing pages
 
 Cloudflare Workers Builds (connected to the GitHub repo) builds and deploys on pushes to `main` (root directory `web`, build command `pnpm build`, deploy command `npx wrangler deploy`). `prebuild` (`scripts/sync-demo-models.mjs`) fetches and SHA-256-verifies both the `.otow` weights (`../MODELS.toml`) and the prebuilt `/demo/wasm/oto-{simd,scalar}.wasm` binaries (`demo-wasm.json`) from [deepso7/oto-models](https://github.com/deepso7/oto-models/releases).
 
+`/apt` is the apt repository ([`packaging/linux/README.md`](../packaging/linux/README.md#apt-repository-httpstrytoapt)): `pages/apt/[...path].astro` renders on demand and returns `lib/apt.ts`'s response, which serves the latest release's signed index and redirects `.deb` downloads to GitHub Releases. Its public key is the static `public/apt/oto.gpg`. It's an `.astro` page rather than an endpoint because Blume only mounts `.astro` files from `pages/`. `tests/apt.test.mjs` covers the routes.
+
 For a manual local deploy (after building WASM and running `pnpm build`):
 
 ```sh
