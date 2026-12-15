@@ -52,7 +52,7 @@ manager or by installing the new `.deb`.
 
 ### apt repository (`https://tryo.to/apt`)
 
-From the first release after v0.0.14, `apt` can install and update Oto on Ubuntu 24.04+ and
+From v0.0.15, `apt` can install and update Oto on Ubuntu 24.04+ and
 Debian 13+ (`amd64` and `arm64`):
 
 ```sh

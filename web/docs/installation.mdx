@@ -1,6 +1,6 @@
 ---
 title: Installation & Setup
-description: Install Oto on macOS (signed DMG) or Linux (.deb, AppImage, tarball), or build it from source, then test your audio.
+description: Install Oto on macOS (signed DMG) or Linux (apt repository, .deb, AppImage, tarball), or build it from source, then test your audio.
 sidebar:
   label: Installation & Setup
   order: 2
@@ -9,7 +9,7 @@ sidebar:
 Oto runs on:
 
 - **macOS 12.0 (Monterey) or newer**, on both Apple Silicon and Intel Macs.
-- **Linux on `x86_64` with PipeWire 1.0 or newer** as the session's audio server: Ubuntu 24.04, Fedora 40, Debian 13 or newer (glibc 2.39+).
+- **Linux on `x86_64` or `aarch64` (ARM64) with PipeWire 1.0 or newer** as the session's audio server: Ubuntu 24.04, Fedora 40, Debian 13 or newer (glibc 2.39+).
 
 Downloads for the latest version are on the [home page](https://tryo.to/#download) and on [GitHub Releases](https://github.com/deepso7/oto/releases/latest), each with a `.sha256` checksum.
 
@@ -39,12 +39,23 @@ macOS only allows virtual input devices through a Core Audio HAL plug-in. Loadin
 
 Oto adds **Oto Microphone** to PipeWire from its own process while it runs and removes it when it quits. There is no driver to install, nothing runs as root, no config file or PipeWire restart, and no microphone-permission step. Apps using PulseAudio (Chrome, Discord, Electron apps) see it through `pipewire-pulse`; Flatpak apps see it like any other microphone.
 
-Pick one of three packages. All contain the same two programs: `oto-app` (the desktop app) and `oto` (the command-line tool).
+Every package contains the same two programs: `oto-app` (the desktop app) and `oto` (the command-line tool). Each comes for `x86_64` and `aarch64`: pick the file for your machine (`uname -m`).
+
+### Debian and Ubuntu: apt repository (recommended)
+
+```bash
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://tryo.to/apt/oto.gpg | sudo tee /etc/apt/keyrings/oto.gpg > /dev/null
+echo "deb [signed-by=/etc/apt/keyrings/oto.gpg] https://tryo.to/apt stable main" | sudo tee /etc/apt/sources.list.d/oto.list
+sudo apt update && sudo apt install oto
+```
+
+New releases then arrive with `sudo apt update && sudo apt upgrade`. The repository is signed with a key used only for it (fingerprint `77B3 2592 6328 C902 CADC 313A 18DE AD92 0D2A 3DA0`), and serves the latest version for `amd64` and `arm64`.
 
 ### Debian and Ubuntu: `.deb`
 
 ```bash
-sudo apt install ./oto_<version>_amd64.deb
+sudo apt install ./oto_<version>_amd64.deb      # or _arm64.deb
 ```
 
 This installs `/usr/bin/oto-app`, `/usr/bin/oto`, the desktop entry and icons, and pulls in `libpipewire-0.3` (1.0 or newer). Launch **Oto** from your app grid. A `.deb` install never updates itself: Oto tells you when a release is out, and you install the new `.deb` (or update through your package manager).
@@ -52,7 +63,7 @@ This installs `/usr/bin/oto-app`, `/usr/bin/oto`, the desktop entry and icons, a
 ### Any distro: AppImage
 
 ```bash
-chmod +x Oto-<version>-linux-x86_64.AppImage
+chmod +x Oto-<version>-linux-x86_64.AppImage    # or -aarch64
 ./Oto-<version>-linux-x86_64.AppImage
 ```
 
@@ -73,7 +84,7 @@ Self-update is off in this mode (Oto only notifies you about new releases), and 
 ### Manual install: `.tar.gz`
 
 ```bash
-tar -xzf oto-<version>-linux-x86_64.tar.gz
+tar -xzf oto-<version>-linux-x86_64.tar.gz      # or -aarch64
 cd oto-<version>-linux-x86_64
 cp -r bin share ~/.local/        # or: sudo cp -r bin share /usr/local/
 ```
@@ -154,7 +165,8 @@ Oto checks for signed releases automatically every 24 hours (or on demand in **S
 | --- | --- |
 | macOS app in **Applications** | Downloads, verifies and swaps itself |
 | Linux AppImage in a private, user-owned directory | Downloads, verifies and swaps itself |
-| Linux `.deb`, tarball, AppImage via `--appimage-extract-and-run` or in a shared directory | Notifies you; update through your package manager or by downloading the new release |
+| Linux from the apt repository | Notifies you; `sudo apt update && sudo apt upgrade` installs it |
+| Linux `.deb` file, tarball, AppImage via `--appimage-extract-and-run` or in a shared directory | Notifies you; update by downloading the new release |
 | Linux, built from source | No update checks |
 
 On Linux, set `OTO_NO_UPDATE_CHECK=1` to turn update checks off entirely.
@@ -181,7 +193,7 @@ To remove Oto completely:
 
 Quit Oto first: if it made **Oto Microphone** your default input, it restores your previous microphone on quit. **Oto Microphone** disappears as soon as Oto stops, and nothing system-wide is left behind.
 
-- **`.deb`:** `sudo apt remove oto`
+- **`.deb` or apt repository:** `sudo apt remove oto`. To drop the repository too: `sudo rm /etc/apt/sources.list.d/oto.list /etc/apt/keyrings/oto.gpg`
 - **AppImage:** delete the `.AppImage` file.
 - **Tarball:** delete the `bin/oto`, `bin/oto-app` and `share/` files you copied.
 
