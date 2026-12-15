@@ -20,7 +20,7 @@ A plan describes one piece of work before it is built. Plans live in [`plans/`](
 | 0003 | [End-to-end app and driver update flow](plans/0003-app-updates.md) | Implemented (pending release key & live E2E) |
 | 0004 | [Oto-1: custom 48 kHz pure-Rust & WASM model (Clean & Isolate)](plans/0004-oto-v1-model-and-wasm.md) | Proposed; Oto-1 and Oto-1 Lite ship in current releases (see [Status](status.md)) |
 | 0005 | [Linux support: PipeWire virtual microphone, desktop app, updater and packaging](plans/0005-linux-support.md) | Proposed (council-reviewed) |
-| 0006 | [Linux wave 2: aarch64 builds, distro channels and Flatpak](plans/0006-linux-wave-2.md) | In progress (Phase 1: aarch64) |
+| 0006 | [Linux wave 2: aarch64 builds, distro channels and Flatpak](plans/0006-linux-wave-2.md) | In progress (aarch64 shipped in v0.0.14; apt repository live from the next release) |
 
 Linux packaging and install notes are in [`packaging/linux/README.md`](../packaging/linux/README.md); macOS release steps in [`packaging/macos/README.md`](../packaging/macos/README.md).
 

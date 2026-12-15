@@ -1,6 +1,6 @@
 # 0006: Linux wave 2 — aarch64 builds, distro channels and Flatpak
 
-**Status:** In progress (Phase 1) · 2026-12-14
+**Status:** In progress (Phase 1 shipped in v0.0.14; Phase 2 built, live from the next release) · 2026-12-15
 
 [← Docs index](../README.md)
 
@@ -46,10 +46,10 @@ As of `v0.0.13`, every release carries `oto_<v>_amd64.deb`, `Oto-<v>-linux-x86_6
 
 ### Phase 2: apt repository on tryo.to
 
-- `scripts/linux/apt-repo.sh`: from the `.deb`s, write `Packages` per architecture, `Release` (hashes, `Architectures: amd64 arm64`, `Suite: stable`, `Valid-Until`), `InRelease` and `Release.gpg`; check them with `apt-ftparchive`/`gpgv` and a throwaway `apt-get update` in a container.
-- `publish-release.sh`: build, sign, upload and verify those files with the other assets (drafts), re-verify them (published).
-- `web/`: the `/apt/dists/*` and `/apt/pool/*` routes, `public/apt/oto.gpg`, and an install page.
-- Release environment secret `OTO_APT_SIGNING_KEY` (created by the maintainer), fingerprint in `packaging/linux/README.md`.
+- `scripts/linux/apt-repo.sh`: from the `.deb`s, write `Packages` per architecture, `Release` (SHA-256 only, `Architectures: amd64 arm64`, `Suite: stable`; no `Valid-Until`, since the index is only re-signed on release), `InRelease` and `Release.gpg`; `verify` and `tree` for checks. Tested with real apt (gpgv on Ubuntu 24.04, sqv on Ubuntu 26.04 and Debian 13), and on every PR by `linux-pr-check.yml`.
+- `publish-release.sh`: build, sign, upload and verify those files with the other assets (drafts; refuses without the key), re-verify them on published releases that have them.
+- `web/`: `pages/apt/[...path].astro` + `lib/apt.ts` (the `/apt/dists/*` and `/apt/pool/*` routes) and `public/apt/oto.gpg`. The public install instructions in `web/docs/installation.mdx` follow once a release carries the index.
+- Release environment secret `OTO_APT_SIGNING_KEY`: Ed25519 key `77B3 2592 6328 C902 CADC 313A 18DE AD92 0D2A 3DA0`, no other copy.
 
 ### Phase 3: AUR, Nix, COPR
 

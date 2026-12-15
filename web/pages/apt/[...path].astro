@@ -1,0 +1,10 @@
+---
+// https://tryo.to/apt: the apt repository (lib/apt.ts). An .astro page rather than an endpoint
+// because Blume mounts only .astro files from pages/; rendered on demand, it returns the
+// Response itself. /apt/oto.gpg is a static file (public/apt/oto.gpg), served before this route.
+import { aptResponse } from "../../lib/apt.ts";
+
+export const prerender = false;
+
+return await aptResponse(Astro.params.path ?? "", Astro.request.method);
+---

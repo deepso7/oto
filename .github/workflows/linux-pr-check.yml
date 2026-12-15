@@ -7,7 +7,8 @@
 #   isolated session crates/oto-engine/tests/pipewire.rs boots itself (required, never skipped);
 # - the pinned, patched type2-runtime (cached; its SHA-256 is checked on every use);
 # - the .tar.gz, .deb and AppImage from scripts/linux/, which refuse bundled system libraries
-#   and binaries needing glibc > 2.39, then the .deb installed with apt and the AppImage run
+#   and binaries needing glibc > 2.39, then the .deb installed with apt (directly, and from a
+#   signed apt repository like tryo.to/apt's, with a throwaway key) and the AppImage run
 #   through FUSE, and the packaged-AppImage updater tests (see "Packaged AppImage tests").
 # Releases themselves: release.yml. The macOS side: macos-pr-check.yml.
 name: Linux PR check
@@ -251,6 +252,35 @@ jobs:
           appstreamcli validate --no-net --explain /usr/share/metainfo/dev.oto.app.metainfo.xml
           sudo apt-get remove -y -q oto
           [ ! -e /usr/bin/oto-app ] || { echo "::error::/usr/bin/oto-app is still there after removal"; exit 1; }
+
+      # The repository release.yml publishes for tryo.to/apt (scripts/linux/apt-repo.sh), here with
+      # this build's .deb and a throwaway key, served over HTTP and installed with apt.
+      - name: Install from a signed apt repository
+        run: |
+          export GNUPGHOME="$RUNNER_TEMP/apt-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --quiet --passphrase '' --quick-gen-key "Oto apt test" ed25519 sign never
+          key="$RUNNER_TEMP/apt-test.gpg"
+          gpg --batch --export > "$key"
+          OTO_APT_SIGNING_KEY="$(gpg --batch --armor --export-secret-keys)" \
+            scripts/linux/apt-repo.sh build --tag "v$OTO_VERSION" --pubkey "$key" --out "$RUNNER_TEMP/apt-index" "$OTO_DEB"
+          scripts/linux/apt-repo.sh tree --tag "v$OTO_VERSION" --pubkey "$key" --dir "$RUNNER_TEMP/apt-index" \
+            --out "$RUNNER_TEMP/apt-tree" "$OTO_DEB"
+          python3 -m http.server 8137 --bind 127.0.0.1 --directory "$RUNNER_TEMP/apt-tree" > "$RUNNER_TEMP/apt-http.log" 2>&1 &
+          sudo install -Dm644 "$key" /etc/apt/keyrings/oto-test.gpg
+          echo "deb [signed-by=/etc/apt/keyrings/oto-test.gpg] http://127.0.0.1:8137 stable main" |
+            sudo tee /etc/apt/sources.list.d/oto-test.list
+          sudo apt-get update -q -o Dir::Etc::SourceList=/dev/null -o Dir::Etc::SourceParts=/etc/apt/sources.list.d
+          apt-cache policy oto
+          sudo apt-get install -y -q --no-install-recommends oto
+          [ "$(dpkg-query -W -f '${Version}' oto)" = "$OTO_VERSION-1" ] ||
+            { echo "::error::apt installed oto $(dpkg-query -W -f '${Version}' oto), not $OTO_VERSION-1"; exit 1; }
+          got="$(/usr/bin/oto --version)"
+          [ "$got" = "oto $OTO_VERSION" ] || { echo "::error::oto --version printed '$got'"; exit 1; }
+          grep -q "GET /pool/v$OTO_VERSION/$(basename "$OTO_DEB")" "$RUNNER_TEMP/apt-http.log" ||
+            { echo "::error::apt did not fetch the .deb from the repository"; exit 1; }
+          sudo apt-get remove -y -q oto
+          sudo rm /etc/apt/sources.list.d/oto-test.list /etc/apt/keyrings/oto-test.gpg
 
       - name: Run the tarball
         run: |
