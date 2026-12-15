@@ -924,7 +924,7 @@ const downloads = [
       gap: 25px 0;
     }
     /* Two per row: the third spec starts a row, so it drops the divider. Written like the
-       `div + div` rule it undoes, so Astro's scoping gives both the same specificity. */
+       `div + div` rule it undoes, so it outranks it under Astro's scoping attributes. */
     .specs div + div:nth-child(odd) {
       padding: 0;
       border: 0;
