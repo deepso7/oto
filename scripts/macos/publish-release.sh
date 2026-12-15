@@ -128,7 +128,8 @@ if [ "$HAS_LINUX" = true ]; then
     else
         NAMES="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name')" ||
             die "couldn't list the assets of $TAG"
-        if grep -qx apt-InRelease <<< "$NAMES"; then APT=true; fi
+        # Any index file means the whole index must be there and verify.
+        if grep -q '^apt-' <<< "$NAMES"; then APT=true; fi
     fi
 fi
 [ "$APT" != true ] || ASSETS+=("${APT_FILES[@]}")

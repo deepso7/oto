@@ -68,6 +68,9 @@ test("anything else is a 404 and never reaches GitHub (no open redirect)", async
     "pool/v0.0.9/Oto-0.0.9-linux-x86_64.AppImage",
     "pool/v0.0.9/../../evil.deb",
     "pool/v0.0.9/oto_0.0.9_amd64.deb/x",
+    "constructor",
+    "__proto__",
+    "toString",
   ]) {
     const res = await aptResponse(path, "GET", gh.fetchImpl);
     assert.equal(res.status, 404, path);

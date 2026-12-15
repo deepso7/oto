@@ -50,17 +50,16 @@ export async function aptResponse(path: string, method: string, fetchImpl: Fetch
     });
   }
 
+  if (!Object.hasOwn(INDEX, path)) return text(404, "not found\n");
   const index = INDEX[path];
-  if (!index) return text(404, "not found\n");
   let tag: string | null;
   let upstream: Response;
   try {
     tag = await latestTag(fetchImpl);
     if (!tag) return text(502, "couldn't find the latest release\n");
-    // A tag's assets never change once published (releases are immutable), so the edge may keep them.
-    upstream = await fetchImpl(`${RELEASES}/download/${tag}/${index.asset}`, {
-      cf: { cacheTtl: 86400, cacheEverything: true },
-    } as RequestInit);
+    // No cache override: GitHub answers with a redirect to a short-lived signed URL, which must
+    // not outlive its signature.
+    upstream = await fetchImpl(`${RELEASES}/download/${tag}/${index.asset}`);
   } catch {
     return text(502, "GitHub is unreachable\n");
   }

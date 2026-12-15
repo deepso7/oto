@@ -57,7 +57,7 @@ env:
   APT_PACKAGES: >-
     libpipewire-0.3-dev libclang-dev libxkbcommon-dev pkg-config
     pipewire pipewire-bin wireplumber pipewire-pulse dbus-x11 dbus-bin
-    squashfs-tools fuse3 desktop-file-utils appstream mold
+    squashfs-tools fuse3 desktop-file-utils appstream mold apt-utils
 
 jobs:
   lint:
