@@ -315,7 +315,7 @@ const downloads = [
                 </li>
               ))}
             </ul>
-            <pre class="term mono">{platform.commands.map((c, i) => (<>{i > 0 && "\n"}<b aria-hidden="true">$ </b>{c}</>))}</pre>
+            <pre class="term mono">{platform.commands.map((c) => <span><b aria-hidden="true">$ </b>{c}{"\n"}</span>)}</pre>
           </article>
         ))}
       </div>
@@ -336,7 +336,7 @@ const downloads = [
           <h2 id="closing-heading">
             Free, local, <span class="heat">yours</span>.
           </h2>
-          <p class="mono">No account · no subscription · no cloud · MIT / Apache-2.0</p>
+          <p class="mono">No account · no subscription · no cloud · <span class="nowrap">MIT / Apache-2.0</span></p>
         </div>
         <div class="closing-ctas">
           <a class="btn" href="#download">
@@ -433,6 +433,7 @@ const downloads = [
       if (leaving.signal.aborted || seq !== refreshSeq) return;
       const liveId = activeId ?? session?.deviceId ?? "";
       const liveLabel = activeLabel ?? session?.deviceLabel ?? "";
+      micWrap.dataset.listed = "";
       if (mics.length === 0 && !session) {
         micWrap.hidden = true;
         return;
@@ -547,7 +548,7 @@ const downloads = [
       play.disabled = sw.disabled = true;
       starting = true;
       micSelect.disabled = true;
-      goLabel.textContent = "Starting…";
+      goLabel.textContent = "Wait…"; // No wider than "Try mic" (the key's data-size); the status says what it waits on.
       status.textContent = "Loading Oto-1 and asking for your mic…";
       let s: LiveSession;
       try {
@@ -759,9 +760,15 @@ const downloads = [
     padding: 1rem 1.1rem;
     font-size: 0.8rem;
     line-height: 1.9;
-    overflow-x: auto;
     color: var(--blume-foreground);
-    white-space: pre;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  /* One command per line; long ones wrap with a hanging indent past the "$ " prompt. */
+  .term > span {
+    display: block;
+    padding-left: 2ch;
+    text-indent: -2ch;
   }
   .term b {
     color: var(--blume-accent);
@@ -1013,6 +1020,7 @@ const downloads = [
     grid-template-columns: repeat(auto-fit, minmax(min(20rem, 100%), 1fr));
     gap: 1rem;
     margin-top: 2.5rem;
+    align-items: start;
   }
   .downloads .card {
     padding: 1.5rem;
@@ -1062,7 +1070,7 @@ const downloads = [
   .file {
     font-size: 0.75rem;
     color: var(--blume-accent);
-    word-break: break-all;
+    overflow-wrap: anywhere;
     text-decoration: none;
   }
   .file:hover {
@@ -1073,8 +1081,10 @@ const downloads = [
     flex-direction: column;
     gap: 0.2rem;
   }
-  .downloads .term {
-    margin-top: auto;
+  @media (max-width: 400px) {
+    .downloads .card {
+      padding: 1.5rem 1rem;
+    }
   }
 
   /* ── Closing ── */
@@ -1098,6 +1108,9 @@ const downloads = [
     margin: 0.75rem 0 0;
     color: var(--dim);
     font-size: 0.78rem;
+  }
+  .nowrap {
+    white-space: nowrap;
   }
   .heat {
     background: var(--oto-heat);

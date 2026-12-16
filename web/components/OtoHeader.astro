@@ -554,8 +554,11 @@ const clickScript = `(()=>{const dr=()=>{const h=document.querySelector("[data-b
     display: block;
     outline: none;
   }
-  /* Custom pages: PageLayout's own header gives way to this one (see the note at the top). */
-  body:has(main [data-oto-header]) > header[data-blume-header] {
+  /* Custom pages: PageLayout's own header gives way to this one (see the note at the top).
+     This CSS only loads on pages that render OtoHeader, and on docs pages the body's header is
+     this one, so no :has(main …): that matched only once <main> was parsed, and Blume's header
+     could paint first and then vanish, shifting the page up. */
+  body > header[data-blume-header]:not([data-oto-header]) {
     display: none;
   }
 </style>
