@@ -99,3 +99,14 @@
   padding: 0.1em 0.35em;
   font-size: 0.88em;
 }
+
+/* Astro sizes Manrope's fallback faces to local("Arial") only, which stock
+   Linux lacks, so the text reflowed when Manrope loaded. Liberation Sans and
+   Arimo share Arial's metrics, so the same overrides fit. The family names
+   carry Astro's hash for the Manrope config; if it changes, these rules
+   match nothing and the old fallback applies. */
+@font-face { font-family: "Manrope-f8cf40e44824ff0b fallback: Arial"; src: local("Arial"), local("Liberation Sans"), local("LiberationSans"), local("Arimo"); font-display: swap; font-weight: 400 600; font-style: normal; size-adjust: 99.4839%; ascent-override: 107.153%; descent-override: 30.1556%; line-gap-override: 0%; }
+@font-face { font-family: "Manrope-f8cf40e44824ff0b fallback: Arial Bold"; src: local("Arial Bold"), local("Liberation Sans Bold"), local("LiberationSans-Bold"), local("Arimo Bold"); font-display: swap; font-weight: 700 800; font-style: normal; size-adjust: 92.3996%; ascent-override: 115.368%; descent-override: 32.4677%; line-gap-override: 0%; }
+
+/* Flags in docs tables (`--no-denoise`) stay whole; the table scrolls instead. */
+td code { white-space: nowrap; }

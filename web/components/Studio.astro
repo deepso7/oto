@@ -20,14 +20,14 @@
     <div class="player">
       <button id="spec-play" class="key" type="button">
         <span aria-hidden="true">▶</span>
-        <span id="spec-play-label">Play sample</span>
+        <span class="label" data-size="Play sample"><span id="spec-play-label">Play sample</span></span>
       </button>
       <button id="spec-go" class="key" type="button">
         <svg width="16" viewBox="0 0 20 24" stroke="currentColor" stroke-width="2" fill="none" aria-hidden="true">
           <rect x="6" y="2" width="8" height="13" rx="4"></rect>
           <path d="M3 11a7 7 0 0 0 14 0M10 18v5"></path>
         </svg>
-        <span id="spec-go-label">Try mic</span>
+        <span class="label" data-size="Try mic"><span id="spec-go-label">Try mic</span></span>
       </button>
       <button id="spec-switch" type="button" role="switch" aria-checked="false" aria-label="Noise cancellation">
         <span id="spec-state">Oto off</span>
@@ -37,6 +37,33 @@
     <label id="spec-mic-wrap" hidden>
       Input <select id="spec-mic" aria-label="Input microphone"></select>
     </label>
+    <script is:inline>
+      // Show the Input row from the first paint when the mic is already allowed, so the card doesn't
+      // grow (and push the page down) once the page script lists the mics. After that listing
+      // (data-listed) the page script owns the row. The permission query is async, so remember its
+      // answer for the next load.
+      (() => {
+        const wrap = document.getElementById("spec-mic-wrap");
+        const key = "oto-mic-granted";
+        const show = (granted) => {
+          try {
+            granted ? localStorage.setItem(key, "1") : localStorage.removeItem(key);
+          } catch {}
+          // Once the page script has listed the mics (data-listed), it owns the row.
+          if (granted && !("listed" in wrap.dataset)) wrap.hidden = false;
+        };
+        try {
+          if (localStorage.getItem(key)) wrap.hidden = false;
+        } catch {}
+        navigator.permissions
+          ?.query({ name: "microphone" })
+          .then((p) => {
+            show(p.state === "granted");
+            p.onchange = () => show(p.state === "granted");
+          })
+          .catch(() => {});
+      })();
+    </script>
   </div>
   <p id="spec-status" role="status">
     Play the sample, or put on headphones and try your mic.
@@ -54,7 +81,9 @@
     background: linear-gradient(140deg, #f7f7f5, #d4d4cf 65%, #e2e1dc);
     border: 1px solid #bbbcb6;
     border-radius: 24px;
-    padding: 5% 5% 7%;
+    /* The bottom padding holds the screws, centred in it (cqw: the .instrument container). */
+    --foot: max(5cqw, 26px);
+    padding: 5% 5% var(--foot);
     box-shadow:
       inset 0 3px 3px white,
       inset 0 -2px 2px #0002,
@@ -67,7 +96,7 @@
   .rack:after {
     content: "";
     position: absolute;
-    bottom: 4%;
+    bottom: calc(var(--foot) / 2 - 5px);
     left: 3%;
     width: 9px;
     height: 9px;
@@ -172,8 +201,24 @@
   button:enabled:hover {
     filter: brightness(1.06);
   }
-  #spec-play span:first-child {
+  /* Sized to the widest label it shows (data-size), so the keys keep their width as labels change. */
+  .label {
+    display: inline-grid;
+    justify-items: center;
+  }
+  .label > *,
+  .label:after {
+    grid-area: 1 / 1;
+  }
+  .label:after {
+    content: attr(data-size);
+    visibility: hidden;
+  }
+  #spec-play > span:first-child {
     color: var(--blume-accent);
+    /* ▶ and ■ differ in width. */
+    width: 1em;
+    text-align: center;
   }
   #spec-switch {
     margin-left: auto;
@@ -225,7 +270,9 @@
     font-size: 13px;
     opacity: 0.8;
     text-align: center;
-    min-height: 1.5em;
+    line-height: 1.5;
+    /* Two lines, so a longer message doesn't push the page down. */
+    min-height: 3em;
   }
   :root[data-theme="dark"] .rack {
     background: linear-gradient(145deg, #535452, #333432 70%, #3a3a39);
@@ -288,7 +335,7 @@
       font-size: 18px;
     }
     .rack {
-      padding: 4% 4% 8%;
+      padding: 4% 4% var(--foot);
     }
     #spec-status {
       font-size: 12px;
@@ -296,7 +343,7 @@
   }
   @container (max-width:350px) {
     .key svg,
-    #spec-play span:first-child {
+    #spec-play > span:first-child {
       display: none;
     }
     .key {

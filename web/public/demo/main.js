@@ -362,11 +362,18 @@ function cleanupSession(s) {
   }
 }
 
+function statsText(d, gate) {
+  return `AudioWorklet paced: hops ${d.hops}, slow ${d.slow}, mean ${f(d.meanMs)} ms, p50 ${f(d.p50Ms)}, p95 ${f(d.p95Ms)}, p99 ${f(d.p99Ms)}, max(1 s) ${f(d.maxMs)} ms [${d.timer}] | gate(p99<=2.0 ms): ${gate} | p_target ${d.pTarget.toFixed(2)}, ${d.bypass ? "BYPASS" : "model on"}, voice ${PRESET_NAMES[d.voicePreset]}`;
+}
+
 async function startLive() {
   if (live || pending) return;
   const gen = ++liveGen;
   const session = { gen, stream: null, ctx: null, node: null, src: null, cancel: null };
   pending = session;
+  // Fill the stats line now, in the click, so the first worklet report doesn't push the log down.
+  const stats = $("stats");
+  if (stats) stats.textContent = statsText({ hops: 0, slow: 0, meanMs: 0, p50Ms: 0, p95Ms: 0, p99Ms: 0, maxMs: 0, timer: "Date.now (1 ms steps)", pTarget: 0, bypass: $("bypass").checked, voicePreset: voicePreset() }, "N/A");
   try {
     const name = buildName();
     const snap = snapshotModel();
@@ -407,7 +414,7 @@ async function startLive() {
       if (d.type === "stats") {
         const gate = rateBypass ? "N/A (rate)" : initError || d.overloaded || (d.hops > 0 && d.p99Ms > 2.0) ? "FAIL" : (!initReady || d.hops === 0 ? "N/A" : "PASS");
         const stats = $("stats");
-        if (stats) stats.textContent = `AudioWorklet paced: hops ${d.hops}, slow ${d.slow}, mean ${f(d.meanMs)} ms, p50 ${f(d.p50Ms)}, p95 ${f(d.p95Ms)}, p99 ${f(d.p99Ms)}, max(1 s) ${f(d.maxMs)} ms [${d.timer}] | gate(p99<=2.0 ms): ${gate} | p_target ${d.pTarget.toFixed(2)}, ${d.bypass ? "BYPASS" : "model on"}, voice ${PRESET_NAMES[d.voicePreset]}`;
+        if (stats) stats.textContent = statsText(d, gate);
       }
     };
     const src = session.ctx.createMediaStreamSource(session.stream);
