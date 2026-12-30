@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.17](https://github.com/deepso7/oto/compare/v0.0.16...v0.0.17) - 2026-12-30
+
+### Added
+
+- *(app)* download updates automatically and restart after five idle minutes ([#67](https://github.com/deepso7/oto/pull/67))
+
 ## [0.0.16](https://github.com/deepso7/oto/compare/v0.0.15...v0.0.16) - 2026-12-30
 
 ### Added
