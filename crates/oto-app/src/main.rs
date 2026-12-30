@@ -189,7 +189,11 @@ fn active(s: &mut State) {
     s.on_event(oto_engine::Event::ClientsActive(true));
     s.on_event(oto_engine::Event::Load(0.042));
     s.set_running(Some((oto_engine::model_for(Tier::Standard), 56.0)));
-    s.meter.show(-14.0, -21.0);
+    for i in 0..meter::COLUMNS {
+        let voice = -48.0 + 38.0 * (i as f32 * 0.17).sin().abs() * (i as f32 * 2.1).cos().abs();
+        s.meter
+            .sample(voice.max(-30.0 + (i as f32).sin() * 5.0), voice);
+    }
 }
 
 /// A first launch: no driver, never asked for the microphone.
@@ -270,11 +274,8 @@ const SCENES: &[Scene] = &[
     ("main-mic-restricted", |s| s.mic = Mic::Restricted),
     ("engine-failed", |s| s.engine_failed("no audio hardware")),
     ("engine-starting", |s| s.engine = EngineState::Starting),
-    ("device-picker", |s| {
-        s.page = Page::Settings;
-        s.settings_tab = SettingsTab::Audio;
-        s.open = Some(Open::Device);
-    }),
+    ("device-picker", |s| s.open = Some(Open::Device)),
+    ("strength-picker", |s| s.open = Some(Open::Strength)),
     ("settings", |s| {
         s.page = Page::Settings;
         s.settings_tab = SettingsTab::Audio;
@@ -1168,35 +1169,21 @@ fn on_reopen(s: &mut State, _has_visible_windows: bool, _tx: &mut Tx) -> bool {
     true
 }
 
-#[cfg(target_os = "macos")]
-fn window_options() -> rune::ConfiguredWindowOptions {
-    rune::WindowOptions {
-        borderless: true,
-        transparent: true,
-        always_on_top: true,
-        resizable: false,
-        min_size: Some((0.0, 0.0)),
-        ..Default::default()
-    }
-    .macos(
-        rune::MacWindowOptions::default()
-            .nonactivating_panel(true)
-            .corner_radius(view::RADIUS)
-            .shadow(true),
-    )
-}
-
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn window_options() -> rune::WindowOptions {
-    // One configuration for both the tray popover and the fallback window: Rune fixes window
-    // options when the app starts, and Oto switches between the two as tray hosts come and go.
-    rune::WindowOptions {
-        borderless: true,
-        transparent: true,
-        resizable: false,
-        min_size: Some((0.0, 0.0)),
-        ..Default::default()
-    }
+    // Linux uses the same window for the tray popover and fallback as tray hosts come and go.
+    let options = rune::WindowOptions::default()
+        .borderless(true)
+        .transparent(true)
+        .resizable(false)
+        .min_size((0.0, 0.0));
+    #[cfg(target_os = "macos")]
+    let options = options.always_on_top(true).macos(|mac| {
+        mac.nonactivating_panel(true)
+            .corner_radius(view::RADIUS)
+            .shadow(true)
+    });
+    options
 }
 
 /// How this process starts once [`dispatch_cli`] returns.
@@ -1317,9 +1304,9 @@ fn main() {
         .on_quit(|s, _| s.shutdown());
     #[cfg(target_os = "macos")]
     {
-        app = app.accessory().configured_options(window_options());
+        app = app.accessory();
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         app = app.window_options(window_options());
     }

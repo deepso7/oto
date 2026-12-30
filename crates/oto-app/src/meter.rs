@@ -1,5 +1,5 @@
 //! The raw-vs-cleaned level meter. A metering thread polls the engine's lock-free [`Levels`] at
-//! 60 Hz and publishes bar rects through Rune `Live` values, which redraw without re-running the
+//! 30 Hz for history or 60 Hz for monitoring and publishes bar rects through Rune `Live` values, which redraw without re-running the
 //! view. It never touches the audio callback, and sleeps while nothing would show.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,9 +17,29 @@ pub const FLOOR_DB: f32 = -60.0;
 /// How fast a falling bar drops, in dB per second (attack is instant).
 pub const RELEASE_DB_PER_S: f32 = 30.0;
 
+/// Two seconds of levels at 30 samples per second. Each column is centered on the baseline.
+pub const COLUMNS: usize = 60;
+pub const WAVE_H: f32 = 40.0;
+pub type Wave = [Live<[f32; 4]>; COLUMNS];
+
+fn column(i: usize, db: f32) -> [f32; 4] {
+    let h = (fraction(db).powi(2) * WAVE_H).round().max(3.0);
+    [i as f32 * 4.0, (WAVE_H - h) / 2.0, 2.5, h]
+}
+
+fn advance(wave: &Wave, db: f32) {
+    for (i, pair) in wave.windows(2).enumerate() {
+        let [_, y, w, h] = pair[1].get();
+        pair[0].set([i as f32 * 4.0, y, w, h]);
+    }
+    wave[COLUMNS - 1].set(column(COLUMNS - 1, db));
+}
+
 /// The meter's live bar rects plus whether anything is worth metering right now.
 #[derive(Clone)]
 pub struct Meter {
+    /// Only the main view needs history. The monitor uses instantaneous bars.
+    pub history: Option<Arc<[Wave; 2]>>,
     pub raw: Live<[f32; 4]>,
     pub clean: Live<[f32; 4]>,
     /// Set by the UI: on while Oto is enabled and an app records from Oto Microphone. The engine
@@ -30,6 +50,7 @@ pub struct Meter {
 impl Default for Meter {
     fn default() -> Self {
         Meter {
+            history: None,
             raw: Live::new(rect(0.0)),
             clean: Live::new(rect(0.0)),
             active: Arc::new(AtomicBool::new(false)),
@@ -38,6 +59,32 @@ impl Default for Meter {
 }
 
 impl Meter {
+    pub fn with_history() -> Self {
+        let wave = || std::array::from_fn(|i| Live::new(column(i, FLOOR_DB)));
+        Self {
+            history: Some(Arc::new([wave(), wave()])),
+            ..Self::default()
+        }
+    }
+
+    fn clear(&self) {
+        self.show(FLOOR_DB, FLOOR_DB);
+        if let Some(pair) = &self.history {
+            for wave in &**pair {
+                for (i, bar) in wave.iter().enumerate() {
+                    bar.set(column(i, FLOOR_DB));
+                }
+            }
+        }
+    }
+
+    pub fn sample(&self, raw: f32, clean: f32) {
+        if let Some(pair) = &self.history {
+            advance(&pair[0], raw);
+            advance(&pair[1], clean);
+        }
+    }
+
     /// Shows fixed levels (snapshots, tests).
     pub fn show(&self, raw_db: f32, clean_db: f32) {
         self.raw.set(rect(fraction(raw_db)));
@@ -82,18 +129,24 @@ pub fn spawn(levels: Weak<Levels>, meter: Meter, visible: impl Fn() -> bool + Se
     let _ = std::thread::Builder::new()
         .name("oto-meter".into())
         .spawn(move || {
-            const FRAME: Duration = Duration::from_micros(16_667);
+            let frame = Duration::from_micros(if meter.history.is_some() {
+                33_333
+            } else {
+                16_667
+            });
             let (mut raw, mut clean) = (FLOOR_DB, FLOOR_DB);
             let mut last = Instant::now();
+            let mut sampling = false;
             loop {
                 let Some(levels) = levels.upgrade() else {
-                    meter.show(FLOOR_DB, FLOOR_DB);
+                    meter.clear();
                     return;
                 };
                 if !meter.active.load(Ordering::Relaxed) || !visible() {
-                    if raw > FLOOR_DB || clean > FLOOR_DB {
+                    if sampling {
+                        sampling = false;
                         (raw, clean) = (FLOOR_DB, FLOOR_DB);
-                        meter.show(FLOOR_DB, FLOOR_DB);
+                        meter.clear();
                     }
                     std::thread::sleep(Duration::from_millis(200));
                     last = Instant::now();
@@ -102,10 +155,17 @@ pub fn spawn(levels: Weak<Levels>, meter: Meter, visible: impl Fn() -> bool + Se
                 let now = Instant::now();
                 let dt = now.duration_since(last).as_secs_f32();
                 last = now;
-                raw = ballistics(raw, levels.raw(), dt);
-                clean = ballistics(clean, levels.clean(), dt);
-                meter.show(raw, clean);
-                std::thread::sleep(FRAME.saturating_sub(now.elapsed()));
+                let input = levels.raw();
+                let output = levels.clean();
+                if meter.history.is_some() {
+                    meter.sample(input, output);
+                } else {
+                    raw = ballistics(raw, input, dt);
+                    clean = ballistics(clean, output, dt);
+                    meter.show(raw, clean);
+                }
+                sampling = true;
+                std::thread::sleep(frame.saturating_sub(now.elapsed()));
             }
         });
 }
@@ -113,6 +173,23 @@ pub fn spawn(levels: Weak<Levels>, meter: Meter, visible: impl Fn() -> bool + Se
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waveforms_scroll_independently_and_clear_between_calls() {
+        let meter = Meter::with_history();
+        let waves = meter.history.as_ref().unwrap();
+        meter.sample(0.0, FLOOR_DB);
+        meter.sample(FLOOR_DB, -12.0);
+        assert_eq!(waves[0][COLUMNS - 2].get(), column(COLUMNS - 2, 0.0));
+        assert_eq!(waves[1][COLUMNS - 2].get(), column(COLUMNS - 2, FLOOR_DB));
+        assert_eq!(waves[1][COLUMNS - 1].get(), column(COLUMNS - 1, -12.0));
+        meter.clear();
+        for wave in &**waves {
+            for (i, bar) in wave.iter().enumerate() {
+                assert_eq!(bar.get(), column(i, FLOOR_DB));
+            }
+        }
+    }
 
     #[test]
     fn maps_db_to_share() {

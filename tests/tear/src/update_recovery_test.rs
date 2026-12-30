@@ -981,6 +981,7 @@ impl Test for UpdateRecoveryTest {
             services: None,
             hosts: vec!["updater".to_owned()],
             concurrency: None,
+            cover: None,
             allow_pending: None,
             processes: None,
         }

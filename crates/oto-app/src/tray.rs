@@ -1,6 +1,6 @@
 //! The menu-bar status item. On macOS it's `tray-icon`'s `NSStatusItem`, made on Rune's main
-//! thread from an `AppHandle::update` once the event loop runs (Rune's own `Tray` has no macOS
-//! backend yet). A left click toggles the popover under the item; a right click opens the menu:
+//! thread from an `AppHandle::update` once the event loop runs. A left click toggles
+//! the popover under the item and a right click opens the menu:
 //! the switch, Open Oto, Check for Updates (or Update to vX.Y.Z), Quit.
 //!
 //! On Linux it's Rune's StatusNotifierItem, shown only once a tray host is known to display it
@@ -196,6 +196,8 @@ pub use mac::Tray;
 
 #[cfg(target_os = "macos")]
 mod mac {
+    use std::sync::Arc;
+
     use objc2::MainThreadMarker;
     use objc2_app_kit::NSScreen;
     use rune::AppHandle;
@@ -245,7 +247,7 @@ mod mac {
                 .map_err(|e| e.to_string())?;
 
             let menu_h = h.clone();
-            MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+            MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
                 let h = menu_h.clone();
                 match e.id().as_ref() {
                     "toggle" => h.update(|s, _| s.toggle()),
@@ -263,7 +265,7 @@ mod mac {
                     }),
                     _ => {}
                 }
-            }));
+            })));
             TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
                 if let TrayIconEvent::Click {
                     button: MouseButton::Left,
@@ -394,7 +396,7 @@ pub mod linux {
             self.inner.set_menu(menu(m.0, m.1.as_deref()));
         }
 
-        /// Wayland doesn't let apps place windows, and Rune's tray has no item position.
+        /// Wayland doesn't let apps place windows, and Linux trays have no item position.
         pub fn popover_origin(&self, _: (f32, f32)) -> Option<(f32, f32)> {
             None
         }

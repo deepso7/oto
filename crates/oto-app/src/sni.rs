@@ -1,6 +1,6 @@
 //! The StatusNotifierItem side of the Linux tray: is there a tray host to show an item, and did
-//! the item Oto just made reach it? Rune's `Tray::new` registers its item asynchronously and
-//! drops registration errors, so Oto checks for itself, over its own session-bus connection.
+//! the item Oto just made reach it? Rune's `Tray::new` registers its item asynchronously, so
+//! Oto verifies the specific item over its own session-bus connection.
 //!
 //! Every wait here subscribes first and probes second, so a host or item that appears between
 //! the two is never missed.

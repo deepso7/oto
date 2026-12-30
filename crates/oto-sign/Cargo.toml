@@ -14,7 +14,7 @@ name = "oto-sign"
 path = "src/main.rs"
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 # Default features are `fast` + `zeroize`: no RNG, no batch verification, no PKCS#8/PEM.
 ed25519-dalek = "3"
 # Only for `keygen`.

@@ -787,6 +787,7 @@ impl Test for ControlTest {
             services: None,
             hosts: vec!["ctl".to_owned()],
             concurrency: None,
+            cover: None,
             allow_pending: None,
             processes: None,
         }

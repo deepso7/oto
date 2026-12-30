@@ -75,7 +75,7 @@ pub const STRENGTHS: [(Strength, &str); 3] = [
     (Strength::Balanced, "Balanced"),
     (Strength::Strong, "Strong"),
 ];
-/// The Voice Enhancer's presets, in the order the main page offers them.
+/// The Voice Enhancer's presets in Audio settings.
 pub const VOICE_PRESETS: [VoicePreset; 4] = VoicePreset::ALL;
 /// The Noise Cancellation model picker's rows (Settings), in the order offered. Only tiers in
 /// [`State::tiers`] show. [`Tier::Isolate`] is a mode, not one of these. Labels come from
@@ -345,6 +345,8 @@ pub fn update_check_due(prefs: &Prefs, mode: &InstallMode, now: u64) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Open {
     Device,
+    Strength,
+    Voice,
     Model,
 }
 
@@ -639,7 +641,7 @@ impl State {
             page: Page::Main,
             settings_tab: SettingsTab::Audio,
             open: None,
-            meter: Meter::default(),
+            meter: Meter::with_history(),
             link: Link::None,
             hooks: Hooks::NONE,
             tray: None,
@@ -999,7 +1001,7 @@ impl State {
             .map_or_else(|| opts[0].1.clone(), |(_, l)| l.clone())
     }
 
-    /// A concise microphone name for the main toggle's footer: prefers the engine's resolved
+    /// The closed microphone picker's label: prefer the engine's resolved
     /// physical input so it stays accurate when Oto is the system default or a saved device is
     /// unplugged, while [`Self::device_label`] keeps showing the saved preference in the picker.
     pub fn device_short_label(&self) -> String {
@@ -1911,6 +1913,9 @@ impl State {
                 "Starting\u{2026}".into()
             };
         }
+        if self.caps.needs_driver_install && self.driver_ui() == DriverUiState::Incompatible {
+            return "Audio driver needs an update".into();
+        }
         if self.caps.needs_mic_permission && self.mic.blocked() {
             return "No microphone access".into();
         }
@@ -2186,7 +2191,7 @@ mod tests {
     }
 
     #[test]
-    fn footer_uses_resolved_active_device_while_picker_keeps_saved_preference() {
+    fn closed_picker_shows_active_device_while_menu_keeps_saved_preference() {
         let mut s = state();
         // When Oto Microphone is the system default, no physical device has `is_default == true`,
         // but the engine reports its resolved physical input.
@@ -2197,8 +2202,8 @@ mod tests {
         assert_eq!(s.device_short_label(), "MacBook Pro Microphone");
         assert_eq!(s.device_label(), SYSTEM_DEFAULT);
 
-        // When a picked USB mic is unplugged, the picker keeps showing "(not connected)" while
-        // the footer shows the fallback physical mic Oto actually captures from.
+        // An unplugged choice stays in the menu as "(not connected)" while the
+        // trigger shows the fallback physical mic Oto actually captures from.
         s.choose_device("USB Mic");
         s.devices.retain(|d| d.id != "b");
         s.set_active_device(Some("a".into()));

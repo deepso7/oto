@@ -528,6 +528,7 @@ impl Test for GraphTest {
             services: None,
             hosts: vec!["graph".to_owned()],
             concurrency: None,
+            cover: None,
             allow_pending: None,
             processes: None,
         }
