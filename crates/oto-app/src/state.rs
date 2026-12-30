@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, SyncSender};
+use std::time::{Duration, Instant};
 
 use oto_engine::dsp::Model;
 use oto_engine::{
@@ -575,6 +576,9 @@ pub struct State {
     /// The revision of the driver on disk; `None` when there is none.
     pub on_disk_version: Option<u32>,
     pub update: UpdateState,
+    /// Only a background download arms a restart. Manual downloads stay manual.
+    auto_idle_since: Option<Instant>,
+    background_offer: bool,
     /// How this copy can update itself; classified off the UI thread once the engine started.
     pub install_mode: InstallMode,
     /// The current update operation's generation; results of others are dropped.
@@ -663,6 +667,8 @@ impl State {
             },
             on_disk_version: driver_installed.then_some(BUNDLED_DRIVER_VERSION),
             update: UpdateState::Idle,
+            auto_idle_since: None,
+            background_offer: false,
             install_mode: InstallMode::Unsupported(UnsupportedReason::DevBuild),
             update_gen: 0,
             update_cancel: None,
@@ -1063,6 +1069,7 @@ impl State {
         match e {
             Event::ClientsActive(on) => {
                 self.clients_active = on;
+                self.reset_update_idle();
                 if on {
                     // A call: the test must not hold the mic or the speakers.
                     self.stop_hear_test();
@@ -1372,6 +1379,7 @@ impl State {
     /// Stops live monitoring or cancels startup; back to idle.
     pub fn stop_hear_test(&mut self) {
         if let Some(job) = self.hear_job.take() {
+            self.reset_update_idle();
             job.store(true, Ordering::Release);
         }
         if matches!(
@@ -1614,6 +1622,9 @@ impl State {
     }
 
     fn set_update(&mut self, u: UpdateState) {
+        if !u.downloading() && !matches!(u, UpdateState::Ready(_) | UpdateState::Applying) {
+            self.auto_idle_since = None;
+        }
         self.update = u;
         let label = self.update_label();
         if let Some(t) = &self.tray {
@@ -1635,7 +1646,7 @@ impl State {
     }
 
     /// Checks for an update. A manual check reports every result and offers a skipped version
-    /// again; a background one only ever shows an offer, and never opens the popover.
+    /// again; a background one may download automatically and never opens the popover.
     pub fn check_for_updates(&mut self, manual: bool) {
         if self.candidate_pending {
             return;
@@ -1707,7 +1718,21 @@ impl State {
             // Offline, a captive portal, a server hiccup: the next check will do.
             Err(_) => UpdateState::Idle,
         };
+        self.background_offer = !manual && matches!(next, UpdateState::Available(_));
         self.set_update(next);
+        self.maybe_download_offer();
+    }
+
+    fn maybe_download_offer(&mut self) {
+        if self.background_offer
+            && self.prefs.check_for_updates
+            && self.prefs.auto_install
+            && matches!(self.install_mode, InstallMode::SelfUpdatable { .. })
+            && matches!(self.update, UpdateState::Available(_))
+        {
+            self.start_update();
+            self.auto_idle_since = Some(Instant::now());
+        }
     }
 
     /// The offer's primary button: download and verify (when this copy can update itself), or
@@ -1780,6 +1805,7 @@ impl State {
             Err(e) => UpdateState::Failed(e),
         };
         self.set_update(next);
+        self.reset_update_idle();
     }
 
     /// Stops a download (back to the offer) or a check (back to idle).
@@ -1825,7 +1851,45 @@ impl State {
     pub fn set_check_for_updates(&mut self, on: bool) {
         if self.prefs.check_for_updates != on {
             self.prefs.check_for_updates = on;
+            self.update_policy_changed();
             self.save();
+        }
+    }
+
+    pub fn set_auto_install(&mut self, on: bool) {
+        self.prefs.auto_install = on;
+        self.update_policy_changed();
+        self.save();
+    }
+
+    fn update_policy_changed(&mut self) {
+        if self.prefs.check_for_updates && self.prefs.auto_install {
+            self.maybe_download_offer();
+        } else if self.update != UpdateState::Applying && self.auto_idle_since.take().is_some() {
+            self.cancel_update();
+        }
+    }
+
+    fn reset_update_idle(&mut self) {
+        if let Some(since) = &mut self.auto_idle_since {
+            *since = Instant::now();
+        }
+    }
+
+    pub fn auto_restart_pending(&self) -> bool {
+        self.auto_idle_since.is_some() && matches!(self.update, UpdateState::Ready(_))
+    }
+
+    pub fn maybe_auto_restart(&mut self, now: Instant) {
+        if self.auto_restart_pending()
+            && self.hear_job.is_none()
+            && !self.onboarding()
+            && matches!(self.engine, EngineState::Running)
+            && self
+                .auto_idle_since
+                .is_some_and(|since| now.duration_since(since) >= Duration::from_secs(300))
+        {
+            self.begin_restart();
         }
     }
 
@@ -1846,6 +1910,13 @@ impl State {
 
     /// **Restart to Update**: stages the verified update and hands over to the helper.
     pub fn restart_to_update(&mut self) {
+        if self.apply_blocked().is_none() && matches!(self.update, UpdateState::Ready(_)) {
+            self.auto_idle_since = None;
+            self.begin_restart();
+        }
+    }
+
+    fn begin_restart(&mut self) {
         if self.apply_blocked().is_some() {
             return;
         }
@@ -1868,6 +1939,20 @@ impl State {
         if !self.is_update_job(generation) || self.update != UpdateState::Applying {
             return;
         }
+        if let Some(since) = self.auto_idle_since {
+            if !self.prefs.check_for_updates || !self.prefs.auto_install {
+                return;
+            }
+            // A short call may already have ended while the helper was staging.
+            if since.elapsed() < Duration::from_secs(300) || self.hear_job.is_some() {
+                let _ = ack.send(Err(UPDATE_IN_CALL.into()));
+                return;
+            }
+        }
+        if let Some(reason) = self.apply_blocked() {
+            let _ = ack.send(Err(reason.into()));
+            return;
+        }
         self.stop_hear_test();
         self.shutdown_sent = true;
         if !self.link.send(Request::CommitShutdown(ack)) {
@@ -1885,6 +1970,18 @@ impl State {
         self.shutdown_sent = false;
         if restart_engine {
             self.start_engine();
+        }
+        if self.auto_idle_since.is_some() && !restart_engine {
+            if !self.prefs.check_for_updates || !self.prefs.auto_install {
+                self.set_update(UpdateState::Idle);
+                return;
+            }
+            if msg == UPDATE_IN_CALL {
+                // Preparing consumed the cached copy. Fetch a fresh signed offer.
+                self.set_update(UpdateState::Idle);
+                self.check_for_updates(false);
+                return;
+            }
         }
         self.set_update(UpdateState::Failed(msg));
     }
@@ -3103,6 +3200,90 @@ mod tests {
 
     fn shutdowns(s: &State) -> usize {
         sent(s).iter().filter(|c| **c == Command::Shutdown).count()
+    }
+
+    fn background_download() -> State {
+        let mut s = updatable();
+        s.engine = EngineState::Running;
+        s.prefs.onboarded = true;
+        s.set_auto_install(true);
+        s.maybe_check_for_updates();
+        s.update_checked(
+            s.update_generation(),
+            Ok(CheckOutcome::Available(info("9.0.0"))),
+        );
+        assert!(s.update.downloading());
+        s
+    }
+
+    #[test]
+    fn automatic_restart_waits_for_five_uninterrupted_idle_minutes() {
+        let mut s = background_download();
+        s.update_downloaded(s.update_generation(), Ok(staged("9.0.0")));
+        s.auto_idle_since = Some(Instant::now() - Duration::from_secs(600));
+        s.on_event(Event::ClientsActive(true));
+        s.maybe_auto_restart(Instant::now() + Duration::from_secs(600));
+        assert!(s.auto_restart_pending());
+        s.on_event(Event::ClientsActive(false));
+        let idle = s.auto_idle_since.unwrap();
+        s.maybe_auto_restart(idle + Duration::from_secs(299));
+        assert!(s.auto_restart_pending());
+        s.maybe_auto_restart(idle + Duration::from_secs(300));
+        assert_eq!(s.update, UpdateState::Applying);
+    }
+
+    #[test]
+    fn opting_out_cancels_background_downloads_and_disarms_ready_updates() {
+        let mut s = background_download();
+        let generation = s.update_generation();
+        s.set_auto_install(false);
+        s.update_downloaded(generation, Ok(staged("9.0.0")));
+        assert!(matches!(s.update, UpdateState::Available(_)));
+
+        let mut s = background_download();
+        s.update_downloaded(s.update_generation(), Ok(staged("9.0.0")));
+        s.set_check_for_updates(false);
+        s.maybe_auto_restart(Instant::now() + Duration::from_secs(600));
+        assert!(matches!(s.update, UpdateState::Ready(_)));
+        assert!(!s.auto_restart_pending());
+    }
+
+    #[test]
+    fn opt_in_picks_up_background_offers_and_staging_respects_audio_and_opt_out() {
+        for opt_out in [false, true] {
+            let mut s = updatable();
+            s.maybe_check_for_updates();
+            s.update_checked(
+                s.update_generation(),
+                Ok(CheckOutcome::Available(info("9.0.0"))),
+            );
+            s.set_auto_install(true);
+            assert!(s.update.downloading());
+            s.update_downloaded(s.update_generation(), Ok(staged("9.0.0")));
+            s.auto_idle_since = Some(Instant::now() - Duration::from_secs(301));
+            s.begin_restart();
+            if opt_out {
+                s.set_auto_install(false);
+            } else {
+                s.on_event(Event::ClientsActive(true));
+            }
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            s.commit_shutdown(s.update_generation(), tx);
+            assert!(!s.shutdown_sent);
+            let msg = rx
+                .try_recv()
+                .unwrap_or(Err("Cancelled".into()))
+                .unwrap_err();
+            s.update_apply_failed(s.update_generation(), msg, false);
+            assert_eq!(
+                s.update,
+                if opt_out {
+                    UpdateState::Idle
+                } else {
+                    UpdateState::Checking { manual: false }
+                }
+            );
+        }
     }
 
     #[test]
