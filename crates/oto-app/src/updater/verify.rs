@@ -214,8 +214,7 @@ pub struct StagedUpdate {
     pub info: UpdateInfo,
     /// The verified `Oto.app` (in `cache_dir`).
     pub cached_app_path: PathBuf,
-    /// The private (0700) directory holding it; deleted once staged next to the app or when
-    /// dropped.
+    /// The private (0700) directory holding it; deleted when the last owner drops it.
     pub cache_dir: PathBuf,
     /// Owns `cache_dir` when created by [`download_and_verify_in`]; `None` for unowned fixtures.
     _work_guard: Option<Arc<WorkDirGuard>>,

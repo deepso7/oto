@@ -1171,7 +1171,7 @@ impl PreparedUpdate {
                 .map_err(|e| format!("Couldn't copy the update next to Oto: {e}"))?;
             ops.verify_staged(&staging, &new_version, current_version)?;
         }
-        let _ = rec::remove_path(&staged.cache_dir);
+        // StagedUpdate owns the cache. A deferred restart can reuse it offline.
 
         // Copy to a hidden temp path first, set mode and refresh mtime (the copy keeps the
         // source's old mtime, and stale cleanup goes by it), then rename into place.
@@ -2443,12 +2443,6 @@ mod tests {
                 helper_exe,
             }
         }
-        /// Puts the downloaded copy back in the cache (preparing consumes it).
-        fn restage(&self) {
-            if !self.staged.cached_app_path.exists() {
-                bundle(&self.staged.cached_app_path, "1.1.0");
-            }
-        }
         fn version(&self) -> String {
             fs::read_to_string(self.target.join("version")).unwrap()
         }
@@ -2473,7 +2467,6 @@ mod tests {
         Result<PreparedUpdate, String>,
         std::sync::mpsc::Receiver<HelperOutcome>,
     ) {
-        w.restage();
         let (tx, rx) = std::sync::mpsc::channel();
         let paths = w.paths.clone();
         let spawn = move |_: &Path, a: &HelperArgs, c: OwnedFd, r: OwnedFd| {
@@ -2576,7 +2569,7 @@ mod tests {
             TxPhase::Prepared
         );
         assert!(UpdatingLock::is_held(&w.paths));
-        assert!(!w.staged.cache_dir.exists());
+        assert!(w.staged.cached_app_path.exists());
         // The helper is a copy of the whole running bundle, run from inside it.
         assert!(p.helper_path.join("Contents/MacOS/oto-app").is_file());
         p.commit_and_signal().unwrap();
@@ -2629,7 +2622,6 @@ mod tests {
                 drop(c);
                 Ok(())
             };
-            w.restage();
             PreparedUpdate::prepare_with(
                 &w.staged,
                 &w.target,
@@ -2655,7 +2647,6 @@ mod tests {
             drop((c, r));
             Ok(())
         };
-        w.restage();
         let e = PreparedUpdate::prepare_with(
             &w.staged,
             &w.target,
@@ -2673,7 +2664,6 @@ mod tests {
         // A staged copy that fails verification is removed too.
         let bad = Fake::default();
         bad.verify_fails.store(true, Ordering::Relaxed);
-        w.restage();
         let e = PreparedUpdate::prepare_with(
             &w.staged,
             &w.target,
@@ -2992,7 +2982,6 @@ mod tests {
             r.write_all(b"R").unwrap();
             Ok(())
         };
-        w.restage();
         let p = PreparedUpdate::prepare_with(
             &w.staged,
             &w.target,

@@ -205,13 +205,6 @@ impl World {
         }
     }
 
-    fn restage(&self) {
-        if !self.staged.cached_app_path.exists() {
-            fs::create_dir_all(&self.staged.cache_dir).unwrap();
-            fs::write(&self.staged.cached_app_path, &self.new).unwrap();
-        }
-    }
-
     fn target_bytes(&self) -> Vec<u8> {
         fs::read(&self.target).unwrap()
     }
@@ -283,7 +276,6 @@ fn prepare(
     Result<PreparedUpdate, String>,
     std::sync::mpsc::Receiver<HelperOutcome>,
 ) {
-    w.restage();
     let (tx, rx) = std::sync::mpsc::channel();
     let paths = w.paths.clone();
     let hook = Mutex::new(helper_faults);
@@ -421,7 +413,6 @@ fn linux_a_healthy_update_exchanges_the_appimage_and_commits() {
 #[test]
 fn linux_staging_is_exclusive_and_verified() {
     let w = World::new();
-    w.restage();
     let staging = w.apps.join(format!("{STAGING_PREFIX}x1"));
     appimage::stage_appimage(&w.staged, &staging).unwrap();
     assert_eq!(fs::read(&staging).unwrap(), w.new);

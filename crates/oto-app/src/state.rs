@@ -579,6 +579,8 @@ pub struct State {
     /// Only a background download arms a restart. Manual downloads stay manual.
     auto_idle_since: Option<Instant>,
     background_offer: bool,
+    /// Keep the verified cache alive until automatic handover succeeds or fails.
+    auto_staging: Option<StagedUpdate>,
     /// How this copy can update itself; classified off the UI thread once the engine started.
     pub install_mode: InstallMode,
     /// The current update operation's generation; results of others are dropped.
@@ -669,6 +671,7 @@ impl State {
             update: UpdateState::Idle,
             auto_idle_since: None,
             background_offer: false,
+            auto_staging: None,
             install_mode: InstallMode::Unsupported(UnsupportedReason::DevBuild),
             update_gen: 0,
             update_cancel: None,
@@ -1730,7 +1733,7 @@ impl State {
             && matches!(self.install_mode, InstallMode::SelfUpdatable { .. })
             && matches!(self.update, UpdateState::Available(_))
         {
-            self.start_update();
+            self.download_offer(true);
             self.auto_idle_since = Some(Instant::now());
         }
     }
@@ -1738,12 +1741,17 @@ impl State {
     /// The offer's primary button: download and verify (when this copy can update itself), or
     /// open the release page.
     pub fn start_update(&mut self) {
+        self.download_offer(false);
+    }
+
+    fn download_offer(&mut self, automatic: bool) {
         if self.candidate_pending {
             return;
         }
         match self.update.clone() {
             UpdateState::Available(info) => {
                 if matches!(self.install_mode, InstallMode::SelfUpdatable { .. }) {
+                    self.background_offer = automatic;
                     let job = self.next_update_job();
                     self.set_update(UpdateState::Downloading {
                         info: info.clone(),
@@ -1864,7 +1872,11 @@ impl State {
 
     fn update_policy_changed(&mut self) {
         if self.prefs.check_for_updates && self.prefs.auto_install {
-            self.maybe_download_offer();
+            if self.background_offer && matches!(self.update, UpdateState::Ready(_)) {
+                self.auto_idle_since = Some(Instant::now());
+            } else {
+                self.maybe_download_offer();
+            }
         } else if self.update != UpdateState::Applying && self.auto_idle_since.take().is_some() {
             self.cancel_update();
         }
@@ -1877,7 +1889,15 @@ impl State {
     }
 
     pub fn auto_restart_pending(&self) -> bool {
-        self.auto_idle_since.is_some() && matches!(self.update, UpdateState::Ready(_))
+        self.auto_idle_since.is_some()
+            && matches!(&self.update, UpdateState::Ready(staged) if self.driver_compatible(&staged.info))
+    }
+
+    fn driver_compatible(&self, info: &UpdateInfo) -> bool {
+        !self.caps.needs_driver_install
+            || self
+                .loaded_driver()
+                .is_some_and(|v| v >= info.min_driver_version)
     }
 
     pub fn maybe_auto_restart(&mut self, now: Instant) {
@@ -1929,6 +1949,7 @@ impl State {
         // The mic test must not hold the mic or the speakers across the restart.
         self.stop_hear_test();
         let job = self.next_update_job();
+        self.auto_staging = self.auto_idle_since.map(|_| staged.clone());
         self.set_update(UpdateState::Applying);
         (self.hooks.apply_update)(job, staged, bundle);
     }
@@ -1944,6 +1965,13 @@ impl State {
                 return;
             }
             // A short call may already have ended while the helper was staging.
+            if self
+                .auto_staging
+                .as_ref()
+                .is_some_and(|staged| !self.driver_compatible(&staged.info))
+            {
+                return;
+            }
             if since.elapsed() < Duration::from_secs(300) || self.hear_job.is_some() {
                 let _ = ack.send(Err(UPDATE_IN_CALL.into()));
                 return;
@@ -1971,15 +1999,13 @@ impl State {
         if restart_engine {
             self.start_engine();
         }
-        if self.auto_idle_since.is_some() && !restart_engine {
-            if !self.prefs.check_for_updates || !self.prefs.auto_install {
-                self.set_update(UpdateState::Idle);
-                return;
-            }
-            if msg == UPDATE_IN_CALL {
-                // Preparing consumed the cached copy. Fetch a fresh signed offer.
-                self.set_update(UpdateState::Idle);
-                self.check_for_updates(false);
+        if let Some(staged) = self.auto_staging.take() {
+            let enabled = self.prefs.check_for_updates && self.prefs.auto_install;
+            if !restart_engine
+                && (!enabled || msg == UPDATE_IN_CALL || !self.driver_compatible(&staged.info))
+            {
+                self.auto_idle_since = enabled.then(Instant::now);
+                self.set_update(UpdateState::Ready(staged));
                 return;
             }
         }
@@ -1988,6 +2014,7 @@ impl State {
 
     /// The helper has the commit byte: the engine is down and the app quits now.
     pub fn update_committed(&mut self) {
+        self.auto_staging = None;
         self.finish_update_job();
         self.shutdown_sent = true;
     }
@@ -3246,6 +3273,10 @@ mod tests {
         s.maybe_auto_restart(Instant::now() + Duration::from_secs(600));
         assert!(matches!(s.update, UpdateState::Ready(_)));
         assert!(!s.auto_restart_pending());
+        s.set_check_for_updates(true);
+        assert!(s.auto_restart_pending());
+        s.maybe_auto_restart(Instant::now() + Duration::from_secs(299));
+        assert!(s.auto_restart_pending());
     }
 
     #[test]
@@ -3275,15 +3306,22 @@ mod tests {
                 .unwrap_or(Err("Cancelled".into()))
                 .unwrap_err();
             s.update_apply_failed(s.update_generation(), msg, false);
-            assert_eq!(
-                s.update,
-                if opt_out {
-                    UpdateState::Idle
-                } else {
-                    UpdateState::Checking { manual: false }
-                }
-            );
+            assert_eq!(s.update, UpdateState::Ready(staged("9.0.0")));
+            assert_eq!(s.auto_restart_pending(), !opt_out);
         }
+    }
+
+    #[test]
+    fn required_driver_upgrade_keeps_restart_manual() {
+        let mut s = background_download();
+        let mut candidate = staged("9.0.0");
+        candidate.info.min_driver_version = BUNDLED_DRIVER_VERSION + 1;
+        s.update_downloaded(s.update_generation(), Ok(candidate));
+        assert!(!s.auto_restart_pending());
+        s.maybe_auto_restart(Instant::now() + Duration::from_secs(600));
+        assert!(matches!(s.update, UpdateState::Ready(_)));
+        s.restart_to_update();
+        assert_eq!(s.update, UpdateState::Applying);
     }
 
     #[test]
@@ -3319,6 +3357,8 @@ mod tests {
         assert_eq!(s.update, UpdateState::Verifying(info("9.0.0")));
         s.update_downloaded(g, Ok(staged("9.0.0")));
         assert_eq!(s.update, UpdateState::Ready(staged("9.0.0")));
+        s.set_auto_install(true);
+        assert!(!s.auto_restart_pending(), "manual download stays manual");
 
         s.restart_to_update();
         assert_eq!(s.update, UpdateState::Applying);
