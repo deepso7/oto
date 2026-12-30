@@ -199,7 +199,7 @@ fn strength_limits_attenuation() {
     let reference = high_passed(&noise);
     let mut reductions = Vec::new();
     for limit in [12.0, 24.0, f32::INFINITY] {
-        let mut chain = Chain::new();
+        let mut chain = Chain::with_model(Model::Oto1Clean).unwrap();
         chain.set_max_attenuation_db(limit);
         let out = run_chain(&mut chain, &noise, 480);
         let r = -db(rms(&out[2 * SR..]) / rms(&reference[2 * SR..]));
@@ -337,8 +337,8 @@ fn digital_silence_skips_inference_and_stays_silent() {
 
 #[cfg(oto1_embedded)]
 #[test]
-fn toggling_is_click_free() {
-    let mut chain = Chain::new();
+fn noise_cancellation_toggling_is_click_free() {
+    let mut chain = Chain::with_model(Model::Oto1Clean).unwrap();
     chain.set_max_attenuation_db(f32::INFINITY);
     let x = sine(440.0, 0.3, SR * 2);
     let mut y = x.clone();
@@ -513,11 +513,11 @@ fn isolating_chain_never_mixes_in_the_dry_signal_while_enabled() {
 }
 
 #[test]
-fn default_model_is_oto1_clean() {
-    assert_eq!(Model::default(), Model::Oto1Clean);
+fn default_model_is_oto1_isolate() {
+    assert_eq!(Model::default(), Model::Oto1Isolate);
     assert_eq!(Model::default().available(), cfg!(oto1_embedded));
     #[cfg(oto1_embedded)]
-    assert_eq!(Chain::new().model(), Model::Oto1Clean);
+    assert_eq!(Chain::new().model(), Model::Oto1Isolate);
     assert_eq!(Model::Oto1Clean.available(), cfg!(oto1_embedded));
     assert_eq!(Model::Oto1Isolate.available(), cfg!(oto1_embedded));
     assert_eq!(Model::Oto1LiteClean.available(), cfg!(oto1_embedded));

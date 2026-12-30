@@ -796,7 +796,7 @@ mod tests {
             let (_, r) = process(&speech, 48_000, &opts).unwrap();
             assert_eq!(r.non_finite_outputs, 0, "{model:?}");
         }
-        assert_eq!(ProcessOptions::default().model, Model::Oto1Clean);
+        assert_eq!(ProcessOptions::default().model, Model::Oto1Isolate);
     }
 
     #[test]

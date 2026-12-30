@@ -735,6 +735,7 @@ mod tests {
         let shared = Arc::new(Shared::new(Arc::new(Levels::default()), None));
         let s = Settings {
             enabled,
+            tier: Tier::Standard,
             ..Default::default()
         };
         (Control::new(f, s, false, shared, tx), rx)

@@ -613,6 +613,7 @@ fn latency(state: &Path) {
     let settings = Settings {
         enabled: false,
         input_device: Some(TEST_MIC.into()),
+        tier: oto_engine::Tier::Standard,
         ..Default::default()
     };
     let opts = EngineOptions {

@@ -2648,6 +2648,7 @@ mod tests {
         );
 
         let mut s = audio_settings_state();
+        s.prefs.tier = Tier::Standard;
         s.tiers = vec![Tier::Lite, Tier::Standard];
         let mut rt = runtime(s);
         assert!(rt.find("model-row").is_some());

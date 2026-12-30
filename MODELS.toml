@@ -19,7 +19,7 @@ schema_version = 1
 [models.oto1_clean]
 display_name = "Oto-1 Clean"
 engine_name = "Oto-1 Clean"
-status = "shipping-default"
+status = "shipping"
 ship_in_release = true
 cli_model = "oto1-clean"
 cli_tier = "standard"
@@ -45,7 +45,7 @@ architectures = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-
 [models.oto1_isolate]
 display_name = "Oto-1 Isolate (Voice Isolation)"
 engine_name = "Oto-1 Isolate"
-status = "shipping"
+status = "shipping-default"
 ship_in_release = true
 cli_model = "oto1-isolate"
 cli_tier = "isolate"

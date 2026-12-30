@@ -212,10 +212,10 @@ impl<D: Denoiser> FrameAdapter<D> {
 pub enum Model {
     /// Oto-1 Clean: our own 48 kHz model on the pure-Rust kernel (`oto1`), weights compiled in.
     /// Removes noise, keeps every voice. Embedded on non-wasm32 targets.
-    #[default]
     Oto1Clean,
     /// Oto-1 Isolate: the same network trained to also remove background voices. Fails closed
     /// (see [`Model::is_isolating`]). Embedded on non-wasm32 targets.
+    #[default]
     Oto1Isolate,
     /// Oto-1 Lite Clean: smaller, faster 374K-param Oto-1 Clean model for lower CPU usage.
     /// Embedded on non-wasm32 targets.
