@@ -17,7 +17,9 @@ updater = ["dep:ureq", "dep:rustls"]
 oto-engine.workspace = true
 # The signed update envelope, manifest checks and bounded ZIP extractor (updater/).
 oto-sign.workspace = true
-rune.workspace = true
+# Packaged builds use --list-scenes for headless smoke tests. Rune otherwise
+# only handles its tooling flags in debug builds.
+rune = { workspace = true, features = ["tooling"] }
 rune-kit.workspace = true
 dirs = "7"
 serde = { version = "1", features = ["derive"] }
