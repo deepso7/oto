@@ -1899,6 +1899,7 @@ fn updates_card(s: &State, p: &Paint) -> El {
                     .control_size(ControlSize::Small)
                     .on_press(|s: &mut State| s.open_release_notes())
                     .build(&p.k)
+                    .px(0.0)
                     .key("release-notes"),
             ),
         );
