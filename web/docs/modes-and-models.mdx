@@ -8,6 +8,8 @@ sidebar:
 
 Oto's popover gives you two top-level modes—**Noise Cancellation** for everyday environments and **Voice Isolation** when other people are talking nearby—plus a strength control and a model picker in Settings.
 
+New installs start in **Voice Isolation**. Upgrading keeps your saved mode.
+
 ## Two modes
 
 ### Noise Cancellation
@@ -38,8 +40,8 @@ All models run at **48 kHz** on a single CPU thread—no GPU wakeups, no battery
 
 | Model | Role | Chain delay | Placement | Runtime | Licence |
 | --- | --- | --- | --- | --- | --- |
-| **Oto-1 Clean** | Default (Noise Cancellation) | **21.33 ms** | Inline audio callback | Pure Rust (`oto-dsp`), zero deps | MIT / Apache-2.0 |
-| **Oto-1 Isolate** | Voice Isolation (fail-closed) | **21.33 ms** | Inline audio callback | Pure Rust (`oto-dsp`), zero deps | MIT / Apache-2.0 |
+| **Oto-1 Clean** | Noise Cancellation | **21.33 ms** | Inline audio callback | Pure Rust (`oto-dsp`), zero deps | MIT / Apache-2.0 |
+| **Oto-1 Isolate** | Default Voice Isolation (fail-closed) | **21.33 ms** | Inline audio callback | Pure Rust (`oto-dsp`), zero deps | MIT / Apache-2.0 |
 | **Oto-1 Lite Clean** | Lighter Noise Cancellation (`--tier lite`) | **21.33 ms** | Inline audio callback | Pure Rust (`oto-dsp`), zero deps | MIT / Apache-2.0 |
 | **Oto-1 Lite Isolate** | Lighter Voice Isolation (fail-closed) | **21.33 ms** | Inline audio callback | Pure Rust (`oto-dsp`), zero deps | MIT / Apache-2.0 |
 

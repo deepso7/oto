@@ -188,7 +188,7 @@ fn demo() -> State {
 fn active(s: &mut State) {
     s.on_event(oto_engine::Event::ClientsActive(true));
     s.on_event(oto_engine::Event::Load(0.042));
-    s.set_running(Some((oto_engine::model_for(Tier::Standard), 56.0)));
+    s.set_running(Some((oto_engine::model_for(s.prefs.tier), 56.0)));
     for i in 0..meter::COLUMNS {
         let voice = -48.0 + 38.0 * (i as f32 * 0.17).sin().abs() * (i as f32 * 2.1).cos().abs();
         s.meter
@@ -368,6 +368,7 @@ const SCENES: &[Scene] = &[
         s.set_tier(Tier::Isolate);
     }),
     ("main-model-fallback", |s| {
+        s.prefs.tier = Tier::Standard;
         active(s);
         s.on_event(oto_engine::Event::ModelFallback {
             requested: oto_engine::model_for(Tier::Standard),

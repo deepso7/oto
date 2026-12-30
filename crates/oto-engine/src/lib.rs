@@ -231,11 +231,11 @@ pub enum Tier {
     /// Oto-1 Lite Clean: smaller, faster 374K-param inline model.
     Lite,
     /// Oto-1 Clean: default noise suppression model.
-    #[default]
     Standard,
     /// Voice Isolation (Oto-1 Isolate): removes background voices as well as noise.
-    /// Opt-in, and fails closed: when it cannot run correctly Oto Microphone is silent, never
+    /// Fails closed: when it cannot run correctly Oto Microphone is silent, never
     /// the raw mic and never another model ([`Event::Degraded`]).
+    #[default]
     Isolate,
 }
 

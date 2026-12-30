@@ -612,7 +612,7 @@ impl State {
     pub fn new(mut prefs: Prefs, driver_installed: bool) -> State {
         let tiers = oto_engine::available_tiers().to_vec();
         if prefs.nc_tier == Tier::Isolate || !tiers.contains(&prefs.nc_tier) {
-            prefs.nc_tier = Tier::default();
+            prefs.nc_tier = Tier::Standard;
         }
         // Never silently rewrite a saved Voice Isolation choice to Noise Cancellation: if this
         // build lacks its model, the engine must fail closed and surface Event::Degraded.
@@ -2533,6 +2533,7 @@ mod tests {
     #[test]
     fn the_model_picker_offers_only_this_builds_tiers() {
         let mut s = state();
+        s.prefs.tier = Tier::Standard;
         s.tiers = vec![Tier::Lite, Tier::Standard];
         assert!(s.offers_tiers());
         assert_eq!(s.tier_label(), tier_name(Tier::Standard));
@@ -2564,7 +2565,7 @@ mod tests {
         assert_eq!(standard, "Oto-1 Clean");
         assert_eq!(tier_name(Tier::Isolate), "Oto-1 Isolate");
         let s = state();
-        // The default model is Standard, and its label is what the picker shows.
+        // The default Noise Cancellation model is Standard, and its label is what the picker shows.
         assert_eq!(s.prefs.nc_tier, Tier::Standard);
         assert_eq!(s.tier_label(), standard);
         // Every offered label picks its own tier back.
@@ -2684,12 +2685,12 @@ mod tests {
     }
 
     #[test]
-    fn retired_saved_tiers_fall_back_to_default() {
+    fn retired_saved_tiers_stay_in_noise_cancellation() {
         let (prefs, warnings) = Prefs::parse("tier = \"light\"\nnc_tier = \"max\"\n");
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         let s = State::new(prefs, true);
-        assert_eq!(s.prefs.tier, Tier::default());
-        assert_eq!(s.prefs.nc_tier, Tier::default());
+        assert_eq!(s.prefs.tier, Tier::Standard);
+        assert_eq!(s.prefs.nc_tier, Tier::Standard);
     }
 
     fn isolation_state() -> State {
@@ -2701,6 +2702,8 @@ mod tests {
     #[test]
     fn modes_keep_the_chosen_noise_cancellation_model() {
         let mut s = isolation_state();
+        assert_eq!(s.mode(), Mode::VoiceIsolation);
+        s.set_mode(Mode::NoiseCancellation);
         assert_eq!(s.mode(), Mode::NoiseCancellation);
         assert!(s.offers_isolation());
         s.choose_tier("Oto-1 Lite (lighter)");
@@ -2719,6 +2722,7 @@ mod tests {
         assert_eq!(
             sent(&s),
             [
+                Command::SetTier(Tier::Standard),
                 Command::SetTier(Tier::Lite),
                 Command::SetTier(Tier::Isolate),
                 Command::SetTier(Tier::Standard)
@@ -2732,6 +2736,7 @@ mod tests {
 
         // Without Isolate in tiers there is no second mode.
         let mut s = state();
+        s.prefs.tier = Tier::Standard;
         s.tiers = vec![Tier::Lite, Tier::Standard];
         assert!(!s.offers_isolation());
         s.set_mode(Mode::VoiceIsolation);

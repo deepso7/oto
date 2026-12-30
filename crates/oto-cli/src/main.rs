@@ -57,8 +57,8 @@ USAGE:
         interrupted.
     oto --version | --help
 
---tier takes standard (Oto-1 Clean, the default), lite (Oto-1 Lite Clean, compact 374K
-inline model) or isolate (Voice Isolation: Oto-1 Isolate; also removes background voices,
+--tier takes standard (Oto-1 Clean), lite (Oto-1 Lite Clean, compact 374K
+inline model) or isolate (default, Voice Isolation: Oto-1 Isolate; also removes background voices,
 and fails closed to silence).
 --model takes oto1-clean, oto1-isolate, oto1-lite-clean or oto1-lite-isolate.
 --enhance takes off (the default), natural, warm or broadcast: voice shaping (EQ, auto-gain,
@@ -1509,7 +1509,7 @@ mod tests {
         );
         assert_eq!(
             oto_engine::model_for(args("bench").unwrap().1.tier),
-            dsp::Model::Oto1Clean
+            dsp::Model::Oto1Isolate
         );
         assert_eq!(
             oto_engine::model_for(args("bench --tier lite").unwrap().1.tier),

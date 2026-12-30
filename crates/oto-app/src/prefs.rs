@@ -51,7 +51,7 @@ impl Default for Prefs {
             input_device_name: None,
             strength: Strength::default(),
             tier: Tier::default(),
-            nc_tier: Tier::default(),
+            nc_tier: Tier::Standard,
             voice_preset: VoicePreset::Off,
             start_at_login: false,
             system_microphone: false,
@@ -129,6 +129,11 @@ impl Prefs {
         if let Some(v) = table.get("tier") {
             match v.as_str().and_then(parse_tier) {
                 Some(t) => p.tier = t,
+                // Retired Noise Cancellation tiers should keep their mode on upgrade.
+                None if matches!(v.as_str(), Some("light" | "max" | "fast")) => {
+                    p.tier = Tier::Standard;
+                    bad("tier", v);
+                }
                 None => bad("tier", v),
             }
         }
@@ -274,8 +279,8 @@ mod tests {
             assert_eq!(Prefs::parse(&p.to_toml()), (p, Vec::new()));
         }
         assert!(!Prefs::parse("tier = \"huge\"\n").1.is_empty());
-        assert_eq!(Prefs::default().tier, Tier::Standard);
-        assert!(Prefs::default().to_toml().contains("tier = \"standard\""));
+        assert_eq!(Prefs::default().tier, Tier::Isolate);
+        assert!(Prefs::default().to_toml().contains("tier = \"isolate\""));
     }
 
     #[test]
