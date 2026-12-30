@@ -2,7 +2,7 @@
   "name": "oto-web",
   "private": true,
   "type": "module",
-  "packageManager": "pnpm@12.23.0",
+  "packageManager": "pnpm@12.31.0",
   "scripts": {
     "predev": "node scripts/sync-demo-models.mjs --allow-missing",
     "dev": "blume dev",
@@ -14,9 +14,9 @@
     "bench": "node scripts/bench-node.mjs"
   },
   "dependencies": {
-    "blume": "^2.2.7"
+    "blume": "^2.3.2"
   },
   "devDependencies": {
-    "@astrojs/cloudflare": "^14.4.9"
+    "@astrojs/cloudflare": "^14.4.11"
   }
 }

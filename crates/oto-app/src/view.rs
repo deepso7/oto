@@ -6,7 +6,7 @@ use rune::tok::{self, Theme, motion, type_};
 use rune::{Color, Cx, Cycle, El, Icon, SystemMaterial, TextStyle, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Placement, Select,
-    SelectAppearance, StateColors,
+    StateColors,
 };
 
 use crate::meter::{BAR_H, BAR_W};
@@ -21,20 +21,26 @@ use crate::updater::verify::UNRECOGNIZED_KEY_MESSAGE;
 
 pub const WIDTH: f32 = 340.0;
 /// The popover's corner radius; main.rs gives the window the same.
-pub const RADIUS: f32 = 22.0;
-const PAD: f32 = 12.0;
+pub const RADIUS: f32 = if cfg!(target_os = "linux") {
+    15.0
+} else {
+    26.0
+};
+const PAD: f32 = 16.0;
 /// A tile's side padding.
-const TILE_PX: f32 = 12.0;
+const TILE_PX: f32 = 14.0;
 /// A tile's content width.
 const CARD_INNER: f32 = WIDTH - 2.0 * PAD - 2.0 * TILE_PX;
-const TILE_RADIUS: f32 = 16.0;
-/// A dropdown list: its 24 pt capsule rows sit 4 pt in, so this keeps the corners concentric.
-const MENU_RADIUS: f32 = 16.0;
+const TILE_RADIUS: f32 = if cfg!(target_os = "linux") {
+    12.0
+} else {
+    16.0
+};
 
 const H1: TextStyle = TextStyle::new(19.0, 680.0).lh(24.0).tracking(-0.2);
-const BRAND: TextStyle = TextStyle::new(15.0, 700.0).lh(20.0).tracking(-0.1);
+const BRAND: TextStyle = TextStyle::new(18.0, 700.0).lh(22.0).tracking(-0.1);
 const TITLE: TextStyle = TextStyle::new(14.0, 620.0).lh(18.0);
-const HERO: TextStyle = TextStyle::new(16.0, 680.0).lh(20.0).tracking(-0.15);
+const HERO: TextStyle = TextStyle::new(18.0, 680.0).lh(22.0).tracking(-0.15);
 const BODY: TextStyle = type_::BODY.lh(18.0);
 const LABEL: TextStyle = TextStyle::new(10.5, 600.0).lh(13.0).tracking(0.7);
 const CAPTION: TextStyle = TextStyle::new(11.5, 440.0).lh(15.0).tracking(0.05);
@@ -63,58 +69,32 @@ static CHEVRON_LEFT: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M9.5 4L5.5 8L9.5 12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
-static CHEVRON_RIGHT: Icon = Icon {
-    name: "oto-chevron-right",
-    view: 16.0,
-    body: r#"<path d="M6.5 4L10.5 8L6.5 12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
-};
-
 /// The brand colours, swappable while we try palettes. `OTO_SCHEME=ocean` picks Summer Ocean
 /// Breeze; anything else is Ember, the app icon's orange and the website's theme.
 #[derive(Clone, Copy)]
 struct Scheme {
-    /// The lit hero, top to bottom; also the logo tile.
-    brand: (&'static str, &'static str),
     /// Switches and focus rings, light and dark.
     accent: (&'static str, &'static str),
-    /// What sits on the lit hero: the power button, the Out bar and the rings.
-    on_hero: &'static str,
-    /// The power glyph on `on_hero`.
-    glyph: &'static str,
-    /// The In bar on the lit hero.
-    hero_in: &'static str,
+    /// Active power control and processed waveform.
+    signal: &'static str,
     /// Muted: the state line when Oto is on but silencing the mic.
     alert: Option<(&'static str, &'static str)>,
-    /// The window behind the glass (and in renders), light and dark; None keeps neutral grey.
-    backdrop: Option<(&'static str, &'static str)>,
 }
 
 /// Ember: the orange app icon (packaging/brand) and tryo.to's theme (web/theme.css), in hex.
 const EMBER: Scheme = Scheme {
-    // The icon tile's orange, deepened at the bottom so white text on the hero keeps the old
-    // blue's contrast (4.6:1 at the top of the hero on the light backdrop).
-    brand: ("#FF7A45", "#A83008"),
     // The site's accent: oklch(57% 0.19 38) light, oklch(72.7% 0.176 41.2) dark.
     accent: ("#CE3E00", "#FF7A45"),
-    on_hero: "#FFFFFF",
-    glyph: "#D24011",
-    // The icon's dimmed "room" bars.
-    hero_in: "#FFCFAFB0",
+    signal: "#FF692F",
     // The spectrogram's magenta (--oto-heat-2), so a muted mic doesn't read as the orange brand.
     alert: Some(("#941861", "#E670AB")),
-    // The site's warm paper and violet ink, at the app's own lightness.
-    backdrop: Some(("#F1EEE9", "#1A181E")),
 };
 
 /// Summer Ocean Breeze: Strawberry Red, Honeydew, Frosted Blue, Steel Blue, Deep Space Blue.
 const OCEAN: Scheme = Scheme {
-    brand: ("#457B9D", "#1D3557"),
     accent: ("#457B9D", "#6FA3C2"),
-    on_hero: "#F1FAEE",
-    glyph: "#1D3557",
-    hero_in: "#A8DADCB0",
+    signal: "#599BC1",
     alert: Some(("#C42634", "#F0606B")),
-    backdrop: Some(("#ECF5EC", "#13233A")),
 };
 
 fn scheme() -> Scheme {
@@ -135,19 +115,14 @@ struct Paint {
     green: Color,
     amber: Color,
     hair: f32,
-    /// What the window shows where the native glass can't draw (headless renders, older macOS).
+    /// Solid Linux surface and fallback for headless macOS renders.
     backdrop: Color,
-    /// A tile on the glass, its top-lit bevel, and a stronger fill for wells and chips. Tiles
-    /// are a thin tint, as Control Center's modules are, so the glass shows through them.
+    /// Translucent cards on macOS, solid on Linux.
     platter: Color,
     bevel: (Color, Color),
     well: Color,
-    /// The lit hero, top to bottom.
-    brand: (Color, Color),
-    /// On the lit hero: the power button, Out bar and rings; the glyph; the In bar.
-    on_hero: Color,
-    glyph: Color,
-    hero_in: Color,
+    signal: Color,
+    hero: Color,
 }
 
 impl Paint {
@@ -156,29 +131,29 @@ impl Paint {
         let w = Color::WHITE;
         let sc = scheme();
         let pick = |(l, d): (&str, &str)| hex(if dark { d } else { l });
-        let brand = (hex(sc.brand.0), hex(sc.brand.1));
+        let linux = cfg!(target_os = "linux");
         let accent = pick(sc.accent);
         let t = tok::theme(dark);
-        let (platter, bevel, well, field, backdrop, menu) = if dark {
-            (
-                w.alpha(0.045),
-                (w.alpha(0.14), w.alpha(0.02)),
-                w.alpha(0.08),
-                w.alpha(0.08),
-                rune::oklch(0.215, 0.012, 262.0),
-                rune::oklch(0.25, 0.01, 262.0),
-            )
+        let (platter, backdrop) = if linux {
+            (pick(("#FFFFFF", "#323235")), pick(("#F6F6F8", "#242427")))
         } else {
             (
-                w.alpha(0.3),
-                (w.alpha(0.85), w.alpha(0.1)),
-                rune::oklcha(0.2, 0.01, 262.0, 0.07),
-                w.alpha(0.6),
-                rune::oklch(0.935, 0.008, 262.0),
-                w,
+                w.alpha(if dark { 0.085 } else { 0.8 }),
+                pick(("#C4CCDD", "#171922")),
             )
         };
-        let backdrop = sc.backdrop.map_or(backdrop, pick);
+        let bevel = if linux {
+            (Color::TRANSPARENT, Color::TRANSPARENT)
+        } else {
+            (w.alpha(if dark { 0.13 } else { 0.55 }), w.alpha(0.035))
+        };
+        let well = if dark {
+            w.alpha(0.09)
+        } else {
+            Color::BLACK.alpha(0.085)
+        };
+        let field = if dark { w.alpha(0.08) } else { w.alpha(0.6) };
+        let menu = pick(("#FFFFFF", "#303038"));
         let mut k = Kit::neutral(dark);
         // Fields and neutral buttons sit on tiles, so they are translucent too; lists stay solid.
         k.c.bg_base = field;
@@ -195,11 +170,11 @@ impl Paint {
             k.c.warning.border = c.alpha(if dark { 0.4 } else { 0.3 });
         }
         k.c.bg_accent = accent;
-        // Controls are capsules, as macOS 26 draws them: the 28 pt field and buttons round to
-        // half their height, like the pills beside them, and list rows round with them.
-        k.radius.sm = 12.0;
-        k.radius.md = 14.0;
-        k.radius.lg = 16.0;
+        if !linux {
+            k.radius.sm = 12.0;
+            k.radius.md = 14.0;
+            k.radius.lg = 16.0;
+        }
         Paint {
             t,
             k,
@@ -216,10 +191,8 @@ impl Paint {
             platter,
             bevel,
             well,
-            brand,
-            on_hero: hex(sc.on_hero),
-            glyph: hex(sc.glyph),
-            hero_in: hex(sc.hero_in),
+            signal: hex(sc.signal),
+            hero: pick(("#191B2C", "#0B0B12")),
         }
     }
 }
@@ -231,70 +204,54 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         onboarding(s, &p)
     } else {
         match s.page {
-            Page::Main => main_page(s, &p),
+            Page::Main => main_page(s, &p, &mut layer),
             Page::Settings => settings_page(s, &p, &mut layer),
         }
     };
+    let glass = cfg!(target_os = "macos") && s.popover;
     let mut window = col()
         .key("window")
         .w_full()
-        .fill(p.backdrop)
+        .radius(RADIUS)
+        .continuous_corners()
+        .fill(p.backdrop.alpha(if glass {
+            if p.dark { 0.55 } else { 0.38 }
+        } else {
+            1.0
+        }))
         .padding(PAD)
-        .gap(8.0);
-    if s.window_bar() {
-        window = window.pt(4.0).child(window_bar(&p));
-    }
-    window = window
+        .pt(12.0)
         .child(body)
         .on_layout(|s: &mut State, r: [f32; 4]| s.size = (r[2], r[3]));
-    if s.popover {
-        // Liquid Glass behind the whole popover; the window clips itself to the same radius.
-        window = window.radius(RADIUS).system_material(SystemMaterial::Glass);
-    } else if cfg!(target_os = "linux") {
-        // Linux's window is borderless and transparent in both modes (Rune fixes the window's
-        // options when the app starts): the card rounds itself.
-        window = window
+    if glass {
+        // Native glass replaces its own fill. Tint it with the content layer above.
+        window = col()
+            .key("glass")
+            .w_full()
             .radius(RADIUS)
-            .continuous_corners()
-            .border(p.hair, p.t.separator);
+            .fill(p.backdrop)
+            .system_material(SystemMaterial::Glass)
+            .child(window);
+    } else if cfg!(target_os = "linux") {
+        window = window.border(p.hair, p.t.separator);
     }
     el().key("root").w_full().child(window).children(layer)
 }
 
-/// The fallback window's own title bar (Linux without a tray): drag it to move the window; the
-/// button quits, since without a tray nothing could bring a closed window back.
-fn window_bar(p: &Paint) -> El {
-    let close = IconButton::new(p.k.glyph.close)
+/// In the Linux fallback window, closing quits because there is no tray to reopen it.
+fn window_close(p: &Paint) -> El {
+    IconButton::new(p.k.glyph.close)
         .variant(IconButtonVariant::GhostMuted)
         .label("Quit Oto")
-        .on_press_tx(|s: &mut State, tx| {
+        .on_press(|s: &mut State, tx: &mut rune::Tx| {
             s.shutdown();
             tx.quit();
         })
         .build(&p.k)
-        .key("window-close");
-    row()
-        .key("window-bar")
-        .w_full()
-        .h(22.0)
-        .center_y()
-        .window_drag()
-        .child(el().key("window-bar-start").size(22.0, 22.0).a11y_hidden())
-        .child(
-            el().key("window-bar-grip")
-                .grow(1.0)
-                .center()
-                .a11y_hidden()
-                .child(
-                    el().size(36.0, 4.0)
-                        .radius(2.0)
-                        .fill(p.t.text_secondary.alpha(0.35)),
-                ),
-        )
-        .child(close)
+        .key("window-close")
 }
 
-/// A tile on the glass: translucent, continuous corners, lit along its top edge.
+/// Shared card surface for the main panel and settings.
 fn tile(p: &Paint, key: &str) -> El {
     col()
         .key(key)
@@ -326,40 +283,57 @@ fn caption(p: &Paint, key: &str, s: impl Into<String>) -> El {
         .w_full()
 }
 
-/// The app icon in small: the mark, white, on the icon's orange.
 fn logo(p: &Paint, size: f32) -> El {
-    el().key("logo")
-        .size(size, size)
-        .center()
-        .radius(size * 0.26)
-        .continuous_corners()
-        .gradient(p.brand.0, p.brand.1)
-        .border_gradient(p.hair, Color::WHITE.alpha(0.3), Color::WHITE.alpha(0.06))
-        .a11y_hidden()
-        .child(icon(&MARK, size * 0.78).color(Color::WHITE))
+    icon(&MARK, size).key("logo").color(p.signal).a11y_hidden()
 }
 
-fn header(p: &Paint, title: &str, leading: Option<El>, trailing: Option<El>) -> El {
+fn header(s: &State, p: &Paint, title: &str, leading: Option<El>, trailing: Option<El>) -> El {
+    let navigation = |button: El| {
+        if cfg!(target_os = "macos") {
+            button
+                .size(32.0, 32.0)
+                .radius(16.0)
+                .fill(Color::WHITE.alpha(if p.dark { 0.13 } else { 0.6 }))
+                .border_gradient(p.hair, p.bevel.0, p.bevel.1)
+                .shadow(1.0, 3.0, Color::BLACK.alpha(0.10))
+        } else {
+            button
+        }
+    };
     let brand = leading.is_none();
     let mut r = row()
         .key("header")
         .w_full()
-        .h(30.0)
+        .h(32.0)
         .px(2.0)
         .center_y()
         .gap(9.0);
-    r = r.child(leading.unwrap_or_else(|| logo(p, 24.0)));
-    r = r.child(
-        text(title)
-            .key("title")
-            .font(if brand { BRAND } else { TITLE })
-            .color(p.t.text)
-            .grow(1.0)
-            .shrink()
-            .role("heading"),
-    );
+    if let Some(back) = leading {
+        r = r.child(navigation(back));
+    } else {
+        r = r.child(el().size(38.0, 30.0).center().child(logo(p, 38.0)));
+    }
+    let title = text(title)
+        .key("title")
+        .font(if brand { BRAND } else { TITLE })
+        .color(p.t.text)
+        .role("heading");
+    let mut area = row().grow(1.0).shrink().center_y().h(30.0);
+    if !brand {
+        area = area.center();
+    }
+    if s.window_bar() {
+        area = area.key("window-bar").window_drag();
+    }
+    r = r.child(area.child(title));
+    if !brand && !s.window_bar() {
+        r = r.child(el().size(28.0, 28.0).a11y_hidden());
+    }
     if let Some(t) = trailing {
-        r = r.child(t);
+        r = r.child(navigation(t));
+    }
+    if s.window_bar() {
+        r = r.child(window_close(p).size(26.0, 26.0).radius(13.0).fill(p.well));
     }
     r
 }
@@ -374,8 +348,13 @@ fn pills(
     width: f32,
     pick: fn(&mut State, usize),
 ) -> El {
-    let h = 28.0;
-    let inset = 2.0;
+    let h = 32.0;
+    let inset = 3.0;
+    let radius = if cfg!(target_os = "linux") {
+        9.0
+    } else {
+        h / 2.0
+    };
     let n = labels.len().max(1);
     let seg = width / n as f32;
     let mut r = row()
@@ -384,7 +363,7 @@ fn pills(
         .focus_group()
         .w(width)
         .h(h)
-        .radius(h / 2.0)
+        .radius(radius)
         .fill(if p.dark {
             Color::BLACK.alpha(0.22)
         } else {
@@ -395,7 +374,7 @@ fn pills(
             el().key("indicator")
                 .absolute(seg * i as f32 + inset, inset)
                 .size(seg - 2.0 * inset, h - 2.0 * inset)
-                .radius((h - 2.0 * inset) / 2.0)
+                .radius(radius - inset)
                 .fill(if p.dark {
                     Color::WHITE.alpha(0.16)
                 } else {
@@ -501,10 +480,9 @@ static BREATH: [(f32, f32); 4] = [(0.0, 0.0), (0.22, 1.0), (0.6, 0.25), (1.0, 0.
 /// Seconds per breath of the ripple.
 const BREATH_S: f32 = 2.6;
 
-/// The main on/off: a round power button. White on the lit hero, accent on a plain one (on but
-/// muted), a thin outline when off. While Oto is cleaning a call, rings breathe out from it.
+/// While Oto is cleaning a call, rings breathe out from the power button.
 fn power_button(p: &Paint, label: &str, on: bool, lit: bool, breathing: bool) -> El {
-    let d = 44.0;
+    let d = 46.0;
     let button = el()
         .key("switch")
         .role("switch")
@@ -516,13 +494,12 @@ fn power_button(p: &Paint, label: &str, on: bool, lit: bool, breathing: bool) ->
         .center()
         .radius(d / 2.0)
         .fill(if lit {
-            p.on_hero
+            p.signal
         } else if on {
-            p.accent
+            p.amber
         } else {
-            Color::TRANSPARENT
+            p.t.text_secondary
         })
-        .border(if on { 0.0 } else { 1.25 }, p.t.text_secondary.alpha(0.55))
         .shadow(
             if on { 3.0 } else { 0.0 },
             if on { 10.0 } else { 0.0 },
@@ -532,17 +509,7 @@ fn power_button(p: &Paint, label: &str, on: bool, lit: bool, breathing: bool) ->
         .press_scale(0.96)
         .motion(motion::SNAPPY)
         .on_press(|s: &mut State| s.toggle())
-        .child(
-            icon(&POWER, 20.0)
-                .color(if lit {
-                    p.glyph
-                } else if on {
-                    Color::WHITE
-                } else {
-                    p.t.text
-                })
-                .a11y_hidden(),
-        );
+        .child(icon(&POWER, 26.0).color(Color::WHITE).a11y_hidden());
     let mut wrap = el().key("power").size(d, d);
     if breathing {
         for (i, ring) in [54.0f32, 64.0, 74.0].into_iter().enumerate() {
@@ -552,7 +519,7 @@ fn power_button(p: &Paint, label: &str, on: bool, lit: bool, breathing: bool) ->
                     .absolute(at, at)
                     .size(ring, ring)
                     .radius(ring / 2.0)
-                    .border(1.0, p.on_hero.alpha(0.55 - 0.12 * i as f32))
+                    .border(1.0, p.signal.alpha(0.55 - 0.12 * i as f32))
                     .cycle(Cycle {
                         period: BREATH_S,
                         phase: 0.16 * i as f32,
@@ -599,10 +566,10 @@ fn labelled(p: &Paint, key: &str, label: &str, control: El) -> El {
         .w_full()
         .gap(5.0)
         .child(
-            text(label.to_uppercase())
+            text(label)
                 .key("label")
-                .font(LABEL)
-                .color(p.t.text_secondary)
+                .font(PILL)
+                .color(p.t.text)
                 .a11y_hidden(),
         )
         .child(control)
@@ -1136,7 +1103,7 @@ fn engine_card(p: &Paint, msg: &str) -> El {
         )
 }
 
-fn main_page(s: &State, p: &Paint) -> El {
+fn main_page(s: &State, p: &Paint, layer: &mut Vec<El>) -> El {
     let on = s.prefs.enabled;
     let gear = IconButton::new(&SLIDERS)
         .variant(IconButtonVariant::GhostMuted)
@@ -1150,12 +1117,12 @@ fn main_page(s: &State, p: &Paint) -> El {
             .key("main")
             .w_full()
             .gap(10.0)
-            .child(header(p, "Oto", None, Some(gear)))
+            .child(header(s, p, "Oto", None, Some(gear)))
             .child(engine_card(p, msg));
         if let Some(e) = &s.error {
             page = page.child(error_banner(p, e, |s| s.dismiss_error()));
         }
-        return page.child(status_line(s, p));
+        return page;
     }
 
     let isolating = s.isolating();
@@ -1165,24 +1132,24 @@ fn main_page(s: &State, p: &Paint) -> El {
         "Noise Cancellation"
     };
     let state_line = if !on {
-        "Off \u{00b7} microphone passes through"
+        "Off · Mic passes through unchanged"
     } else if s.degraded.is_some() {
         "Muted until it can run again"
     } else if isolating && !s.offers_isolation() {
         "Muted \u{00b7} switch to Noise Cancellation"
     } else if s.clients_active && isolating {
-        "Keeping only your voice"
+        "On · Keeping only your voice"
     } else if s.clients_active {
-        "Cleaning your voice"
+        "On · Cleaning your voice"
     } else {
-        "On \u{00b7} ready for calls"
+        "On · Ready for calls"
     };
 
     let mut page = col()
         .key("main")
         .w_full()
         .gap(10.0)
-        .child(header(p, "Oto", None, Some(gear)))
+        .child(header(s, p, "Oto", None, Some(gear)))
         .child(hero(s, p, hero_title, state_line));
     if s.pipewire_missing() {
         page = page.child(notice(
@@ -1241,38 +1208,50 @@ fn main_page(s: &State, p: &Paint) -> El {
     if let Some(e) = &s.error {
         page = page.child(error_banner(p, e, |s| s.dismiss_error()));
     }
-    page.child(status_line(s, p))
+    page = page.children(quick_controls(s, p, layer));
+    if s.model_notice.is_some() {
+        page = page.children(model_status(s, p));
+    }
+    page
 }
 
-/// The on/off tile. Lit in the app icon's orange while Oto runs; live In/Out meters expand only
-/// while an app is actively recording from Oto Microphone.
+/// Live history expands only while an app is recording from Oto Microphone.
 fn hero(s: &State, p: &Paint, title: &str, state_line: &str) -> El {
     let on = s.prefs.enabled;
     // On but muted (Voice Isolation can't run): not lit, and the state line says so in amber.
     let muted = on && (s.degraded.is_some() || (s.isolating() && !s.offers_isolation()));
     let lit = on && !muted;
-    let ink = if lit { p.on_hero } else { p.t.text };
+    let ink = if lit { Color::WHITE } else { p.t.text };
     let ink2 = if lit {
-        p.on_hero.alpha(0.85)
+        Color::WHITE.alpha(0.85)
     } else if muted {
         p.amber
     } else {
         p.t.text_secondary
     };
-    let mut t = tile(p, "hero").padding(14.0).gap(12.0);
+    let mut t = tile(p, "hero").padding(15.0).gap(12.0);
     if lit {
-        t = t
-            .linear_gradient(
-                std::f32::consts::PI * 0.88,
-                // Tinted glass, not paint: the material shows through the hero's colour.
-                [
-                    (0.0, p.brand.0.mix(p.brand.1, 0.7).alpha(0.94)),
-                    (1.0, p.brand.1.alpha(0.94)),
-                ],
-            )
-            .border_gradient(p.hair, Color::WHITE.alpha(0.42), Color::WHITE.alpha(0.06))
-            .shadow(8.0, 22.0, p.brand.1.alpha(if p.dark { 0.45 } else { 0.32 }));
+        t = t.fill(p.hero);
     }
+    let ready = matches!(s.engine, EngineState::Running)
+        && s.driver_known
+        && s.driver_installed
+        && !(s.caps.needs_driver_install && s.driver_ui() == DriverUiState::Incompatible)
+        && !(s.caps.needs_mic_permission && s.mic.blocked());
+    let (status, dot) = if !ready {
+        (s.status(), p.amber)
+    } else {
+        (
+            state_line.to_owned(),
+            if muted {
+                p.amber
+            } else if lit {
+                p.green
+            } else {
+                ink2
+            },
+        )
+    };
     t = t.child(
         row()
             .key("hero-top")
@@ -1286,59 +1265,80 @@ fn hero(s: &State, p: &Paint, title: &str, state_line: &str) -> El {
                     .gap(3.0)
                     .child(text(title).key("hero-title").font(HERO).color(ink))
                     .child(
-                        text(state_line)
-                            .key("hero-sub")
-                            .font(CAPTION)
-                            .color(ink2)
-                            .wrap()
-                            .w_full(),
+                        row()
+                            .w_full()
+                            .center_y()
+                            .gap(6.0)
+                            .child(el().size(7.0, 7.0).radius(3.5).fill(dot).a11y_hidden())
+                            .child(
+                                text(status)
+                                    .key("hero-sub")
+                                    .font(CAPTION)
+                                    .color(ink2)
+                                    .grow(1.0)
+                                    .shrink()
+                                    .wrap(),
+                            ),
                     ),
             )
             .child(power_button(p, title, on, lit, lit && s.clients_active)),
     );
     // Only show live meters when an app is actually recording from Oto Microphone.
-    if !lit || !s.clients_active {
+    if !ready || !lit || !s.clients_active {
         return t;
     }
-    let (raw_c, clean_c, label_c) = (p.hero_in, p.on_hero, p.on_hero.alpha(0.72));
-    let levels = col()
-        .key("meter")
-        .w_full()
-        .gap(6.0)
-        .child(meter_row(
-            p,
-            "raw",
-            "In",
-            "Input level",
-            &s.meter.raw,
-            (raw_c, label_c),
-        ))
-        .child(meter_row(
-            p,
-            "clean",
-            "Out",
-            "Cleaned level",
-            &s.meter.clean,
-            (clean_c, label_c),
-        ));
-    t.child(levels)
+    let Some(history) = &s.meter.history else {
+        return t;
+    };
+    t.child(
+        col()
+            .key("meter")
+            .w_full()
+            .gap(8.0)
+            .child(waveform(
+                "raw",
+                "In",
+                "Input level",
+                &history[0],
+                Color::WHITE.alpha(0.65),
+            ))
+            .child(waveform(
+                "clean",
+                "Out",
+                "Cleaned level",
+                &history[1],
+                p.signal,
+            )),
+    )
 }
 
-fn meter_row(
-    _p: &Paint,
-    key: &str,
-    label: &str,
-    a11y: &str,
-    live: &rune::Live<[f32; 4]>,
-    (color, ink): (Color, Color),
-) -> El {
-    meter_row_with_track(
-        key,
-        label,
-        a11y,
-        live,
-        (color, ink, Color::BLACK.alpha(0.18)),
-    )
+fn waveform(key: &str, label: &str, a11y: &str, wave: &crate::meter::Wave, color: Color) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .center_y()
+        .child(
+            text(label)
+                .font(CAPTION_NUM)
+                .color(color)
+                .grow(1.0)
+                .a11y_hidden(),
+        )
+        .child(
+            el().key("track")
+                .role("meter")
+                .label(a11y)
+                .size(crate::meter::COLUMNS as f32 * 4.0, crate::meter::WAVE_H)
+                .children(wave.iter().enumerate().map(|(i, bar)| {
+                    let [x, y, w, h] = bar.get();
+                    el().key(format!("{key}-{i}"))
+                        .absolute(x, y)
+                        .size(w, h)
+                        .radius(1.25)
+                        .fill(color)
+                        .live_rect(bar)
+                })),
+        )
 }
 
 fn meter_row_with_track(
@@ -1371,7 +1371,7 @@ fn meter_row_with_track(
                 .child(
                     el().key("fill")
                         .absolute(0.0, 0.0)
-                        .size(0.0, BAR_H)
+                        .size(live.get()[2], BAR_H)
                         .radius(BAR_H / 2.0)
                         .fill(color)
                         .live_rect(live),
@@ -1379,104 +1379,80 @@ fn meter_row_with_track(
         )
 }
 
-fn status_line(s: &State, p: &Paint) -> El {
-    let unhealthy = !matches!(s.engine, EngineState::Running)
-        || !s.driver_known
-        || !s.driver_installed
-        || s.mic.blocked()
-        || (s.prefs.enabled && (s.degraded.is_some() || (s.isolating() && !s.offers_isolation())));
-    let dot = if !matches!(s.engine, EngineState::Running) || !s.driver_known {
-        p.t.text_secondary.alpha(0.5)
-    } else if unhealthy {
-        p.amber
-    } else if s.prefs.enabled && s.clients_active {
-        p.green
-    } else {
-        p.t.text_secondary.alpha(0.5)
-    };
-    let label = if unhealthy {
-        s.status()
-    } else {
-        s.device_short_label()
-    };
-    let mut r = row()
-        .key("status")
-        .w_full()
-        .px(6.0)
-        .py(4.0)
-        .gap(7.0)
-        .center_y()
-        .child(
-            el().key("dot")
-                .size(6.0, 6.0)
-                .radius(3.0)
-                .fill(dot)
-                .shadow(0.0, 4.0, dot.alpha(0.6))
-                .a11y_hidden(),
-        )
-        .child(
-            text(label)
-                .key("status-text")
-                .font(CAPTION)
-                .color(p.t.text_secondary)
-                .grow(1.0)
-                .shrink()
-                .truncate(),
-        );
+fn model_status(s: &State, p: &Paint) -> Option<El> {
     let meta: Vec<String> = s.running_model().into_iter().chain(s.cpu()).collect();
-    if !meta.is_empty() {
-        r = r.child(
-            text(meta.join(" \u{00b7} "))
-                .key("model")
-                .font(CAPTION_NUM)
-                .color(p.t.text_secondary.alpha(0.85)),
-        );
-    } else if !unhealthy {
-        r = r.child(
-            icon(&CHEVRON_RIGHT, 12.0)
-                .color(p.t.text_secondary.alpha(0.5))
-                .a11y_hidden(),
-        );
-    }
-    if !unhealthy {
-        r = r
-            .role("button")
-            .label("Audio settings")
-            .focusable(true)
-            .focus_ring(2.0, 1.0, p.accent)
-            .radius(10.0)
-            .hover(p.t.hover)
-            .on_press(State::open_settings);
-    }
-    r
+    (!meta.is_empty()).then(|| caption(p, "model", meta.join(" · ")))
 }
 
-/// Settings → Audio: microphone, mode, strength, voice enhancer, model picker and mic test.
-fn audio_settings(s: &State, p: &Paint, layer: &mut Vec<El>) -> Vec<El> {
-    let options: Vec<String> = s.device_options().into_iter().map(|(_, l)| l).collect();
-    let current = s.device_label();
-    let device = Select::new("device", &options)
-        .appearance(SelectAppearance::Field)
-        .width(CARD_INNER)
-        .label("Microphone")
-        .current(Some(&current))
-        .open(s.open == Some(Open::Device))
-        .on_toggle(|s: &mut State| s.toggle_open(Open::Device))
+fn picker(s: &State, which: Open, select: Select, choose: fn(&mut State, &str)) -> Select {
+    select
+        .open(s.open == Some(which))
+        .on_toggle(move |s: &mut State| s.toggle_open(which))
         .on_close(|s: &mut State| s.open = None)
-        .on_choose(|s: &mut State, v: &str, _| s.choose_device(v))
-        .placement(Placement::BottomStart)
-        .build(&p.k, layer);
-    if s.open == Some(Open::Device)
-        && let Some(list) = layer.pop()
-    {
-        // As wide as the field, so device names don't truncate in a narrow list.
-        layer.push(list.w(CARD_INNER).radius(MENU_RADIUS).continuous_corners());
-    }
-    let mut controls =
-        card(p, "controls")
-            .py(10.0)
-            .gap(8.0)
-            .child(labelled(p, "mic-row", "Microphone", device));
+        .on_choose(move |s: &mut State, label, _| {
+            s.open = None;
+            choose(s, label);
+        })
+}
+
+fn quick_controls(s: &State, p: &Paint, layer: &mut Vec<El>) -> Vec<El> {
+    let options: Vec<String> = s.device_options().into_iter().map(|(_, l)| l).collect();
+    // Show the physical input in use, but check the saved choice (e.g. Default) in the menu.
+    let device = picker(
+        s,
+        Open::Device,
+        Select::new("device", &options)
+            .label("Microphone")
+            .current(Some(&s.device_label()))
+            .current_label(Some(s.device_short_label())),
+        State::choose_device,
+    )
+    .placement(Placement::TopStart)
+    .match_trigger_width()
+    .build(&p.k, layer)
+    .w_full()
+    .px(0.0)
+    .justify_between();
+    let routing = card(p, "routing")
+        .pt(10.0)
+        .pb(2.0)
+        .child(caption(p, "mic-label", "Microphone").a11y_hidden())
+        .child(device)
+        .child(separator(p, "sep-output").mt(4.0))
+        .child(field_row(
+            p,
+            "output-row",
+            "Output",
+            text(oto_engine::names::MIC_NAME).font(BODY).color(p.t.text),
+        ));
+
+    let labels = STRENGTHS.map(|(_, label)| label);
+    let current = STRENGTHS
+        .iter()
+        .find(|(value, _)| *value == s.prefs.strength)
+        .map(|(_, label)| *label);
+    let strength = picker(
+        s,
+        Open::Strength,
+        Select::new("strength", &labels)
+            .label("Strength")
+            .current(current),
+        |s, label| {
+            if let Some((value, _)) = STRENGTHS.iter().find(|(_, l)| *l == label) {
+                s.set_strength(*value);
+            }
+        },
+    )
+    .placement(Placement::TopEnd)
+    .build(&p.k, layer)
+    .pr(0.0);
+    let quick = card(p, "quick").child(field_row(p, "strength-row", "Strength", strength));
+    vec![routing, quick]
+}
+
+/// Settings → Audio: mode, strength, voice enhancer, model picker and mic test.
+fn audio_settings(s: &State, p: &Paint, layer: &mut Vec<El>) -> Vec<El> {
+    let mut controls = card(p, "controls").py(10.0).gap(8.0);
 
     if s.offers_isolation() {
         let labels: Vec<&str> = MODES.iter().map(|(_, l)| *l).collect();
@@ -1510,52 +1486,57 @@ fn audio_settings(s: &State, p: &Paint, layer: &mut Vec<El>) -> Vec<El> {
     );
     controls = controls.child(labelled(p, "strength-row", "Strength", strength));
 
-    let voice_labels: Vec<&str> = VOICE_PRESETS.iter().map(|v| v.name()).collect();
-    let voice = pills(
+    let voice = picker(
+        s,
+        Open::Voice,
+        Select::new("voice", &VOICE_PRESETS.map(|v| v.name()))
+            .label("Voice Enhancer")
+            .current(Some(s.prefs.voice_preset.name())),
+        |s, label| {
+            if let Some(preset) = oto_engine::VoicePreset::parse(label) {
+                s.set_voice_preset(preset);
+            }
+        },
+    )
+    .placement(Placement::TopEnd)
+    .build(&p.k, layer)
+    .pr(0.0);
+    controls = controls.child(separator(p, "sep-voice")).child(field_row(
         p,
+        "voice-row",
         "Voice Enhancer",
-        &voice_labels,
-        VOICE_PRESETS
-            .iter()
-            .position(|v| *v == s.prefs.voice_preset),
-        CARD_INNER,
-        |s, i| s.set_voice_preset(VOICE_PRESETS[i]),
-    );
-    controls = controls.child(labelled(p, "voice-row", "Voice Enhancer", voice));
+        voice,
+    ));
 
     if s.offers_tiers() {
-        let model_options = s.tier_options();
-        let model = Select::new("model-picker", &model_options)
-            .appearance(SelectAppearance::Field)
-            .width(CARD_INNER)
-            .label("Noise Cancellation model")
-            .current(Some(s.tier_label()))
-            .open(s.open == Some(Open::Model))
-            .on_toggle(|s: &mut State| s.toggle_open(Open::Model))
-            .on_close(|s: &mut State| s.open = None)
-            .on_choose(|s: &mut State, v: &str, _| s.choose_tier(v))
-            .placement(Placement::BottomStart)
-            .build(&p.k, layer);
-        if s.open == Some(Open::Model)
-            && let Some(list) = layer.pop()
-        {
-            layer.push(list.w(CARD_INNER).radius(MENU_RADIUS).continuous_corners());
-        }
-        let model_note = if s.isolating() {
-            "Used when you switch back to Noise Cancellation.".to_string()
-        } else {
-            format!(
-                "{} for most calls. Lite uses less CPU.",
-                tier_name(oto_engine::Tier::Standard)
-            )
-        };
-        controls = controls.child(separator(p, "sep-model")).child(
-            labelled(p, "model-row", "Noise Cancellation model", model).child(caption(
+        let model = picker(
+            s,
+            Open::Model,
+            Select::new("model-picker", &s.tier_options())
+                .label("Noise Cancellation model")
+                .current(Some(s.tier_label()))
+                .help(format!(
+                    "{} for most calls. Lite uses less CPU.",
+                    tier_name(oto_engine::Tier::Standard)
+                )),
+            State::choose_tier,
+        )
+        .placement(Placement::TopEnd)
+        .build(&p.k, layer)
+        .pr(0.0);
+        controls = controls.child(separator(p, "sep-model")).child(field_row(
+            p,
+            "model-row",
+            "Model",
+            model,
+        ));
+        if s.isolating() {
+            controls = controls.child(caption(
                 p,
                 "model-about",
-                model_note,
-            )),
-        );
+                "Used when you switch back to Noise Cancellation.",
+            ));
+        }
     }
 
     let mut out = vec![controls];
@@ -1720,6 +1701,23 @@ fn general_settings(s: &State, p: &Paint) -> Vec<El> {
     if s.caps.needs_driver_install {
         out.push(driver);
     }
+    if !s.caps.needs_driver_install {
+        out.push(
+            card(p, "pipewire")
+                .py(12.0)
+                .gap(6.0)
+                .child(text("PipeWire").font(TITLE).color(p.t.text))
+                .child(caption(
+                    p,
+                    "pipewire-status",
+                    if s.pipewire_missing() {
+                        PIPEWIRE_MISSING
+                    } else {
+                        "Oto Microphone is available while Oto runs."
+                    },
+                )),
+        );
+    }
     out.push(
         row()
             .key("about")
@@ -1731,7 +1729,7 @@ fn general_settings(s: &State, p: &Paint) -> Vec<El> {
                 Button::new("Quit Oto")
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(|s: &mut State, tx| {
+                    .on_press(|s: &mut State, tx: &mut rune::Tx| {
                         s.shutdown();
                         tx.quit();
                     })
@@ -1769,9 +1767,12 @@ fn settings_page(s: &State, p: &Paint, layer: &mut Vec<El>) -> El {
         .key("settings-page")
         .w_full()
         .gap(10.0)
-        .child(header(p, "Settings", Some(back), None))
+        .child(header(s, p, "Settings", Some(back), None))
         .child(tabs)
         .children(sections);
+    if s.settings_tab == SettingsTab::Audio {
+        page = page.children(model_status(s, p));
+    }
     if let Some(e) = &s.error {
         page = page.child(error_banner(p, e, |s| s.dismiss_error()));
     }
@@ -1968,7 +1969,7 @@ fn onboarding_linux(s: &State, p: &Paint) -> El {
         .key("onboarding")
         .w_full()
         .gap(12.0)
-        .child(header(p, "Oto", None, None))
+        .child(header(s, p, "Oto", None, None))
         .child(
             col()
                 .key("intro")
@@ -2104,7 +2105,7 @@ fn onboarding(s: &State, p: &Paint) -> El {
         .key("onboarding")
         .w_full()
         .gap(12.0)
-        .child(header(p, "Oto", None, None))
+        .child(header(s, p, "Oto", None, None))
         .child(
             col()
                 .key("intro")
@@ -2311,7 +2312,7 @@ mod tests {
     }
 
     #[test]
-    fn main_page_is_a_pure_toggle_and_hides_idle_meters() {
+    fn main_page_has_quick_controls_and_hides_idle_meters() {
         let mut rt = runtime(installed());
         assert!(rt.find("switch").is_some());
         assert!(
@@ -2320,8 +2321,10 @@ mod tests {
         );
         assert!(rt.find("hear").is_none(), "mic test lives in Settings");
         assert!(rt.find("meter").is_none(), "no empty meters while idle");
-        // Clicking the mic footer jumps straight to Audio settings.
-        click(&mut rt, "status");
+        assert!(rt.find("routing").is_some());
+        assert!(rt.find("quick").is_some());
+        assert!(rt.find("status").is_none());
+        click(&mut rt, "settings");
         assert_eq!(rt.state.page, Page::Settings);
         assert_eq!(rt.state.settings_tab, SettingsTab::Audio);
         click(&mut rt, "back");
@@ -2330,6 +2333,19 @@ mod tests {
         rt.update(|s, _| s.on_event(oto_engine::Event::ClientsActive(true)));
         rt.frame(1.0 / 60.0);
         assert!(rt.find("meter").is_some());
+        rt.state.meter.sample(0.0, -60.0);
+        rt.frame(1.0 / 30.0);
+        for (key, height) in [("raw", crate::meter::WAVE_H), ("clean", 3.0)] {
+            let last = format!("{key}-{}", crate::meter::COLUMNS - 1);
+            let node = rt
+                .elements()
+                .into_iter()
+                .find(|n| n.key.as_deref() == Some(&last))
+                .unwrap();
+            assert_eq!(node.rect[3], height);
+        }
+        click(&mut rt, "switch");
+        assert!(rt.find("meter").is_none());
     }
 
     #[test]
@@ -2345,6 +2361,31 @@ mod tests {
     }
 
     #[test]
+    fn main_pickers_change_input_and_strength_without_opening_settings() {
+        let mut s = installed();
+        s.set_devices(vec![oto_engine::InputDevice {
+            id: "usb".into(),
+            name: "USB Mic".into(),
+            is_default: false,
+        }]);
+        let mut rt = runtime(s);
+        click(&mut rt, "device-trigger");
+        click(&mut rt, "option1");
+        assert_eq!(rt.state.open, None);
+        click(&mut rt, "strength-trigger");
+        click(&mut rt, "option2");
+        assert_eq!(rt.state.open, None);
+        assert_eq!(rt.state.page, Page::Main);
+        assert_eq!(
+            sent(&rt),
+            [
+                Command::SetInputDevice(Some("usb".into())),
+                Command::SetStrength(Strength::Strong)
+            ]
+        );
+    }
+
+    #[test]
     fn strength_segments_send_strength() {
         let mut rt = runtime(audio_settings_state());
         click(&mut rt, "strength-row/segment2");
@@ -2353,7 +2394,7 @@ mod tests {
     }
 
     #[test]
-    fn voice_enhancer_segments_send_the_preset() {
+    fn voice_enhancer_picker_sends_the_preset() {
         let mut rt = runtime(audio_settings_state());
         assert!(
             rt.find("voice-row").is_some(),
@@ -2361,12 +2402,16 @@ mod tests {
         );
         // Off is picked by default.
         assert_eq!(rt.state.prefs.voice_preset, VoicePreset::Off);
-        click(&mut rt, "voice-row/segment3");
+        click(&mut rt, "voice-trigger");
+        click(&mut rt, "option3");
         assert_eq!(rt.state.prefs.voice_preset, VoicePreset::Broadcast);
-        click(&mut rt, "voice-row/segment3");
-        click(&mut rt, "voice-row/segment1");
+        click(&mut rt, "voice-trigger");
+        click(&mut rt, "option3");
+        click(&mut rt, "voice-trigger");
+        click(&mut rt, "option1");
         assert_eq!(rt.state.prefs.voice_preset, VoicePreset::Natural);
-        click(&mut rt, "voice-row/segment0");
+        click(&mut rt, "voice-trigger");
+        click(&mut rt, "option0");
         assert_eq!(rt.state.prefs.voice_preset, VoicePreset::Off);
         assert_eq!(
             sent(&rt),
@@ -2875,6 +2920,8 @@ mod tests {
         s.on_event(oto_engine::Event::ClientsActive(true));
         let mut rt = runtime(s);
         assert!(rt.find("driver-incompatible").is_some());
+        assert_eq!(rt.state.status(), "Audio driver needs an update");
+        assert!(rt.find("meter").is_none());
         click(&mut rt, "driver-update-action");
         assert_eq!(INSTALLS.load(Ordering::Relaxed), 0);
         rt.update(|s, _| s.on_event(oto_engine::Event::ClientsActive(false)));

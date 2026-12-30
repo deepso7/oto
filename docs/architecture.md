@@ -81,7 +81,7 @@ Stop the whole chain when the virtual mic has no listeners.
 
 ## UI with Rune
 
-Rune is a native GPU-rendered Rust UI framework: winit + wgpu, plain-Rust builder functions, one app-owned state struct. It is three weeks old and pre-release, so we pin a `dev` revision and bump on purpose.
+Rune is a native GPU-rendered Rust UI framework with plain-Rust builder functions and one app-owned state struct. We pin a `dev` revision while Rune is pre-release.
 
 **What fits well**
 
@@ -96,18 +96,17 @@ Rune is a native GPU-rendered Rust UI framework: winit + wgpu, plain-Rust builde
 
 | Gap | Fill |
 |---|---|
-| No macOS menu-bar icon | `tray-icon` crate (`NSStatusItem`) on Rune's main thread. |
-| No Slider in `rune-kit` | Hand-roll with `.on_drag`; Rune's examples have three to copy from. |
+| Anchoring the macOS popover to its display | `tray-icon` crate (`NSStatusItem`) on Rune's main thread. |
 | Wayland cannot position windows or keep them on top | No tray-anchored popover on Wayland; open a normal small window there. |
-| Linux tray menu is flat, GNOME needs an extension | `rune::Tray` (StatusNotifierItem) with a toggle / open / quit menu; Oto tracks tray hosts as they come and go and falls back to an ordinary window. CLI works without either. |
+| GNOME needs a tray extension | `rune::Tray` (StatusNotifierItem) with a toggle / open / quit menu; Oto tracks tray hosts as they come and go and falls back to an ordinary window. CLI works without either. |
 | No autostart | `auto-launch` on macOS; an XDG `~/.config/autostart` entry on Linux. |
 | No packaging, notarization, updater | Our own scripts (`scripts/macos`, `scripts/linux`) and updater (`oto-sign` + `oto-app/src/updater`). |
 | No Linux notifications | `notify-rust`. |
 
 **Screens**
 
-1. **Popover / main window:** on/off toggle, mode (Noise Cancellation / Voice Isolation), strength, Voice Enhancer preset, input device picker, live meters and mic monitoring.
+1. **Popover / main window:** power, input device, output and strength. While an app records, two waveforms show the last two seconds of input and processed levels. The settings icon opens Audio.
 2. **Onboarding:** install driver and allow the microphone (macOS only) → offer to make Oto Microphone the system default → test recording. Linux skips straight to the default-mic step, or explains that PipeWire is not running.
-3. **Settings:** model (Oto-1 or Oto-1 Lite), start at login, updates, driver removal (macOS).
+3. **Settings:** Audio groups mode, strength, Voice Enhancer, model and mic monitoring. General covers startup, system microphone, updates and driver management (macOS) or PipeWire status (Linux).
 
 On quit, restore the previous default input.

@@ -84,6 +84,7 @@ pub enum NotifyReason {
     /// Installed by a package manager (Linux: Flatpak, Snap, Nix, or root-owned in `/usr` or
     /// `/opt`): *"Update Oto with your package manager."* A `.deb` from the apt repository at
     /// https://tryo.to/apt then updates with `apt upgrade`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     PackageManaged,
     /// Translocated or on a read-only volume (a mounted DMG): *"Move Oto to Applications for
     /// automatic updates."*
