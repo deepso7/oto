@@ -967,7 +967,11 @@ fn schedule_update_checks(h: AppHandle<State>) {
         std::thread::sleep(FIRST_UPDATE_CHECK);
         loop {
             h.update(|s, _| s.maybe_check_for_updates());
-            std::thread::sleep(UPDATE_TICK);
+            let start = std::time::Instant::now();
+            while start.elapsed() < UPDATE_TICK {
+                std::thread::sleep(Duration::from_secs(30));
+                h.update(|s, _| s.maybe_auto_restart(std::time::Instant::now()));
+            }
         }
     });
 }

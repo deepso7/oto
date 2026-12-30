@@ -34,6 +34,8 @@ pub struct Prefs {
     pub onboarded: bool,
     /// Look for a new version in the background (20 s after launch, then once a day).
     pub check_for_updates: bool,
+    /// Missing in older settings, so upgrades continue to notify only.
+    pub auto_install: bool,
     /// "Skip This Version": background checks don't offer this version again. A manual check
     /// still does.
     pub skipped_version: Option<String>,
@@ -55,6 +57,7 @@ impl Default for Prefs {
             system_microphone: false,
             onboarded: false,
             check_for_updates: true,
+            auto_install: false,
             skipped_version: None,
             last_update_check: None,
         }
@@ -94,6 +97,7 @@ impl Prefs {
         flag("system_microphone", &mut p.system_microphone);
         flag("onboarded", &mut p.onboarded);
         flag("check_for_updates", &mut p.check_for_updates);
+        flag("auto_install", &mut p.auto_install);
         let mut string = |key: &str, into: &mut Option<String>| match table.get(key) {
             Some(toml::Value::String(s)) => *into = Some(s.clone()),
             Some(v) => bad(key, v),
@@ -192,8 +196,14 @@ pub fn load() -> Prefs {
     let Some(path) = path() else {
         return Prefs::default();
     };
-    let Ok(src) = std::fs::read_to_string(&path) else {
-        return Prefs::default();
+    let src = match std::fs::read_to_string(&path) {
+        Ok(src) => src,
+        Err(e) => {
+            return Prefs {
+                auto_install: e.kind() == std::io::ErrorKind::NotFound,
+                ..Prefs::default()
+            };
+        }
     };
     let (prefs, warnings) = Prefs::parse(&src);
     for w in warnings {
@@ -231,6 +241,7 @@ mod tests {
             system_microphone: true,
             onboarded: true,
             check_for_updates: false,
+            auto_install: true,
             skipped_version: Some("0.1.0".into()),
             last_update_check: Some(1_790_000_000),
         };

@@ -789,7 +789,12 @@ fn update_banner(s: &State, p: &Paint) -> Option<El> {
                 p,
                 ("update", c, false),
                 &format!("Oto {} is ready to install.", staged.info.version),
-                notes([blocked, update_driver_note(&staged.info, s.loaded_driver())]),
+                notes([
+                    blocked,
+                    s.auto_restart_pending()
+                        .then_some("Oto will restart after 5 minutes of mic inactivity."),
+                    update_driver_note(&staged.info, s.loaded_driver()),
+                ]),
                 vec![(
                     "update-action",
                     "Restart to Update".into(),
@@ -1842,20 +1847,34 @@ fn updates_card(s: &State, p: &Paint) -> El {
         }),
         UpdateState::Failed(e) => Some(e.clone()),
     };
-    let mut c = card(p, "updates")
-        .child(field_row(
+    let mut c = card(p, "updates").child(field_row(
+        p,
+        "auto-update-row",
+        "Check for updates automatically",
+        auto,
+    ));
+    if self_updatable && s.prefs.check_for_updates {
+        let label = "Download and install when idle";
+        c = c.child(separator(p, "sep-install-idle")).child(field_row(
             p,
-            "auto-update-row",
-            "Check for updates automatically",
-            auto,
-        ))
-        .child(separator(p, "sep-updates"))
-        .child(field_row(
-            p,
-            "update-row",
-            concat!("Oto ", env!("CARGO_PKG_VERSION")),
-            button,
+            "auto-install-row",
+            label,
+            small_switch(
+                p,
+                "auto-install",
+                label,
+                s.prefs.auto_install,
+                !s.candidate_pending,
+                |s| s.set_auto_install(!s.prefs.auto_install),
+            ),
         ));
+    }
+    c = c.child(separator(p, "sep-updates")).child(field_row(
+        p,
+        "update-row",
+        concat!("Oto ", env!("CARGO_PKG_VERSION")),
+        button,
+    ));
     if let Some(msg) = status {
         let failed = matches!(s.update, UpdateState::Failed(_));
         c = c.child(
@@ -2952,7 +2971,10 @@ mod tests {
         };
         let mut rt = runtime(s);
         assert!(rt.find("release-notes").is_none());
+        click(&mut rt, "auto-install");
+        assert!(rt.state.prefs.auto_install);
         click(&mut rt, "auto-update");
+        assert!(rt.find("auto-install").is_none());
         assert!(!rt.state.prefs.check_for_updates);
         click(&mut rt, "update-button");
         assert_eq!(CHECKS.load(Ordering::Relaxed), 1);

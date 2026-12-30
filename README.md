@@ -27,6 +27,18 @@ cargo run --release -p oto-cli -- run
 
 No driver: Oto adds "Oto Microphone" to PipeWire from its own process while it runs.
 
+## Updates
+
+In Settings → General, **Check for updates automatically** checks daily.
+On eligible macOS and Linux AppImage installations, **Download and install when idle**
+also downloads and verifies the update in the background. Oto restarts after five
+minutes without a call or mic test. New installations enable both switches.
+Existing installations keep their check preference and can opt into automatic installation.
+
+Turn off the second switch for notifications only, or the first for manual checks only.
+Manual checks always let you choose when to download and restart. Driver updates remain
+manual. For packages managed by apt, use apt to install updates.
+
 ## Layout
 
 | Path | What |
