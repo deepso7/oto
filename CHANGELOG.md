@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.18](https://github.com/deepso7/oto/compare/v0.0.17...v0.0.18) - 2026-12-30
+
+### Fixed
+
+- *(app)* align release notes with update status text ([#69](https://github.com/deepso7/oto/pull/69))
+
 ## [0.0.17](https://github.com/deepso7/oto/compare/v0.0.16...v0.0.17) - 2026-12-30
 
 ### Added
